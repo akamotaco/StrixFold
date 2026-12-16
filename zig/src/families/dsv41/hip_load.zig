@@ -63,9 +63,12 @@ pub const params = struct {
     pub const Exl3GLinear = extern struct { a: exl3_linear.GArgs };
     // exl3_experts.zig (a/b: gate and up, or down twice)
     pub const GroupCount = extern struct { pick: u64, counts: u64, p: i32 };
-    // dense.zig (p-par, dense.hip)
+    // dense.zig (p-par / fitq-ep2, dense.hip)
     pub const DenseGemv = extern struct { w: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64, accumulate: i32 };
     pub const DenseGemvBf16 = extern struct { w: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64 };
+    pub const DenseSharedSwiglu = extern struct { w1: u64, w3: u64, x: u64, h: u64, k: i32, n: i32, rows: i32, ldx: i64, ldh: i64, limit: f32 };
+    pub const DenseWoaBf16 = extern struct { w0: u64, w1: u64, w2: u64, w3: u64, x: u64, y: u64, k: i32, n_group: i32, groups: i32, rows: i32, ldx: i64, ldy: i64 };
+    pub const DenseGemmWmmaF32 = extern struct { w: u64, x: u64, y: u64, m: i32, n: i32, k: i32, ldx: i64, ldy: i64, accumulate: i32 };
     pub const DenseSwiglu = extern struct { g: u64, u: u64, ld: i64, h: u64, ldh: i64, rows: i32, width: i32, limit: f32 };
     pub const DenseEdit = extern struct { r: u64, g: u64, alpha: f32, y: u64, ldy: i64, out: u64, ldo: i64, n: i32, accumulate: i32 };
     pub const GroupPlace = extern struct { pick: u64, counts: u64, ids: u64, count: u64, members: u64, p: i32, slots: i32, e: i32, maxm: i32 };
@@ -129,6 +132,12 @@ pub fn dense(kit: *const gpu.Kit) !?dense_mod.Kernels {
         .swiglu = swiglu orelse return error.MissingKernel,
         .edit = try optional(kit, "dense.edit", params.DenseEdit),
         .gemv_bf16 = try optional(kit, "dense.gemv_bf16", params.DenseGemvBf16),
+        .gemv_w2 = try optional(kit, "dense.gemv_w2", params.DenseGemv),
+        .gemv_bf16_w2 = try optional(kit, "dense.gemv_bf16_w2", params.DenseGemvBf16),
+        .shared_swiglu = try optional(kit, "dense.shared_swiglu", params.DenseSharedSwiglu),
+        .woa_bf16 = try optional(kit, "dense.woa_bf16", params.DenseWoaBf16),
+        .gemm_wmma_128_f32 = try optional(kit, "dense.gemm_wmma_128_f32", params.DenseGemmWmmaF32),
+        .gemm_wmma_64_f32 = try optional(kit, "dense.gemm_wmma_64_f32", params.DenseGemmWmmaF32),
     };
 }
 
@@ -562,11 +571,30 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const mk = @import("tri_markov.zig");
     try expectPacked(mk.race(t, ax.markov_race.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ ax.markov_race.?, p.AuxMarkovRace }});
 
-    // dense.hip, on a dense pack's shapes (wo_b's rank slice [5120, 4096]; the shared expert's 1152)
-    const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n), .gemv_bf16 = fake(&n) };
+    // dense.hip, on a dense pack's shapes (wo_b's rank slice [5120, 4096]; wq_a [1280, 5120]; shared [1152, 5120])
+    const dk: dense_mod.Kernels = .{
+        .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n), .gemv_bf16 = fake(&n),
+        .gemv_w2 = fake(&n), .gemv_bf16_w2 = fake(&n), .shared_swiglu = fake(&n), .woa_bf16 = fake(&n),
+        .gemm_wmma_128_f32 = fake(&n), .gemm_wmma_64_f32 = fake(&n),
+    };
     const dl: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 5120, .k2 = 0, .dense = 0x10000 };
+    const dl_w2: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 5120, .n = 1280, .k2 = 0, .dense = 0x20000 };
+    const dl_sh: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 5120, .n = 1152, .k2 = 0, .dense = 0x30000 };
+    const dl_woa = [_]@import("weights.zig").Linear{
+        .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 1024, .k2 = 0, .dense = 0x40000 },
+        .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 1024, .k2 = 0, .dense = 0x50000 },
+        .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 1024, .k2 = 0, .dense = 0x60000 },
+        .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 1024, .k2 = 0, .dense = 0x70000 },
+    };
     try expectPacked(dense_mod.gemv(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6, true), .{.{ dk.gemv, p.DenseGemv }});
+    try expectPacked(dense_mod.gemv(&dk, s, dl_w2, 0x1000, 5120, 0x2000, 1280, 6, false), .{.{ dk.gemv_w2.?, p.DenseGemv }});
     try expectPacked(dense_mod.gemvBf16(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6), .{.{ dk.gemv_bf16.?, p.DenseGemvBf16 }});
+    try expectPacked(dense_mod.gemvBf16(&dk, s, dl_w2, 0x1000, 5120, 0x2000, 1280, 6), .{.{ dk.gemv_bf16_w2.?, p.DenseGemvBf16 }});
+    try expectPacked(dense_mod.sharedSwiglu(&dk, s, dl_sh, dl_sh, 0x1000, 5120, 0x2000, 1152, 4, 10.0), .{.{ dk.shared_swiglu.?, p.DenseSharedSwiglu }});
+    try expectPacked(dense_mod.woaBf16(&dk, s, &dl_woa, 0x1000, 16384, 0x2000, 4096, 4), .{.{ dk.woa_bf16.?, p.DenseWoaBf16 }});
+    const fake_blas: @import("blas.zig").Blas = undefined;
+    try expectPacked(dense_mod.gemm(&dk, s, &fake_blas, dl, 0x1000, 4096, 0x2000, 5120, 256, false), .{.{ dk.gemm_wmma_128_f32.?, p.DenseGemmWmmaF32 }});
+    try expectPacked(dense_mod.gemm(&dk, s, &fake_blas, dl_sh, 0x1000, 5120, 0x2000, 1152, 256, true), .{.{ dk.gemm_wmma_64_f32.?, p.DenseGemmWmmaF32 }});
     try expectPacked(dense_mod.swiglu(&dk, s, 0x1000, 0x2000, 1152, 0x3000, 1152, 6, 1152, 10.0), .{.{ dk.swiglu, p.DenseSwiglu }});
     // fitq_moe.hip, on EP=2 DeepSeek-V4.1 shapes (decode and prefill paths)
     const fk: fitq_experts.Kernels = .{

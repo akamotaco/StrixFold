@@ -713,7 +713,7 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
                     try dense.gemv(dk, e.s, l, xs[i], ldxs[i], outs[i], ldos[i], m, false);
                 }
             } else {
-                try dense.gemmOut(e.blas, l, xs[i], ldxs[i], outs[i], ldos[i], m, false, out_bf16);
+                try dense.gemmOut(e.dk, e.s, e.blas, l, xs[i], ldxs[i], outs[i], ldos[i], m, false, out_bf16);
             }
             continue;
         }
@@ -884,7 +884,7 @@ fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u6
             if (out_bf16) return dense.gemvBf16(dk, e.s, l, x, ldx, out, os, m);
             return dense.gemv(dk, e.s, l, x, ldx, out, os, m, false);
         }
-        return dense.gemmOut(e.blas, l, x, ldx, out, os, m, false, out_bf16);
+        return dense.gemmOut(e.dk, e.s, e.blas, l, x, ldx, out, os, m, false, out_bf16);
     }
     if (m > 128) return exl3_prefill.matmul(e.pf, e.t, ch.ws, l, x, .bf16, ldx, out, out_type, os, m);
     const dt: exl3_linear.DType = switch (out_type) {
@@ -1015,7 +1015,9 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const gk = hl * hd / groups;
     const uw = groups * lay.wo_a[0].n;
     var col: usize = 0;
-    if (n > 128) {
+    if (n <= 16 and lay.wo_a[0].dense != 0 and groups <= 4 and (if (e.dk) |dk| dk.woa_bf16 != null else false)) {
+        try dense.woaBf16(e.dk.?, e.s, lay.wo_a[0..groups], ch.o, hl * hd, ch.u, uw, n);
+    } else if (n > 128) {
         for (lay.wo_a[0..groups], 0..) |wo, g| {
             try mm(e, ch, wo, ch.o + g * gk * 2, hl * hd, ch.u + col * 2, .bf16, uw);
             col += wo.n;
@@ -1314,13 +1316,17 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
     const d = e.c.hidden;
     const iw: usize = sh.w1.n;
     const dk = e.dk orelse return error.NoDenseKernels;
-    if (n <= 128) {
-        try grouped(e, ch, n, &.{ sh.w1, sh.w3 }, &.{ x, x }, &.{ d, d }, &.{ b.g, b.u }, &.{ iw, iw }, &.{ .f32, .f32 });
+    if (n <= 16 and sh.w1.dense != 0 and sh.w3.dense != 0 and dk.shared_swiglu != null) {
+        try dense.sharedSwiglu(dk, e.s, sh.w1, sh.w3, x, d, b.h, iw, n, e.c.swiglu_limit);
     } else {
-        try mm(e, ch, sh.w1, x, d, b.g, .fp32, iw);
-        try mm(e, ch, sh.w3, x, d, b.u, .fp32, iw);
+        if (n <= 128) {
+            try grouped(e, ch, n, &.{ sh.w1, sh.w3 }, &.{ x, x }, &.{ d, d }, &.{ b.g, b.u }, &.{ iw, iw }, &.{ .f32, .f32 });
+        } else {
+            try mm(e, ch, sh.w1, x, d, b.g, .fp32, iw);
+            try mm(e, ch, sh.w3, x, d, b.u, .fp32, iw);
+        }
+        try dense.swiglu(dk, e.s, b.g, b.u, iw, b.h, iw, n, iw, e.c.swiglu_limit);
     }
-    try dense.swiglu(dk, e.s, b.g, b.u, iw, b.h, iw, n, iw, e.c.swiglu_limit);
     if (sh.w2.dense == 0) {
         const ed = sh.edit orelse return error.SharedDownNotEdited;
         if (b.y == 0) return error.NoEditBuffer;
@@ -1330,7 +1336,7 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
         return dense.edit(dk, e.s, ed, b.y, d, out, d, d, n, true);
     }
     if (window) return dense.gemv(dk, e.s, sh.w2, b.h, iw, out, d, n, true);
-    try dense.gemm(e.blas, sh.w2, b.h, iw, out, d, n, true);
+    try dense.gemm(e.dk, e.s, e.blas, sh.w2, b.h, iw, out, d, n, true);
 }
 
 /// The VL routing (Gate.forward's bias = where(image_mask, bias_vl, bias)) as the served build runs it (recording v0's

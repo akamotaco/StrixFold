@@ -802,10 +802,14 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     if ((dense_wo_b or dense_wo_a or lay.wo_b_edit != null) and two2d(e) != null) return error.NotPortedYet;
     if (dense_wo_a) {
         const dk = e.dk orelse return error.NoDenseKernels;
-        var col: usize = 0;
-        for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-            try dense.gemvBf16(dk, e.s, wo, rd.o + gi * gk * 2, hl * hd, rd.u + col * 2, uw, R);
-            col += wo.n;
+        if (lay.groups <= 4 and dk.woa_bf16 != null) {
+            try dense.woaBf16(dk, e.s, lay.wo_a[0..lay.groups], rd.o, hl * hd, rd.u, uw, R);
+        } else {
+            var col: usize = 0;
+            for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+                try dense.gemvBf16(dk, e.s, wo, rd.o + gi * gk * 2, hl * hd, rd.u + col * 2, uw, R);
+                col += wo.n;
+            }
         }
     } else {
         var calls: [exl3_linear.gmax]exl3_linear.Call = undefined;
@@ -831,8 +835,11 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     }
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
-    // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
-    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2);
+    // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's weights
+    const sh_g = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w1) else lay.experts.shared_gate;
+    const sh_u = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w3) else lay.experts.shared_up;
+    const sh_d = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w2) else lay.experts.shared_down;
+    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sh_g, sh_u, sh_d }, prefetch_budget / 2);
 }
 
 /// Model.moe of a decode window (shared_side off: SHARED_OVERLAP unset in the served lane): the gate's chunk sums
