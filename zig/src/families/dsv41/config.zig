@@ -240,15 +240,25 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8, why: *Why) !Config {
     return c;
 }
 
-/// The EXL3 checkpoint our kernels read: quant_method exl3, the mul1 codebook.
+/// The checkpoint formats our kernels read: EXL3 (mul1 codebook) or FITQ (explicit "fitq" or unmodified
+/// DeepSeek-V4.1 fp8+fp4 source config accompanying a FITQ rank cache).
 fn quantization(top: std.json.ObjectMap, why: *Why) !void {
     const q = top.get("quantization_config") orelse {
-        why.set("config.json declares no quantization_config; the native DeepSeek-V4.1 kernels read EXL3 checkpoints", .{});
+        why.set("config.json declares no quantization_config; the native DeepSeek-V4.1 kernels read EXL3 or FITQ checkpoints", .{});
         return error.UnsupportedQuantization;
     };
     const m = if (q == .object) q.object.get("quant_method") else null;
-    if (m == null or m.? != .string or !std.mem.eql(u8, m.?.string, "exl3")) {
-        why.set("config.json's quant_method is not exl3; the native DeepSeek-V4.1 kernels read EXL3 checkpoints", .{});
+    if (m == null or m.? != .string) {
+        why.set("config.json's quant_method is missing; expected exl3 or fitq", .{});
+        return error.UnsupportedQuantization;
+    }
+    if (std.mem.eql(u8, m.?.string, "fitq")) return;
+    if (std.mem.eql(u8, m.?.string, "fp8")) {
+        const ed = q.object.get("expert_dtype");
+        if (ed != null and ed.? == .string and std.mem.eql(u8, ed.?.string, "fp4")) return;
+    }
+    if (!std.mem.eql(u8, m.?.string, "exl3")) {
+        why.set("config.json's quant_method is not exl3 or fitq; the native DeepSeek-V4.1 kernels read EXL3 or FITQ checkpoints", .{});
         return error.UnsupportedQuantization;
     }
     const cb = q.object.get("codebook");
