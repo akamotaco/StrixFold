@@ -20,6 +20,7 @@ const engram_aio = @import("engram_aio.zig");
 const exl3_prefill = @import("exl3_prefill.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const dense = @import("dense.zig");
+const fitq_experts = @import("fitq_experts.zig");
 const edit_mod = @import("edit.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const ops_mod = @import("ops.zig");
@@ -171,6 +172,7 @@ pub const Model = struct {
     aux_which: tri_aux.Which = tri_aux.Which.triton, // HIP: TF_DS_AUX, which Triton launches take w-tri's HIP kernels
     aux: tri_aux.Aux = .{}, // their kernels (Engine.t.aux)
     dk: ?dense.Kernels = null, // HIP: dense.hip's kernels, when the kit has them (Engine.dk)
+    fk: ?fitq_experts.Kernels = null, // HIP: fitq_moe.hip's kernels, when the kit has them (Engine.fk)
     edit_id: []const u8 = "", // TF_DS_EDIT's file (edit.zig): its SHA-256's first 16 hex characters, "" when none
     rdma_mod: ?gpu.Module = null, // the RDMA kernels (TP2's ring or world 4's rings)
     ring: ?*prompt.Ring = null,
@@ -271,6 +273,7 @@ pub const Model = struct {
         m.aux_which = tri_aux.Which.triton;
         m.aux = .{};
         m.dk = null;
+        m.fk = null;
         m.edit_id = ""; // (m.* is undefined: field defaults do not apply)
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
         m.spans = .empty;
@@ -441,17 +444,33 @@ pub const Model = struct {
             // kit's functions: the set's errdefer above is all there is to undo)
             try hip_load.coverage(&m.w, &m.pf, &m.lg, &m.exk);
             m.dk = try hip_load.dense(m.kit);
+            m.fk = try hip_load.fitqExperts(m.kit);
         }
         errdefer m.unloadKernels();
         // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's exl3.l2_prefetch
         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
-        // a checkpoint with dense projections (a fine-tuned pack's wo_b / shared w2) needs dense.hip's kernels: refused
-        // here, not at its first round (a CUDA build has none)
-        for (m.w.layers) |lay| if ((lay.wo_b.dense != 0 or (lay.shared != null and lay.shared.?.w2.dense != 0)) and m.dk == null) {
-            std.log.err("layer {d} has a dense projection and the kit has no dense.gemv / dense.swiglu", .{lay.idx});
+        // a checkpoint with dense projections or FITQ experts needs dense.hip / fitq_moe.hip kernels
+        for (m.w.layers) |lay| {
+            const any_dense = lay.wq_a.dense != 0 or lay.wq_b.dense != 0 or lay.wkv.dense != 0 or lay.wo_a[0].dense != 0 or lay.wo_b.dense != 0 or (lay.shared != null and (lay.shared.?.w1.dense != 0 or lay.shared.?.w2.dense != 0));
+            const any_bf16_dense = lay.wq_a.dense != 0 or lay.wq_b.dense != 0 or lay.wkv.dense != 0 or lay.wo_a[0].dense != 0;
+            if (any_dense and m.dk == null) {
+                std.log.err("layer {d} has a dense projection and the kit has no dense.gemv / dense.swiglu", .{lay.idx});
+                return error.MissingKernel;
+            }
+            if (any_bf16_dense and m.dk.?.gemv_bf16 == null) {
+                std.log.err("layer {d} has a bf16-output dense projection and the kit has no dense.gemv_bf16", .{lay.idx});
+                return error.MissingKernel;
+            }
+            if (lay.fitq_experts != null and m.fk == null) {
+                std.log.err("layer {d} has FITQ routed experts and the kit has no fitq.moe.* kernels", .{lay.idx});
+                return error.MissingKernel;
+            }
+        }
+        if (m.w.head.dense != 0 and m.dk == null) {
+            std.log.err("head is dense and the kit has no dense.gemv", .{});
             return error.MissingKernel;
-        };
+        }
         // an edited projection (TF_DS_EDIT) needs dense.hip's edit too (a kit built before it has none)
         var n_edits: usize = 0;
         for (m.w.layers) |lay| {
@@ -503,7 +522,7 @@ pub const Model = struct {
                 m.two.?.rings = &m.rdma_rings.?;
             }
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .fk = if (m.fk) |*k| k else null };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)

@@ -56,8 +56,8 @@ static __device__ inline void tf_ds_dense_load(const uint16_t* p, float (&out)[8
 // A wave's 4 columns over a pass of up to 8 rows: every K tile's weights for the 4 columns are loaded first (16 or 8
 // bytes a lane each: the next tile's while this one's are used), then each row's x (from L1 / L2: the window's rows
 // are read by every wave) folded into its 4 partials. No LDS and no block barrier: the waves run apart.
-template <int E>
-static __device__ void tf_ds_dense_gemv_body(const uint16_t* w, const uint16_t* x, float* y, int32_t k, int32_t n,
+template <int E, bool OutBf16>
+static __device__ void tf_ds_dense_gemv_body(const uint16_t* w, const uint16_t* x, void* y, int32_t k, int32_t n,
                                              int32_t rows, int64_t ldx, int64_t ldy, int32_t accumulate) {
     constexpr int tile = 32 * E;
     const int lane = threadIdx.x & 31;
@@ -116,8 +116,12 @@ static __device__ void tf_ds_dense_gemv_body(const uint16_t* w, const uint16_t* 
                 v += __shfl_xor(v, 2);
                 v += __shfl_xor(v, 1);
                 if (lane == 0 && col < n) {
-                    float* out = y + int64_t(r0 + r) * ldy + col;
-                    *out = accumulate ? *out + v : v;
+                    if constexpr (OutBf16) {
+                        reinterpret_cast<__hip_bfloat16*>(y)[int64_t(r0 + r) * ldy + col] = __float2bfloat16(v);
+                    } else {
+                        float* out = reinterpret_cast<float*>(y) + int64_t(r0 + r) * ldy + col;
+                        *out = accumulate ? *out + v : v;
+                    }
                 }
             }
         }
@@ -130,9 +134,19 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_gemv(const uint16_
                                                                    int32_t n, int32_t rows, int64_t ldx, int64_t ldy,
                                                                    int32_t accumulate) {
     if (k % 256 == 0)
-        tf_ds_dense_gemv_body<8>(w, x, y, k, n, rows, ldx, ldy, accumulate);
+        tf_ds_dense_gemv_body<8, false>(w, x, y, k, n, rows, ldx, ldy, accumulate);
     else
-        tf_ds_dense_gemv_body<4>(w, x, y, k, n, rows, ldx, ldy, accumulate);
+        tf_ds_dense_gemv_body<4, false>(w, x, y, k, n, rows, ldx, ldy, accumulate);
+}
+
+// y [rows, n] bf16 (rows ldy apart) = x [rows, k] bf16 (rows ldx apart) . w^T, w bf16 [n, k].
+extern "C" __global__ void __launch_bounds__(256) tf_ds_dense_gemv_bf16(const uint16_t* w, const uint16_t* x,
+                                                                        __hip_bfloat16* y, int32_t k, int32_t n,
+                                                                        int32_t rows, int64_t ldx, int64_t ldy) {
+    if (k % 256 == 0)
+        tf_ds_dense_gemv_body<8, true>(w, x, y, k, n, rows, ldx, ldy, 0);
+    else
+        tf_ds_dense_gemv_body<4, true>(w, x, y, k, n, rows, ldx, ldy, 0);
 }
 
 // h [rows, width] bf16 (rows ldh apart) = silu(min(g, limit)) * clamp(u, -limit, limit) of g, u fp32 [rows, width]

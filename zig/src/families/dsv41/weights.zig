@@ -61,6 +61,25 @@ pub const Experts = struct {
     shared_down: [2]u64 = .{ 0, 0 },
 };
 
+/// A layer's EP=2 FITQ t3 (3.0 bpw) local routed experts (fitq_moe.hip / fitq_experts.zig).
+pub const FitqExperts = struct {
+    gu_streams: u64,
+    gu_s_row: u64,
+    gu_out_signs: u64,
+    gu_sign_in: u64,
+    down_streams: u64,
+    down_s_row: u64,
+    down_out_signs: u64,
+    down_sign_in: u64,
+    expert_lo: u32,
+    e_local: u32,
+    d: u32,
+    inter: u32,
+    unit_gu: f32,
+    unit_down: f32,
+    c_shift: f32,
+};
+
 pub const Layer = struct {
     idx: u32,
     ratio: u8,
@@ -90,6 +109,7 @@ pub const Layer = struct {
     gate_b: u64 = 0, // [E] f32
     gate_b_vl: u64 = 0, // [E] f32: the routing bias of image-span tokens (the checkpoint's extra gate_bias_vl)
     experts: Experts = undefined, // the routed experts and, unless `shared` is set, the shared one last
+    fitq_experts: ?FitqExperts = null, // EP=2 FITQ t3 routed experts (replaces EXL3 `experts` when set)
     shared: ?SharedFfn = null, // the shared expert alone (w2 dense or edited): experts.count is the routed experts'
     engram_wkv: ?Linear = null, // this rank's hash columns' input rows
     engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
@@ -291,9 +311,99 @@ const Loader = struct {
         return L.upload(tensor, try L.entry(try plan.plainKey(&kb, tensor, dtype)));
     }
 
-    /// linear(prefix, cols, rows): Exl3Linear.from_tensors in strips.
+    /// Uploads a large cache entry directly to GPU in 64 MiB O_DIRECT chunks (avoids page-cache pressure on unified memory).
+    fn uploadLargeCache(L: *Loader, name: []const u8, key: []const u8) !u64 {
+        const c = switch (L.src) {
+            .cache => |c| c,
+            .shards => return L.upload(name, try L.entry(key)),
+        };
+        const e = c.index.get(key) orelse return error.MissingEntry;
+        var b = try gpu.DeviceBuffer.alloc(L.d, @intCast(e.bytes));
+        errdefer b.free();
+        if (L.direct == null) {
+            var path: [64]u8 = undefined;
+            L.direct = dio.File.open(try std.fmt.bufPrintSentinel(&path, "/proc/self/fd/{d}", .{c.file.handle}, 0)) catch null;
+        }
+        const chunk_max: usize = span_piece; // 64 MiB
+        const buf_need = chunk_max + 2 * dio.alignment;
+        if (L.span_buf == null or L.span_buf.?.len < buf_need) {
+            if (L.span_buf) |old| std.heap.page_allocator.free(old);
+            L.span_buf = null;
+            L.span_buf = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(dio.alignment), buf_need);
+        }
+        const buf = L.span_buf.?;
+        const t0 = std.Io.Timestamp.now(c.io, .awake);
+        var done: u64 = 0;
+        while (done < e.bytes) {
+            const want: usize = @intCast(@min(@as(u64, chunk_max), e.bytes - done));
+            const file_off = e.offset + done;
+            if (L.direct) |df| {
+                const base = std.mem.alignBackward(u64, file_off, dio.alignment);
+                const need = dio.span(file_off, want);
+                _ = try df.read(@alignCast(buf[0..need]), base, need);
+                const slice = buf[@intCast(file_off - base)..][0..want];
+                try b.upload(@intCast(done), slice);
+            } else {
+                const slice = buf[0..want];
+                if (try c.file.readPositionalAll(c.io, slice, file_off) != want) return error.ShortRead;
+                try b.upload(@intCast(done), slice);
+            }
+            done += want;
+        }
+        L.span_ns += @intCast(t0.durationTo(std.Io.Timestamp.now(c.io, .awake)).nanoseconds);
+        L.span_bytes += e.bytes;
+        try L.w.buffers.append(L.gpa, b);
+        try L.w.named.append(L.gpa, .{ .name = try L.gpa.dupe(u8, name), .ptr = b.ptr, .len = @intCast(e.bytes) });
+        L.w.bytes += e.bytes;
+        return b.ptr;
+    }
+
+    /// Loads a layer's EP=2 FITQ t3 routed experts from the rank cache.
+    fn fitqExperts(L: *Loader, p: []const u8) !FitqExperts {
+        var kb: [256]u8 = undefined;
+        var nb: [256]u8 = undefined;
+        const mi_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.meta_i32|None", .{p}));
+        if (mi_bytes.len != 16) return error.UnexpectedTensor;
+        const expert_lo: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[0..4], .little));
+        const e_local: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[4..8], .little));
+        const d: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[8..12], .little));
+        const inter: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[12..16], .little));
+        const mf_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.meta_f32|None", .{p}));
+        if (mf_bytes.len != 12) return error.UnexpectedTensor;
+        const unit_gu: f32 = @bitCast(std.mem.readInt(u32, mf_bytes[0..4], .little));
+        const unit_down: f32 = @bitCast(std.mem.readInt(u32, mf_bytes[4..8], .little));
+        const c_shift: f32 = @bitCast(std.mem.readInt(u32, mf_bytes[8..12], .little));
+        const gu_sign_in = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq.gu_sign_in", .{p}), try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.gu_sign_in|None", .{p})));
+        const gu_s_row = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq.gu_s_row", .{p}), try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.gu_s_row|None", .{p})));
+        const gu_out_signs = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq.gu_out_signs", .{p}), try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.gu_out_signs|None", .{p})));
+        const gu_streams = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq.gu_streams", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.gu_streams|None", .{p}));
+        const down_sign_in = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq.down_sign_in", .{p}), try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.down_sign_in|None", .{p})));
+        const down_s_row = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq.down_s_row", .{p}), try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.down_s_row|None", .{p})));
+        const down_out_signs = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq.down_out_signs", .{p}), try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.down_out_signs|None", .{p})));
+        const down_streams = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.fitq.down_streams", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.fitq.down_streams|None", .{p}));
+        return .{
+            .gu_streams = gu_streams,
+            .gu_s_row = gu_s_row,
+            .gu_out_signs = gu_out_signs,
+            .gu_sign_in = gu_sign_in,
+            .down_streams = down_streams,
+            .down_s_row = down_s_row,
+            .down_out_signs = down_out_signs,
+            .down_sign_in = down_sign_in,
+            .expert_lo = expert_lo,
+            .e_local = e_local,
+            .d = d,
+            .inter = inter,
+            .unit_gu = unit_gu,
+            .unit_down = unit_down,
+            .c_shift = c_shift,
+        };
+    }
+
+    /// linear(prefix, cols, rows): dense bf16 when the cache stores part "dense", else Exl3Linear in strips.
     fn linear(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
         var kb: [256]u8 = undefined;
+        if (L.has(try plan.partKey(&kb, prefix, cols, rows, "dense"))) return L.dense(prefix, cols, rows);
         var nb: [256]u8 = undefined;
         const tr = try L.entry(try plan.partKey(&kb, prefix, cols, rows, "tr"));
         const t = try L.shape(try plan.partKey(&kb, prefix, cols, rows, "tr"));
@@ -546,11 +656,39 @@ const Loader = struct {
         var kb2: [256]u8 = undefined;
         var sb: [256]u8 = undefined;
         const dense_w2 = L.has(try plan.partKey(&kb2, try std.fmt.bufPrint(&sb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half, "dense"));
+        const has_fitq = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.fitq.meta_i32|None", .{p}));
         // an edited down runs apart from the table too, as its EXL3 linear, its output edited before it is added
         const w2_edit = if (i < c.layers) try L.edit(i, .shared_w2, c.hidden) else null;
         if (w2_edit != null and dense_w2) return error.EditOfDenseProjection;
-        const shared_alone = dense_w2 or w2_edit != null;
-        lay.experts = try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone);
+        const shared_alone = has_fitq or dense_w2 or w2_edit != null;
+        if (has_fitq) {
+            lay.fitq_experts = try L.fitqExperts(p);
+            lay.experts = .{
+                .trellis = 0,
+                .gate_ptr = 0,
+                .up_ptr = 0,
+                .down_ptr = 0,
+                .gate_k2 = 0,
+                .up_k2 = 0,
+                .down_k2 = 0,
+                .suh_g = 0,
+                .suh_u = 0,
+                .svh_g = 0,
+                .svh_u = 0,
+                .suh_d = 0,
+                .svh_d = 0,
+                .count = @intCast(n_experts),
+                .dims = @intCast(c.hidden),
+                .width = @intCast(xp.gu[1] - xp.gu[0]),
+                .k2_gu = .{ 0, 0 },
+                .k2_d = .{ 0, 0 },
+                .k2_masks = null,
+                .down_k = @intCast(xp.half[1] - xp.half[0]),
+                .down_n = @intCast(if (xp.dcols) |dc| dc[1] - dc[0] else c.hidden),
+            };
+        } else {
+            lay.experts = try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone);
+        }
         if (shared_alone) {
             var pb: [256]u8 = undefined;
             lay.shared = .{

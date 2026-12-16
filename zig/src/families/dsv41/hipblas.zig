@@ -83,13 +83,18 @@ pub const Blas = struct {
         try check(b.api.hipblasSgemm(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), @intCast(k), @ptrFromInt(x), @intCast(k), &zero, @ptrFromInt(out), @intCast(n)), "hipblasSgemm");
     }
 
-    /// out [rows, n] fp32 (rows ldo apart) = x [rows, k] bf16 (rows ldx apart) . w^T, or out + that when `accumulate`
-    /// (beta 1), w bf16 [n, k] (dense.zig's prompt chunks: a dense projection's rank slice): xwT's column-major call
-    /// through GemmEx, bf16 inputs, fp32 output and compute.
-    pub fn gemmBf16(b: *const Blas, w: u64, x: u64, ldx: usize, out: u64, ldo: usize, rows: usize, k: usize, n: usize, accumulate: bool) Error!void {
+    /// out [rows, n] fp32 or bf16 (rows ldo apart) = x [rows, k] bf16 (rows ldx apart) . w^T, or out + that when
+    /// `accumulate` (beta 1), w bf16 [n, k] (dense.zig's prompt chunks): xwT's column-major call through GemmEx,
+    /// bf16 inputs, fp32 compute, fp32 or bf16 output.
+    pub fn gemmBf16Out(b: *const Blas, w: u64, x: u64, ldx: usize, out: u64, ldo: usize, rows: usize, k: usize, n: usize, accumulate: bool, out_bf16: bool) Error!void {
         const one: f32 = 1;
         const beta: f32 = if (accumulate) 1 else 0;
-        try check(b.api.hipblasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), r_16bf, @intCast(k), @ptrFromInt(x), r_16bf, @intCast(ldx), &beta, @ptrFromInt(out), r_32f, @intCast(ldo), compute_32f, gemm_default), "hipblasGemmEx");
+        const c_type: c_int = if (out_bf16) r_16bf else r_32f;
+        try check(b.api.hipblasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, @ptrFromInt(w), r_16bf, @intCast(k), @ptrFromInt(x), r_16bf, @intCast(ldx), &beta, @ptrFromInt(out), c_type, @intCast(ldo), compute_32f, gemm_default), "hipblasGemmEx");
+    }
+
+    pub fn gemmBf16(b: *const Blas, w: u64, x: u64, ldx: usize, out: u64, ldo: usize, rows: usize, k: usize, n: usize, accumulate: bool) Error!void {
+        return b.gemmBf16Out(w, x, ldx, out, ldo, rows, k, n, accumulate, false);
     }
 
     /// torch.matmul of x [rows, k] fp32 and v [1, k] fp32 transposed (the DSpark confidence head): out [rows] fp32

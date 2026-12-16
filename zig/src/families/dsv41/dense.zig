@@ -9,7 +9,12 @@ const weights = @import("weights.zig");
 const blas = @import("blas.zig");
 
 /// dense.hip's kernels (hip_load.zig binds them; absent from a kit without the dense group).
-pub const Kernels = struct { gemv: gpu.Function, swiglu: gpu.Function, edit: ?gpu.Function = null }; // edit: newer kits
+pub const Kernels = struct {
+    gemv: gpu.Function,
+    swiglu: gpu.Function,
+    edit: ?gpu.Function = null,
+    gemv_bf16: ?gpu.Function = null,
+};
 
 /// The output columns a GEMV block owns (dense.hip: 8 waves of 4).
 pub const block_cols = 32;
@@ -33,13 +38,37 @@ pub fn gemv(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: us
     try gpu.launch.launch(k.gemv, .{ .grid = .{ .x = @intCast((l.n + block_cols - 1) / block_cols) }, .block = .{ .x = 256 } }, s, &a);
 }
 
-/// The same product for a prompt chunk: hipBLAS GemmEx (HIP builds only).
-pub fn gemm(b: *const blas.Blas, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool) !void {
+/// y [rows, l.n] bf16 (rows ldy elements apart) = x [rows, l.k] bf16 (rows ldx elements apart) . l^T.
+pub fn gemvBf16(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize) !void {
+    const f = k.gemv_bf16 orelse return error.MissingKernel;
+    if (l.dense == 0) return error.NotDense;
+    if (rows == 0) return;
+    if (l.k % 128 != 0 or l.dense % 16 != 0 or ldx < l.k or ldy < l.n) return error.UnsupportedShape;
+    var a: gpu.Args = .{};
+    a.add(l.dense);
+    a.add(x);
+    a.add(y);
+    a.add(@as(i32, @intCast(l.k)));
+    a.add(@as(i32, @intCast(l.n)));
+    a.add(@as(i32, @intCast(rows)));
+    a.add(@as(i64, @intCast(ldx)));
+    a.add(@as(i64, @intCast(ldy)));
+    a.add(@as(i32, 0));
+    try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast((l.n + block_cols - 1) / block_cols) }, .block = .{ .x = 256 } }, s, &a);
+}
+
+/// The same product for a prompt chunk: hipBLAS GemmEx (HIP builds only), fp32 or bf16 output.
+pub fn gemmOut(b: *const blas.Blas, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool, out_bf16: bool) !void {
     if (l.dense == 0) return error.NotDense;
     if (rows == 0) return;
     if (comptime gpu.backend == .hip) {
-        try b.gemmBf16(l.dense, x, ldx, y, ldy, rows, l.k, l.n, accumulate);
+        try b.gemmBf16Out(l.dense, x, ldx, y, ldy, rows, l.k, l.n, accumulate, out_bf16);
     } else return error.NotPortedYet;
+}
+
+/// The same product for a prompt chunk: hipBLAS GemmEx (HIP builds only), fp32 output.
+pub fn gemm(b: *const blas.Blas, l: weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize, accumulate: bool) !void {
+    return gemmOut(b, l, x, ldx, y, ldy, rows, accumulate, false);
 }
 
 /// h [rows, width] bf16 (rows ldh apart) = silu(min(g, limit)) * clamp(u, -limit, limit) of g, u fp32 (rows ld apart).

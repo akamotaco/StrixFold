@@ -33,6 +33,7 @@ const exact = @import("exact.zig");
 const tri_index = @import("tri_index.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const dense = @import("dense.zig");
+const fitq_experts = @import("fitq_experts.zig");
 const prompt2d = @import("prompt2d.zig");
 const rdma = @import("rdma.zig");
 
@@ -139,6 +140,7 @@ pub const Engine = struct {
     ring: ?*Ring = null, // TP2 on CUDA: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
     staging: ?*gpu.Staging = null, // host bytes to the device (upload); required on HIP, where pageable copies are not staged
     dk: ?*const dense.Kernels = null, // dense.hip's GEMV and swiglu (weights with a dense projection need them)
+    fk: ?*const fitq_experts.Kernels = null, // fitq_moe.hip's kernels (EP=2 FITQ t3 routed experts)
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
     // half (colHalf of its linear: its strips' words and svh, and its suh); null: the fp32 projections exchange
     engram_peer: [2]?weights.Linear = .{ null, null },
@@ -281,6 +283,7 @@ pub const Chunk = struct {
     // Model._moe_scratch's decode scratch: windows under 64 rows (a prompt's small chunk, every decode round), one for
     // every layer of the same slots and experts, its epoch carried from call to call
     xsd: exl3_experts.DecodeScratch,
+    fitq: ?fitq_experts.Scratch = null, // EP=2 FITQ routed MoE scratch (when layers have fitq_experts)
     gl: u64, // fp32 [16, D / 256, experts]: rowmm_gate's chunk sums (chunks of up to 16 rows)
     cidxp: u64 = 0, // int64 [cap, index_topk + 16]: the selection padded with -1 to whole 16-column tiles
     // Engram (zero when no layer has it)
@@ -459,15 +462,56 @@ pub const Chunk = struct {
             ch.kv = try a.take(cap * en * 2);
             break;
         }
-        const sz = exl3_experts.Scratch.sizes(cap, sl, ex.dims, ex.width, ex.count);
-        var xs: exl3_experts.Scratch = undefined;
-        xs.rows = cap;
-        xs.slots = sl;
-        inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d", "order", "jobs", "meta" }, 0..) |f, j| {
-            @field(xs, f) = try a.take(sz[j]);
+        var has_fitq = false;
+        var has_exl3_exp = false;
+        var fex_proto: weights.FitqExperts = undefined;
+        for (e.w.layers) |lay| {
+            if (lay.fitq_experts) |fex| {
+                if (!has_fitq) fex_proto = fex;
+                has_fitq = true;
+            } else {
+                has_exl3_exp = true;
+            }
         }
-        ch.xs = xs;
-        ch.xsd = try decodeScratch(e, a, ex, sl);
+        ch.fitq = null;
+        if (has_fitq) {
+            const fsz = fitq_experts.Scratch.sizes(cap, c.top_k, fex_proto.d, fex_proto.inter, fex_proto.e_local);
+            var fsc: fitq_experts.Scratch = .{
+                .cap = cap,
+                .top_k = c.top_k,
+                .e_local = fex_proto.e_local,
+                .act_i8 = 0,
+                .act_scale = 0,
+                .act_sum = 0,
+                .mid = 0,
+                .down_out = 0,
+                .rows_token = 0,
+                .rows_expert = 0,
+                .slot_to_pos = 0,
+                .groups = 0,
+                .bounds = 0,
+                .counters = 0,
+            };
+            inline for (.{ "act_i8", "act_scale", "act_sum", "mid", "down_out", "rows_token", "rows_expert", "slot_to_pos", "groups", "bounds", "counters" }, 0..) |f, j| {
+                @field(fsc, f) = try a.take(fsz[j]);
+            }
+            ch.fitq = fsc;
+        }
+        var sz: [14]usize = @splat(0);
+        if (has_exl3_exp) {
+            sz = exl3_experts.Scratch.sizes(cap, sl, ex.dims, ex.width, ex.count);
+            var xs: exl3_experts.Scratch = undefined;
+            xs.rows = cap;
+            xs.slots = sl;
+            inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d", "order", "jobs", "meta" }, 0..) |f, j| {
+                @field(xs, f) = try a.take(sz[j]);
+            }
+            ch.xs = xs;
+            ch.xsd = try decodeScratch(e, a, ex, sl);
+        } else {
+            ch.xs = std.mem.zeroes(exl3_experts.Scratch);
+            ch.xsd = std.mem.zeroes(exl3_experts.DecodeScratch);
+        }
         ch.gl = try a.take(16 * (d / 256) * c.experts * 4);
         // prefill.Workspace: the largest prompt GEMM's rotated input and W_q (fp16) over every layer, and the Hadamard
         var max_xk: usize = 0;
@@ -496,7 +540,10 @@ pub const Chunk = struct {
                 max_kn = @max(max_kn, @as(usize, l.k) * l.n);
             }
         }
-        ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
+        ch.ws = if (max_xk > 0 and max_kn > 0)
+            .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) }
+        else
+            .{ .xh = 0, .w = 0, .h = 0 };
         ch.blas_ws = try a.take(blas.Blas.workspace_bytes);
         // grouped linears: every layer's counters (int32 [8 N / 128], zeros, left zero by each launch), the largest
         // group's rotated rows and partials at 128 rows
@@ -529,15 +576,20 @@ pub const Chunk = struct {
             try addLinear(e, &ch, a, ds.main_proj, &max_gk, &max_gz);
         }
         ch.taps = try a.take(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
-        ch.gxh = try a.take(128 * max_gk * 2);
-        ch.gz = try a.take(@max(max_gz, 1) * 4);
+        ch.gxh = if (max_gk > 0) try a.take(128 * max_gk * 2) else 0;
+        ch.gz = if (max_gz > 0) try a.take(max_gz * 4) else 0;
         // the scratch as experts.py makes it: zeros, the member lists -1
-        for ([_]u64{ xs.xg, xs.xu, xs.xd, xs.z, xs.no_y, xs.ids, xs.count, xs.counts }, [_]usize{ sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7] }) |p, n| try fill(e, p, 0, n);
-        try fill32(e, xs.members, 0xffffffff, sz[8] / 4);
+        if (has_exl3_exp) {
+            const xs = ch.xs;
+            for ([_]u64{ xs.xg, xs.xu, xs.xd, xs.z, xs.no_y, xs.ids, xs.count, xs.counts }, [_]usize{ sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7] }) |p, n| try fill(e, p, 0, n);
+            try fill32(e, xs.members, 0xffffffff, sz[8] / 4);
+        }
         try fill(e, ch.neg, 0xff, cap * 8);
-        var had: [128 * 128]u16 = undefined;
-        exl3_prefill.hadamard(&had);
-        try upload(e, ch.ws.h, &had, had.len * 2);
+        if (ch.ws.h != 0) {
+            var had: [128 * 128]u16 = undefined;
+            exl3_prefill.hadamard(&had);
+            try upload(e, ch.ws.h, &had, had.len * 2);
+        }
         return ch;
     }
 };
@@ -545,13 +597,17 @@ pub const Chunk = struct {
 /// A layer's linears in the chunk's grouped-linear sizes (its attention input group, its wo_a group, each alone at 128
 /// rows) and each one's split-K counters (Chunk.init).
 fn layerLinears(e: *const Engine, ch: *Chunk, a: *Arena, lay: weights.Layer, max_gk: *usize, max_gz: *usize) !void {
-    const in_group = [_]weights.Linear{ lay.wq_a, lay.wkv };
-    max_gk.* = @max(max_gk.*, lay.wq_a.k + lay.wkv.k);
-    max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&in_group, 128));
-    var wo_k: usize = 0;
-    for (lay.wo_a[0..lay.groups]) |wo| wo_k += wo.k;
-    max_gk.* = @max(max_gk.*, wo_k);
-    max_gz.* = @max(max_gz.*, exl3_linear.zFloats(lay.wo_a[0..lay.groups], 128));
+    if (lay.wq_a.dense == 0 and lay.wkv.dense == 0) {
+        const in_group = [_]weights.Linear{ lay.wq_a, lay.wkv };
+        max_gk.* = @max(max_gk.*, lay.wq_a.k + lay.wkv.k);
+        max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&in_group, 128));
+    }
+    if (lay.wo_a[0].dense == 0) {
+        var wo_k: usize = 0;
+        for (lay.wo_a[0..lay.groups]) |wo| wo_k += wo.k;
+        max_gk.* = @max(max_gk.*, wo_k);
+        max_gz.* = @max(max_gz.*, exl3_linear.zFloats(lay.wo_a[0..lay.groups], 128));
+    }
     var ls: [16]?weights.Linear = @splat(null);
     ls[0] = lay.wq_a;
     ls[1] = lay.wkv;
@@ -564,10 +620,11 @@ fn layerLinears(e: *const Engine, ch: *Chunk, a: *Arena, lay: weights.Layer, max
     ls[11] = lay.idx_wk;
     ls[12] = lay.engram_wkv;
     if (lay.shared) |sh| {
-        // the shared expert alone: gate and up as one group
-        const g = [_]weights.Linear{ sh.w1, sh.w3 };
-        max_gk.* = @max(max_gk.*, sh.w1.k + sh.w3.k);
-        max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&g, 128));
+        if (sh.w1.dense == 0 and sh.w3.dense == 0) {
+            const g = [_]weights.Linear{ sh.w1, sh.w3 };
+            max_gk.* = @max(max_gk.*, sh.w1.k + sh.w3.k);
+            max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&g, 128));
+        }
         ls[13] = sh.w1;
         ls[14] = sh.w3;
         ls[15] = sh.w2; // an edited block's EXL3 down (addLinear skips a dense one)
@@ -643,13 +700,31 @@ pub fn counterOf(ch: *const Chunk, l: weights.Linear) !u64 {
 pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const exl3_linear.DType) !void {
     if (m == 0 or m > 128 or ls.len > 8) return error.NotADecodeWindow;
     var calls: [8]exl3_linear.Call = undefined;
+    var n_exl3: usize = 0;
     var off: usize = 0;
     for (ls, 0..) |l, i| {
-        calls[i] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
+        if (l.dense != 0) {
+            const out_bf16 = types[i] == .bf16;
+            if (m <= 16) {
+                const dk = e.dk orelse return error.NoDenseKernels;
+                if (out_bf16) {
+                    try dense.gemvBf16(dk, e.s, l, xs[i], ldxs[i], outs[i], ldos[i], m);
+                } else {
+                    try dense.gemv(dk, e.s, l, xs[i], ldxs[i], outs[i], ldos[i], m, false);
+                }
+            } else {
+                try dense.gemmOut(e.blas, l, xs[i], ldxs[i], outs[i], ldos[i], m, false, out_bf16);
+            }
+            continue;
+        }
+        calls[n_exl3] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
         off += m * l.k;
+        n_exl3 += 1;
     }
-    try exl3_linear.rotMany(e.lin, e.s, calls[0..ls.len], m, true);
-    try exl3_linear.glinear(e.lin, e.s, calls[0..ls.len], m, ch.gz, true, true);
+    if (n_exl3 > 0) {
+        try exl3_linear.rotMany(e.lin, e.s, calls[0..n_exl3], m, true);
+        try exl3_linear.glinear(e.lin, e.s, calls[0..n_exl3], m, ch.gz, true, true);
+    }
 }
 
 /// Exl3Group.rotated on m rows already rotated into each call's xh (a kernel that folds the rotation in wrote them):
@@ -800,9 +875,16 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
 /// mm(layer, x, out_dtype) of m rows: the prompt GEMM beyond 128 rows, the layer's own group (GROUPED) up to 128.
 fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize) !void {
     if (l.dense != 0) {
-        // a dense projection (fp32 out: wo_b, the shared expert's down): hipBLAS for every prompt chunk
-        if (out_type != .fp32) return error.UnsupportedDType;
-        return dense.gemm(e.blas, l, x, ldx, out, os, m, false);
+        const out_bf16 = switch (out_type) {
+            .bf16 => true,
+            .fp32 => false,
+        };
+        if (m <= 16) {
+            const dk = e.dk orelse return error.NoDenseKernels;
+            if (out_bf16) return dense.gemvBf16(dk, e.s, l, x, ldx, out, os, m);
+            return dense.gemv(dk, e.s, l, x, ldx, out, os, m, false);
+        }
+        return dense.gemmOut(e.blas, l, x, ldx, out, os, m, false, out_bf16);
     }
     if (m > 128) return exl3_prefill.matmul(e.pf, e.t, ch.ws, l, x, .bf16, ldx, out, out_type, os, m);
     const dt: exl3_linear.DType = switch (out_type) {
@@ -1157,8 +1239,19 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     ch.route_kc = kc;
     try routeSpans(e, ch, lay, shared_id, sl, kc);
     if (two2d(e)) |t| {
-        if (lay.shared != null) return error.NotPortedYet; // (a dense shared expert on the 2D split)
+        if (lay.shared != null or lay.fitq_experts != null) return error.NotPortedYet; // (a dense shared expert or FITQ on the 2D split)
         return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
+    }
+    if (lay.fitq_experts) |fex| {
+        const fk = e.fk orelse return error.NoFitqKernels;
+        const fsc = ch.fitq orelse return error.NoFitqScratch;
+        if (n < fitq_experts.prefill_min_rows) {
+            try fitq_experts.decode(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+        } else {
+            try fitq_experts.prompt(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
+        }
+        if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), n <= 16);
+        return;
     }
     var pick = ch.pick;
     var wts = ch.wts;
@@ -1369,7 +1462,7 @@ fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usiz
     const m = n * k;
     // by AIO on the prompt's ring when it is open (the main thread reads by it only after joining this one)
     if (eh.paio) |aio| try aioGather(aio, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]) else try eh.pool.gather(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
-    engram.decodeRows(eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
+    engram.decodeRowsFmt(t.format, eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
     eh.ahead_ready[j] = true;
 }
 
@@ -1423,7 +1516,7 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
             for (0..k) |j| eh.flat[r * k + j] = eh.hashes[(r * eh.hasher.layers + l) * cols + eh.lo + j];
         }
         if (eh.paio) |aio| try aioGather(aio, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]) else try eh.pool.gather(t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
-        engram.decodeRows(eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.row_w], m, t.row_w, t.row_s, 8); // the rows on 8 threads
+        engram.decodeRowsFmt(t.format, eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.row_w], m, t.row_w, t.row_s, 8); // the rows on 8 threads
     }
     if (m * t.row_w != n * ew.k) return error.EngramShape;
     if (prof) eh.p_rows += lap(e, eh, &tq);
@@ -1566,6 +1659,7 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
     for (e.c.engram_layers.slice()[0..ne], 0..) |li16, j| {
         const li: usize = li16;
         const ew = e.w.layers[li].engram_wkv orelse continue;
+        if (ew.dense != 0) continue; // dense engram_wkv keeps the projections exchange without EXL3 strip exchange
         const mine = colHalf(ew, 1 - r); // the peer's columns, as the peer projects this rank's rows with them
         const st = exl3_linear.strides(ew);
         const wb = std.mem.alignForward(usize, (mine.n / 128) * @as(usize, @intCast(st[1])) * 4, 256);
@@ -1603,9 +1697,14 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
 /// Column half `half` of a linear (N a multiple of 256): its 128-column strips' words and its svh, with the whole
 /// linear's decode plan (plan_n), so each column is computed exactly as by the whole.
 fn colHalf(l: weights.Linear, half: usize) weights.Linear {
-    const s = exl3_linear.strides(l);
     const hn = l.n / 2;
     var p = l;
+    if (l.dense != 0) {
+        p.dense = l.dense + half * hn * @as(u64, l.k) * 2;
+        p.n = hn;
+        return p;
+    }
+    const s = exl3_linear.strides(l);
     p.words = l.words + half * (hn / 128) * @as(u64, @intCast(s[1])) * 4;
     p.svh = l.svh + half * hn * 2;
     p.n = hn;

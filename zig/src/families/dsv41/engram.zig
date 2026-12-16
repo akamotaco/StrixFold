@@ -2,6 +2,7 @@
 //! computes it with numpy) and the FP8 row decode. Rows themselves are read by the I/O module.
 const std = @import("std");
 const Config = @import("config.zig").Config;
+const engram_io = @import("engram_io.zig");
 
 pub const max_layers = 2;
 pub const max_ngram = 4;
@@ -136,6 +137,24 @@ pub fn decodeRow(w: []const u8, s: []const u8, out: []u16) void {
     }
 }
 
+/// One row's FITQ int8row values: uint8 u (centered at 128) times one fp16 row scale (2 bytes little-endian),
+/// rounded to bf16.
+pub fn decodeRowInt8Row(w: []const u8, s: []const u8, out: []u16) void {
+    const h: f16 = @bitCast(std.mem.readInt(u16, s[0..2], .little));
+    const sc: f32 = @floatCast(h);
+    for (w, out) |b, *o| {
+        const v: f32 = @floatFromInt(@as(i32, b) - 128);
+        o.* = bf16(sc * v);
+    }
+}
+
+pub fn decodeRowFmt(fmt: engram_io.Format, w: []const u8, s: []const u8, out: []u16) void {
+    switch (fmt) {
+        .fp8_e4m3 => decodeRow(w, s, out),
+        .int8row => decodeRowInt8Row(w, s, out),
+    }
+}
+
 /// e4m3 of every byte.
 const e4m3_table: [256]f32 = blk: {
     @setEvalBranchQuota(20000);
@@ -144,26 +163,30 @@ const e4m3_table: [256]f32 = blk: {
     break :blk t;
 };
 
-/// decodeRow over m rows (row_w values and row_s scales each, rows back to back), on `threads` threads when the rows
+/// decodeRowFmt over m rows (row_w values and row_s scales each, rows back to back), on `threads` threads when the rows
 /// are many (a prompt chunk's: 2,048 rows x 12 columns), else on this one.
-pub fn decodeRows(w: []const u8, s: []const u8, out: []u16, m: usize, row_w: usize, row_s: usize, threads: usize) void {
+pub fn decodeRowsFmt(fmt: engram_io.Format, w: []const u8, s: []const u8, out: []u16, m: usize, row_w: usize, row_s: usize, threads: usize) void {
     const Part = struct {
-        fn run(pw: []const u8, ps: []const u8, po: []u16, lo: usize, hi: usize, rw: usize, rs: usize) void {
-            for (lo..hi) |i| decodeRow(pw[i * rw ..][0..rw], ps[i * rs ..][0..rs], po[i * rw ..][0..rw]);
+        fn run(pf: engram_io.Format, pw: []const u8, ps: []const u8, po: []u16, lo: usize, hi: usize, rw: usize, rs: usize) void {
+            for (lo..hi) |i| decodeRowFmt(pf, pw[i * rw ..][0..rw], ps[i * rs ..][0..rs], po[i * rw ..][0..rw]);
         }
     };
     const n = if (m * row_w < 1 << 20) 1 else @min(threads, max_decode_threads);
-    if (n <= 1) return Part.run(w, s, out, 0, m, row_w, row_s);
+    if (n <= 1) return Part.run(fmt, w, s, out, 0, m, row_w, row_s);
     var th: [max_decode_threads]?std.Thread = @splat(null);
     const per = (m + n - 1) / n;
     for (1..n) |k| {
         const lo = @min(m, k * per);
         const hi = @min(m, lo + per);
-        th[k] = std.Thread.spawn(.{}, Part.run, .{ w, s, out, lo, hi, row_w, row_s }) catch null;
-        if (th[k] == null) Part.run(w, s, out, lo, hi, row_w, row_s);
+        th[k] = std.Thread.spawn(.{}, Part.run, .{ fmt, w, s, out, lo, hi, row_w, row_s }) catch null;
+        if (th[k] == null) Part.run(fmt, w, s, out, lo, hi, row_w, row_s);
     }
-    Part.run(w, s, out, 0, @min(m, per), row_w, row_s);
+    Part.run(fmt, w, s, out, 0, @min(m, per), row_w, row_s);
     for (th[1..n]) |t| if (t) |x| x.join();
+}
+
+pub fn decodeRows(w: []const u8, s: []const u8, out: []u16, m: usize, row_w: usize, row_s: usize, threads: usize) void {
+    decodeRowsFmt(.fp8_e4m3, w, s, out, m, row_w, row_s, threads);
 }
 const max_decode_threads = 16;
 
@@ -266,4 +289,21 @@ test "FP8 rows decode as the GPU does: exact values, power-of-two scales, bf16 r
     try std.testing.expectEqual(@as(u16, 0x3f80), bf16(1.0));
     try std.testing.expectEqual(@as(u16, 0x3f80), bf16(@bitCast(@as(u32, 0x3f808000)))); // a tie rounds to even
     try std.testing.expectEqual(@as(u16, 0x3f82), bf16(@bitCast(@as(u32, 0x3f818000))));
+}
+
+test "FITQ int8row rows decode as HalfToFloat(scale) * (u8 - 128) rounded to bf16" {
+    const sc_f16: f16 = 0.25;
+    var s: [2]u8 = undefined;
+    std.mem.writeInt(u16, &s, @bitCast(sc_f16), .little);
+    const w = [_]u8{ 128, 132, 124, 255, 0 };
+    var out: [5]u16 = undefined;
+    decodeRowInt8Row(&w, &s, &out);
+    try std.testing.expectEqual(bf16(0.0), out[0]);
+    try std.testing.expectEqual(bf16(1.0), out[1]);
+    try std.testing.expectEqual(bf16(-1.0), out[2]);
+    try std.testing.expectEqual(bf16(0.25 * 127.0), out[3]);
+    try std.testing.expectEqual(bf16(0.25 * -128.0), out[4]);
+    var out2: [5]u16 = undefined;
+    decodeRowsFmt(.int8row, &w, &s, &out2, 1, 5, 2, 1);
+    try std.testing.expectEqualSlices(u16, &out, &out2);
 }

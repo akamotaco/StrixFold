@@ -23,6 +23,7 @@ const tri_index = @import("tri_index.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const dense = @import("dense.zig");
+const fitq_experts = @import("fitq_experts.zig");
 const round2d = @import("round2d.zig");
 const exl3_experts2d = @import("exl3_experts2d.zig");
 const engram = @import("engram.zig");
@@ -375,9 +376,13 @@ pub const Round = struct {
         rd.hg = try a.take(e.world * R * hh * 4);
         rd.logits = try a.take(R * e.world * hh * 4);
         rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
-        // wo_a_rot's suh: the slices' suh one after another (torch.cat's bytes)
+        // wo_a_rot's suh: the slices' suh one after another (torch.cat's bytes); unused when wo_a is dense
         rd.wo_suh = try gpa.alloc(u64, w.layers.len);
         for (w.layers, 0..) |lay, li| {
+            if (lay.wo_a[0].dense != 0) {
+                rd.wo_suh[li] = 0;
+                continue;
+            }
             var k: usize = 0;
             for (lay.wo_a[0..lay.groups]) |wo| k += wo.k;
             const dst = try a.take(k * 2);
@@ -625,9 +630,19 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const nb: usize = if (ratio != 0) rd.bucket / ratio else 0;
     const idx_all = has_idx and li != c.candidate_source and nb <= c.index_topk;
     const need_iq = has_idx and !idx_all;
-    // q_proj with kv (rot_q): q's RMSNorm writes wq_b's (and the indexer wq_b's) rotated rows and the window KV into
-    // the ring in one launch; wq_b's epilogue applies q's RoPE
-    {
+    // q_proj with kv (rot_q): when wq_b is dense, run plain rmsnorm + kv_norm_rope + dense GEMV + ropeHeads;
+    // when EXL3, qKvNorm writes wq_b's rotated rows and the window KV in one launch and wq_b's epilogue applies RoPE.
+    if (lay.wq_b.dense != 0) {
+        const dk = e.dk orelse return error.NoDenseKernels;
+        try tri_basic.rmsnorm(t, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
+        try tri_norm.kvNormRope(t, rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), c.eps, true, rd_dim, rd.kout, R, hd);
+        try dense.gemvBf16(dk, e.s, lay.wq_b, rd.qr, lay.wq_a.n, rd.q, lay.wq_b.n, R);
+        try tri_norm.ropeHeads(t, rd.q, rope.cos, rope.sin, pos, rd_dim, false, R, hl, hd);
+        if (need_iq) {
+            const iqb = lay.idx_wq_b.?;
+            try dense.gemvBf16(dk, e.s, iqb, rd.qr, lay.wq_a.n, rd.iq, iqb.n, R);
+        }
+    } else {
         var rot: [2]tri_norm.Rot = undefined;
         var calls: [2]exl3_linear.Call = undefined;
         var n: usize = 0;
@@ -754,8 +769,9 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
     }
     try rd.mark(e, .a_idx);
-    // rot_attn: the merge applies the inverse RoPE and writes wo_a's rotated input rows; wo_ab with its fold
+    // rot_attn: EXL3 wo_a folds inverse RoPE + input rotation into the merge; dense wo_a merges directly then applies ropeHeads.
     const gk = lay.wo_a[0].k;
+    const dense_wo_a = lay.wo_a[0].dense != 0;
     try tri_attn.sparseAttn(t, .{
         .q = rd.q,
         .out = rd.o,
@@ -776,24 +792,34 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         .wbase = rd.g(.wbase),
         .cbase = cbase,
         .ring_rows = ring_rows,
-        .rot = .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
+        .rot = if (dense_wo_a) null else .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
         .parts = .{ .pm = rd.pm_, .pl = rd.pl_, .po = rd.po_ },
     });
+    if (dense_wo_a) try tri_norm.ropeHeads(t, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
     try rd.mark(e, .a_core);
-    var calls: [exl3_linear.gmax]exl3_linear.Call = undefined;
     const uw = lay.groups * lay.wo_a[0].n;
-    var col: usize = 0;
-    var off: usize = 0;
-    // a dense wo_b (weights.Linear.dense) reads u as it is: wo_a's epilogue rotates no rows for it
     const dense_wo_b = lay.wo_b.dense != 0;
-    if ((dense_wo_b or lay.wo_b_edit != null) and two2d(e) != null) return error.NotPortedYet;
-    for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-        const rot: ?exl3_linear.RotOut = if (two2d(e)) |tw| round2d.woRot(tw, lay, col) else if (dense_wo_b) null else .{ .suh = lay.wo_b.suh, .xh = rd.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) };
-        calls[gi] = .{ .layer = wo, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xhwo + off * 2, .y = rd.u + col * 2, .ldy = @intCast(uw), .y_dtype = .bf16, .counters = 0, .rot = rot };
-        col += wo.n;
-        off += R * wo.k;
+    if ((dense_wo_b or dense_wo_a or lay.wo_b_edit != null) and two2d(e) != null) return error.NotPortedYet;
+    if (dense_wo_a) {
+        const dk = e.dk orelse return error.NoDenseKernels;
+        var col: usize = 0;
+        for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+            try dense.gemvBf16(dk, e.s, wo, rd.o + gi * gk * 2, hl * hd, rd.u + col * 2, uw, R);
+            col += wo.n;
+        }
+    } else {
+        var calls: [exl3_linear.gmax]exl3_linear.Call = undefined;
+        var col: usize = 0;
+        var off: usize = 0;
+        // a dense wo_b (weights.Linear.dense) reads u as it is: wo_a's epilogue rotates no rows for it
+        for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+            const rot: ?exl3_linear.RotOut = if (two2d(e)) |tw| round2d.woRot(tw, lay, col) else if (dense_wo_b) null else .{ .suh = lay.wo_b.suh, .xh = rd.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) };
+            calls[gi] = .{ .layer = wo, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xhwo + off * 2, .y = rd.u + col * 2, .ldy = @intCast(uw), .y_dtype = .bf16, .counters = 0, .rot = rot };
+            col += wo.n;
+            off += R * wo.k;
+        }
+        try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
     }
-    try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
     try rd.mark(e, .a_woa);
     if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
     try rd.mark(e, .a_x);
@@ -820,7 +846,13 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     // the shared expert's id, in every row's last slot: the table's last entry, or past it when it runs alone
     try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - @intFromBool(lay.shared == null), rd.pick, rd.mw, R, c.experts, sl);
     try rd.mark(e, .m_rt);
-    if (lay.shared) |sh| {
+    if (lay.fitq_experts) |fex| {
+        if (two2d(e) != null) return error.NotPortedYet;
+        const fk = e.fk orelse return error.NoFitqKernels;
+        const fsc = ch.fitq orelse return error.NoFitqScratch;
+        try fitq_experts.decode(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
+        if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
+    } else if (lay.shared) |sh| {
         // the routed slots through the table, then the shared expert alone added after them (its weight-1 slot last)
         if (two2d(e) != null) return error.NotPortedYet;
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
@@ -1224,7 +1256,7 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const A
     const t2 = stamp(eh);
     const w0 = f0 * tbl.row_w;
     const s0 = f0 * tbl.row_s;
-    for (0..m) |i| engram.decodeRow(eh.w[w0 + i * tbl.row_w ..][0..tbl.row_w], eh.s[s0 + i * tbl.row_s ..][0..tbl.row_s], eh.rows[w0 + i * tbl.row_w ..][0..tbl.row_w]);
+    for (0..m) |i| engram.decodeRowFmt(tbl.format, eh.w[w0 + i * tbl.row_w ..][0..tbl.row_w], eh.s[s0 + i * tbl.row_s ..][0..tbl.row_s], eh.rows[w0 + i * tbl.row_w ..][0..tbl.row_w]);
     const t3 = stamp(eh);
     try prompt.upload(e, rd.e_in, eh.rows[w0..].ptr, m * tbl.row_w * 2);
     if (eh.io != null) {

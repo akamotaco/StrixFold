@@ -20,6 +20,7 @@ const exl3_experts = @import("exl3_experts.zig");
 const weights = @import("weights.zig");
 const tri_aux = @import("tri_aux.zig");
 const dense_mod = @import("dense.zig");
+const fitq_experts = @import("fitq_experts.zig");
 const vit_hip = @import("vit_hip.zig");
 
 /// The parameter lists, field for field in the order ops.zig and exact.zig add them (u64: a device address or a u64).
@@ -77,6 +78,8 @@ pub const params = struct {
     pub const GroupedCp = extern struct { xa: u64, xb: u64, wa: u64, wb: u64, ka: u64, kb: u64, ids: u64, count: u64, members: u64, z: u64, k: i32, n: i32, p: i32, splits: i32, maxm: i32, slots: i32, epi: exl3_experts.DecodeEpi };
     // exl3_experts.zig pfPlan: every exl3.pf_experts kernel takes the plan's one by-value struct (232 B)
     pub const PfExperts = extern struct { a: exl3_experts.PfArgs };
+    // fitq_experts.zig: every fitq.moe.* kernel takes tf_ds_fitq_moe_args (240 B)
+    pub const FitqMoe = extern struct { a: fitq_experts.Args };
 };
 
 /// The EXL3 by-value arguments have one definition for hipcc and Zig: abi.h's structs. The family's Zig structs must
@@ -100,6 +103,7 @@ comptime {
     sameLayout(tri_aux.AttnArgs, C.tf_ds_aux_attn_args);
     sameLayout(tri_aux.IndexArgs, C.tf_ds_aux_index_args);
     sameLayout(tri_aux.HcMixArgs, C.tf_ds_aux_hc_mix_args);
+    sameLayout(fitq_experts.Args, C.tf_ds_fitq_moe_args);
     if (C.TF_DS_EXL3_GMAX != exl3_linear.gmax) @compileError("abi.h TF_DS_EXL3_GMAX is not exl3_linear.gmax");
 }
 
@@ -119,7 +123,30 @@ pub fn dense(kit: *const gpu.Kit) !?dense_mod.Kernels {
     const gemv = try optional(kit, "dense.gemv", params.DenseGemv);
     const swiglu = try optional(kit, "dense.swiglu", params.DenseSwiglu);
     if (gemv == null and swiglu == null) return null;
-    return .{ .gemv = gemv orelse return error.MissingKernel, .swiglu = swiglu orelse return error.MissingKernel, .edit = try optional(kit, "dense.edit", params.DenseEdit) };
+    return .{
+        .gemv = gemv orelse return error.MissingKernel,
+        .swiglu = swiglu orelse return error.MissingKernel,
+        .edit = try optional(kit, "dense.edit", params.DenseEdit),
+        .gemv_bf16 = try optional(kit, "dense.gemv_bf16", params.DenseGemv),
+    };
+}
+
+/// fitq_moe.hip's kernels (EP=2 FITQ t3 routed experts): null when absent from the kit.
+pub fn fitqExperts(kit: *const gpu.Kit) !?fitq_experts.Kernels {
+    const p = params.FitqMoe;
+    const rot_in = try optional(kit, "fitq.moe.rot_quant_in", p) orelse return null;
+    return .{
+        .rot_quant_in = rot_in,
+        .rot_quant_mid = try bind(kit, "fitq.moe.rot_quant_mid", p),
+        .decode_route = try bind(kit, "fitq.moe.decode_route", p),
+        .prefill_route = try bind(kit, "fitq.moe.prefill_route", p),
+        .gateup_dec = try bind(kit, "fitq.moe.gateup_dec", p),
+        .gateup_dec_ks4 = try bind(kit, "fitq.moe.gateup_dec_ks4", p),
+        .down_dec = try bind(kit, "fitq.moe.down_dec", p),
+        .gateup_pre = try bind(kit, "fitq.moe.gateup_pre", p),
+        .down_pre = try bind(kit, "fitq.moe.down_pre", p),
+        .combine = try bind(kit, "fitq.moe.combine", p),
+    };
 }
 
 /// vision.hip's kernels (the tower, for text_image): null when the kit has none of them, an error when only some.
@@ -308,7 +335,7 @@ const Coverage = struct {
             c.dense(sh.w3, prompt);
             c.dense(sh.w2, prompt); // an edited block's EXL3 down (a dense one returns at once)
         }
-        c.experts(lay.experts);
+        if (lay.fitq_experts == null) c.experts(lay.experts);
     }
 };
 
@@ -535,10 +562,34 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(mk.race(t, ax.markov_race.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ ax.markov_race.?, p.AuxMarkovRace }});
 
     // dense.hip, on a dense pack's shapes (wo_b's rank slice [5120, 4096]; the shared expert's 1152)
-    const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n) };
+    const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n), .gemv_bf16 = fake(&n) };
     const dl: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 5120, .k2 = 0, .dense = 0x10000 };
     try expectPacked(dense_mod.gemv(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6, true), .{.{ dk.gemv, p.DenseGemv }});
+    try expectPacked(dense_mod.gemvBf16(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6), .{.{ dk.gemv_bf16.?, p.DenseGemv }});
     try expectPacked(dense_mod.swiglu(&dk, s, 0x1000, 0x2000, 1152, 0x3000, 1152, 6, 1152, 10.0), .{.{ dk.swiglu, p.DenseSwiglu }});
+    // fitq_moe.hip, on EP=2 DeepSeek-V4.1 shapes (decode and prefill paths)
+    const fk: fitq_experts.Kernels = .{
+        .rot_quant_in = fake(&n), .rot_quant_mid = fake(&n), .decode_route = fake(&n), .prefill_route = fake(&n),
+        .gateup_dec = fake(&n), .gateup_dec_ks4 = fake(&n), .down_dec = fake(&n), .gateup_pre = fake(&n),
+        .down_pre = fake(&n), .combine = fake(&n),
+    };
+    const fex: @import("weights.zig").FitqExperts = .{
+        .gu_streams = 0x100000, .gu_s_row = 0x110000, .gu_out_signs = 0x120000, .gu_sign_in = 0x130000,
+        .down_streams = 0x140000, .down_s_row = 0x150000, .down_out_signs = 0x160000, .down_sign_in = 0x170000,
+        .expert_lo = 0, .e_local = 192, .d = 5120, .inter = 2304, .unit_gu = 0.0209, .unit_down = 0.0209, .c_shift = -1.64453125,
+    };
+    const fsc: fitq_experts.Scratch = .{
+        .cap = 128, .top_k = 6, .e_local = 192, .act_i8 = 0x200000, .act_scale = 0x210000, .act_sum = 0x220000,
+        .mid = 0x230000, .down_out = 0x240000, .rows_token = 0x250000, .rows_expert = 0x260000, .slot_to_pos = 0x270000,
+        .groups = 0x280000, .bounds = 0x290000, .counters = 0x2a0000,
+    };
+    const F = p.FitqMoe;
+    try expectPacked(fitq_experts.decode(&fk, s, fex, fsc, 0x1000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 4, 6, 10.0), .{
+        .{ fk.rot_quant_in, F }, .{ fk.decode_route, F }, .{ fk.gateup_dec, F }, .{ fk.rot_quant_mid, F }, .{ fk.down_dec, F }, .{ fk.combine, F },
+    });
+    try expectPacked(fitq_experts.prompt(&fk, s, fex, fsc, 0x1000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 64, 6, 10.0), .{
+        .{ fk.rot_quant_in, F }, .{ fk.prefill_route, F }, .{ fk.gateup_pre, F }, .{ fk.rot_quant_mid, F }, .{ fk.down_pre, F }, .{ fk.combine, F },
+    });
     // the edit (edit.zig) of a block's wo_b output in place, and of its shared down's added to the MoE sum
     try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0 }, 0x3000, 5120, 0x3000, 5120, 5120, 6, false), .{.{ dk.edit.?, p.DenseEdit }});
     try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0 }, 0x3000, 5120, 0x4000, 5120, 5120, 6, true), .{.{ dk.edit.?, p.DenseEdit }});

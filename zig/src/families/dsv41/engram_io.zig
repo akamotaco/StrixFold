@@ -6,9 +6,23 @@
 const std = @import("std");
 const dio = @import("core").direct_io;
 
-/// One layer's table: [rows, row_w] FP8 weights and [rows, row_s] E8M0 scales, by file and offset; fd_wd / fd_sd the same
+/// Storage format of an Engram embedding table on disk.
+pub const Format = enum { fp8_e4m3, int8row };
+
+/// One layer's table: [rows, row_w] weights and [rows, row_s] scales, by file and offset; fd_wd / fd_sd the same
 /// files through O_DIRECT (-1 where the file system refuses it: the buffered ones serve).
-pub const Table = struct { fd_w: std.c.fd_t, base_w: u64, row_w: usize, fd_s: std.c.fd_t, base_s: u64, row_s: usize, rows: u64, fd_wd: std.c.fd_t = -1, fd_sd: std.c.fd_t = -1 };
+pub const Table = struct {
+    fd_w: std.c.fd_t,
+    base_w: u64,
+    row_w: usize,
+    fd_s: std.c.fd_t,
+    base_s: u64,
+    row_s: usize,
+    rows: u64,
+    fd_wd: std.c.fd_t = -1,
+    fd_sd: std.c.fd_t = -1,
+    format: Format = .fp8_e4m3,
+};
 
 pub const Tables = struct {
     gpa: std.mem.Allocator,
@@ -16,7 +30,8 @@ pub const Tables = struct {
     /// By Engram layer id (layers.<id>.engram.embed.*).
     layers: std.AutoHashMapUnmanaged(u32, Table) = .empty,
 
-    /// Every "*.safetensors" in `dir` whose header names a layer's engram.embed weight or scale.
+    /// Opens FITQ int8row tables described by `dir/engram_fitq.json` when present; otherwise every "*.safetensors"
+    /// in `dir` whose header names a layer's engram.embed weight or scale.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Tables {
         var t: Tables = .{ .gpa = gpa };
         errdefer t.close();
@@ -25,6 +40,69 @@ pub const Tables = struct {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
+        if (d.readFileAlloc(io, "engram_fitq.json", a, .limited(1 << 20))) |fitq_json| {
+            const root = try std.json.parseFromSliceLeaky(std.json.Value, a, fitq_json, .{});
+            if (root != .object) return error.BadEngramTable;
+            const fmt_val = root.object.get("format") orelse return error.BadEngramTable;
+            if (fmt_val != .string or !std.mem.eql(u8, fmt_val.string, "int8row")) return error.UnsupportedDType;
+            const ls = root.object.get("layers") orelse return error.BadEngramTable;
+            if (ls != .object) return error.BadEngramTable;
+            const Opened = struct { fd: std.c.fd_t, dfd: std.c.fd_t };
+            var by_path: std.StringHashMapUnmanaged(Opened) = .empty;
+            var it = ls.object.iterator();
+            while (it.next()) |kv| {
+                const layer = try std.fmt.parseInt(u32, kv.key_ptr.*, 10);
+                if (kv.value_ptr.* != .object) return error.BadEngramTable;
+                const obj = kv.value_ptr.object;
+                const pw = obj.get("path_w") orelse return error.BadEngramTable;
+                const ps = obj.get("path_s") orelse return error.BadEngramTable;
+                const bw = obj.get("base_w") orelse return error.BadEngramTable;
+                const rw = obj.get("row_w") orelse return error.BadEngramTable;
+                const bs = obj.get("base_s") orelse return error.BadEngramTable;
+                const rs = obj.get("row_s") orelse return error.BadEngramTable;
+                const nr = obj.get("rows") orelse return error.BadEngramTable;
+                if (pw != .string or ps != .string or bw != .integer or rw != .integer or bs != .integer or rs != .integer or nr != .integer) return error.BadEngramTable;
+                if (bw.integer < 0 or rw.integer <= 0 or bs.integer < 0 or rs.integer <= 0 or nr.integer <= 0) return error.BadEngramTable;
+                var opened: [2]Opened = undefined;
+                for ([_][]const u8{ pw.string, ps.string }, 0..) |p_str, idx| {
+                    if (by_path.get(p_str)) |o| {
+                        opened[idx] = o;
+                    } else {
+                        const pz = try std.fs.path.joinZ(a, &.{p_str});
+                        const fd = std.c.open(pz, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+                        if (fd < 0) return error.FileNotFound;
+                        try t.fds.append(gpa, fd);
+                        var dfd: std.c.fd_t = -1;
+                        var df = dio.File.open(pz) catch null;
+                        if (df) |*f| {
+                            if (f.direct) {
+                                try t.fds.append(gpa, f.fd);
+                                dfd = f.fd;
+                            } else f.close();
+                        }
+                        const o: Opened = .{ .fd = fd, .dfd = dfd };
+                        try by_path.put(a, p_str, o);
+                        opened[idx] = o;
+                    }
+                }
+                try t.layers.put(gpa, layer, .{
+                    .fd_w = opened[0].fd,
+                    .base_w = @intCast(bw.integer),
+                    .row_w = @intCast(rw.integer),
+                    .fd_s = opened[1].fd,
+                    .base_s = @intCast(bs.integer),
+                    .row_s = @intCast(rs.integer),
+                    .rows = @intCast(nr.integer),
+                    .fd_wd = opened[0].dfd,
+                    .fd_sd = opened[1].dfd,
+                    .format = .int8row,
+                });
+            }
+            return t;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
         var halves: std.AutoHashMapUnmanaged(u32, [2]?struct { fd: std.c.fd_t, dfd: std.c.fd_t, base: u64, row: usize, rows: u64 }) = .empty;
         var it = d.iterate();
         while (try it.next(io)) |e| {
