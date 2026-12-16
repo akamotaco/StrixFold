@@ -65,6 +65,7 @@ pub const params = struct {
     pub const GroupCount = extern struct { pick: u64, counts: u64, p: i32 };
     // dense.zig (p-par, dense.hip)
     pub const DenseGemv = extern struct { w: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64, accumulate: i32 };
+    pub const DenseGemvBf16 = extern struct { w: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64 };
     pub const DenseSwiglu = extern struct { g: u64, u: u64, ld: i64, h: u64, ldh: i64, rows: i32, width: i32, limit: f32 };
     pub const DenseEdit = extern struct { r: u64, g: u64, alpha: f32, y: u64, ldy: i64, out: u64, ldo: i64, n: i32, accumulate: i32 };
     pub const GroupPlace = extern struct { pick: u64, counts: u64, ids: u64, count: u64, members: u64, p: i32, slots: i32, e: i32, maxm: i32 };
@@ -127,7 +128,7 @@ pub fn dense(kit: *const gpu.Kit) !?dense_mod.Kernels {
         .gemv = gemv orelse return error.MissingKernel,
         .swiglu = swiglu orelse return error.MissingKernel,
         .edit = try optional(kit, "dense.edit", params.DenseEdit),
-        .gemv_bf16 = try optional(kit, "dense.gemv_bf16", params.DenseGemv),
+        .gemv_bf16 = try optional(kit, "dense.gemv_bf16", params.DenseGemvBf16),
     };
 }
 
@@ -565,7 +566,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n), .gemv_bf16 = fake(&n) };
     const dl: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 5120, .k2 = 0, .dense = 0x10000 };
     try expectPacked(dense_mod.gemv(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6, true), .{.{ dk.gemv, p.DenseGemv }});
-    try expectPacked(dense_mod.gemvBf16(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6), .{.{ dk.gemv_bf16.?, p.DenseGemv }});
+    try expectPacked(dense_mod.gemvBf16(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6), .{.{ dk.gemv_bf16.?, p.DenseGemvBf16 }});
     try expectPacked(dense_mod.swiglu(&dk, s, 0x1000, 0x2000, 1152, 0x3000, 1152, 6, 1152, 10.0), .{.{ dk.swiglu, p.DenseSwiglu }});
     // fitq_moe.hip, on EP=2 DeepSeek-V4.1 shapes (decode and prefill paths)
     const fk: fitq_experts.Kernels = .{

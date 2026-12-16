@@ -53,7 +53,6 @@ pub fn gemvBf16(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx
     a.add(@as(i32, @intCast(rows)));
     a.add(@as(i64, @intCast(ldx)));
     a.add(@as(i64, @intCast(ldy)));
-    a.add(@as(i32, 0));
     try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast((l.n + block_cols - 1) / block_cols) }, .block = .{ .x = 256 } }, s, &a);
 }
 
