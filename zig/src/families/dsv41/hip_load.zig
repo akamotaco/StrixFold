@@ -135,12 +135,12 @@ pub fn dense(kit: *const gpu.Kit) !?dense_mod.Kernels {
 /// fitq_moe.hip's kernels (EP=2 FITQ t3 routed experts): null when absent from the kit.
 pub fn fitqExperts(kit: *const gpu.Kit) !?fitq_experts.Kernels {
     const p = params.FitqMoe;
-    const rot_in = try optional(kit, "fitq.moe.rot_quant_in", p) orelse return null;
+    const rot_in = try optional(kit, "fitq.moe.rot_in", p) orelse return null;
     return .{
         .rot_quant_in = rot_in,
-        .rot_quant_mid = try bind(kit, "fitq.moe.rot_quant_mid", p),
-        .decode_route = try bind(kit, "fitq.moe.decode_route", p),
-        .prefill_route = try bind(kit, "fitq.moe.prefill_route", p),
+        .rot_quant_mid = try bind(kit, "fitq.moe.rot_mid", p),
+        .decode_route = try bind(kit, "fitq.moe.dec_route", p),
+        .prefill_route = try bind(kit, "fitq.moe.pre_route", p),
         .gateup_dec = try bind(kit, "fitq.moe.gateup_dec", p),
         .gateup_dec_ks4 = try bind(kit, "fitq.moe.gateup_dec_ks4", p),
         .down_dec = try bind(kit, "fitq.moe.down_dec", p),
