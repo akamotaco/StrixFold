@@ -199,6 +199,7 @@
     {"id": "fitq.lin.woa_dec_t4_bf16", "symbol": "tf_ds_fitq_woa_dec_t4_bf16", "block": [512, 1, 1], "numerics": "fitq_t4_linear_row_invariant"},
     {"id": "fitq.lin.pre_t4_f32", "symbol": "tf_ds_fitq_lin_pre_t4_f32", "block": [256, 1, 1], "numerics": "fitq_t4_wmma_i8"},
     {"id": "fitq.lin.pre_t4_bf16", "symbol": "tf_ds_fitq_lin_pre_t4_bf16", "block": [256, 1, 1], "numerics": "fitq_t4_wmma_i8"},
+    {"id": "fitq.lin.woa_pre_t4_bf16", "symbol": "tf_ds_fitq_woa_pre_t4_bf16", "block": [256, 1, 1], "numerics": "fitq_t4_wmma_i8"},
     {"id": "fitq.lin.head_plain8", "symbol": "tf_ds_fitq_head_plain8", "block": [256, 1, 1], "numerics": "fitq_plain8_f32_row_invariant"}
    ]
   },

@@ -310,12 +310,15 @@ pub const Drafter = struct {
         dr.pa = try a.take(R * d * 4);
         dr.ga = try a.take(e.world * R * d * 4);
         const ne: usize = c.draft_experts;
+        const use_aux_gate = if (e.t.aux) |ax| ax.gate != null and d == 5120 and ne % 64 == 0 else false;
         dr.gl = try a.take(@max(16 * (d / 256), R) * ne * 4);
-        dr.xf = try a.take(R * d * 4);
+        dr.xf = if (use_aux_gate) 0 else try a.take(R * d * 4);
         dr.gate_f = @splat(0);
-        for (ds.blocks, 0..) |lay, j| {
-            dr.gate_f[j] = try a.take(ne * d * 4);
-            try e.ops.f16ToF32(e.s, lay.gate_w, dr.gate_f[j], ne * d);
+        if (!use_aux_gate) {
+            for (ds.blocks, 0..) |lay, j| {
+                dr.gate_f[j] = try a.take(ne * d * 4);
+                try e.ops.f16ToF32(e.s, lay.gate_w, dr.gate_f[j], ne * d);
+            }
         }
         dr.pick = try a.take(R * dr.slots_moe * 4);
         dr.mw = try a.take(R * dr.slots_moe * 4);
@@ -621,7 +624,7 @@ pub const Drafter = struct {
         // q_proj with rope: dense/FP8 runs rmsnorm -> gemv/gemm -> ropeHeads
         if (lay.wq_b.dense == 0) return notPorted(@src());
         try tri_basic.rmsnorm(t, dr.qa, lay.wq_a.n, lay.q_norm, dr.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
-        if (R <= 16) {
+        if (R <= 20) {
             try dense.gemvBf16(e.dk orelse return error.NoDenseKernels, e.s, lay.wq_b, dr.qr, lay.wq_a.n, dr.q, lay.wq_b.n, R);
         } else {
             try dense.gemmOut(e.dk, e.s, e.blas, lay.wq_b, dr.qr, lay.wq_a.n, dr.q, lay.wq_b.n, R, false, true);
@@ -660,7 +663,7 @@ pub const Drafter = struct {
         if (lay.wo_a[0].dense == 0 or lay.wo_b.dense == 0) return notPorted(@src());
         var col: usize = 0;
         for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-            if (R <= 16) {
+            if (R <= 20) {
                 try dense.gemvBf16(e.dk orelse return error.NoDenseKernels, e.s, wo, dr.o + gi * gw * 2, hl * hd, dr.u + col * 2, uw, R);
             } else {
                 try dense.gemmOut(e.dk, e.s, e.blas, wo, dr.o + gi * gw * 2, hl * hd, dr.u + col * 2, uw, R, false, true);
@@ -669,15 +672,15 @@ pub const Drafter = struct {
         }
         // (on HIP the attention gather's own block: an in-place gather, Engine.sendOf)
         const pa_out = e.sendOf(dr.pa, dr.ga, R * c.hidden * 4);
-        if (R <= 16) {
+        if (R <= 20) {
             try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, dr.u, uw, pa_out, c.hidden, R, false);
         } else {
             try dense.gemm(e.dk, e.s, e.blas, lay.wo_b, dr.u, uw, pa_out, c.hidden, R, false);
         }
     }
 
-    /// Model.moe(lay, x, topk) of a pass's rows: the gate's chunk sums (rowmm_gate; past decode_rows rows the gate's fp32
-    /// matmul), the routing at the stages' top-k with the shared expert in every row's last slot, and native FP8/Q4 MoE.
+    /// Model.moe(lay, x, topk) of a pass's rows: the gate's chunk sums (rowmm_gate; past decode_rows rows aux.gate or
+    /// fp32 matmul), the routing at the stages' top-k with the shared expert in every row's last slot, and Q4 MoE.
     fn moe(dr: *Drafter, e: *const Engine, ch: *const Chunk, j: usize, R: usize) !void {
         const c = e.c;
         const lay = dr.ds.blocks[j];
@@ -685,7 +688,7 @@ pub const Drafter = struct {
         var kc: usize = 0;
         if (R <= tri.decode_rows) {
             kc = try tri_norm.rowmmGate(e.t, dr.x, c.hidden, lay.gate_w, dr.gl, R, c.hidden, ne);
-        } else {
+        } else if (!try tri_norm.gateLogits(e.t, dr.x, lay.gate_w, dr.gl, R, c.hidden, ne)) {
             // x.float() @ gate_w.float().t() through cuBLAS, then the plain routing
             try e.ops.toF32(e.s, dr.x, dr.xf, R * c.hidden);
             try e.blas.xwT(dr.xf, dr.gate_f[j], dr.gl, R, c.hidden, ne);
@@ -698,7 +701,7 @@ pub const Drafter = struct {
         const dk = e.dk orelse return error.NoDenseKernels;
         const fk = e.fk orelse return error.NoFitqKernels;
         try fitq_experts.decodeFp8(dk, fk, e.s, fex, dr.fp8_sc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
-        if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, dr.x, R, .{ .g = dr.sh_g, .u = dr.sh_u, .h = dr.sh_h, .y = 0 }, pm, R <= 16);
+        if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, dr.x, R, .{ .g = dr.sh_g, .u = dr.sh_u, .h = dr.sh_h, .y = 0 }, pm, R <= 20);
     }
 };
 

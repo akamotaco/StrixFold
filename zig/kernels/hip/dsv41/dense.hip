@@ -20,7 +20,7 @@
 #include "fitq_common.cuh"
 
 #define TF_DS_DENSE_WAVES 8
-#define TF_DS_DENSE_PASS 4
+#define TF_DS_DENSE_PASS 20
 
 static __device__ inline float tf_ds_dot_u4_bf16(uint4 wv, uint4 xv, float a) {
     a = fmaf(__uint_as_float(wv.x << 16),         __uint_as_float(xv.x << 16),         a);
@@ -42,6 +42,54 @@ static __device__ inline float tf_ds_dot_u2_bf16(uint2 wv, uint2 xv, float a) {
     return a;
 }
 
+template <int Pass, bool OutBf16>
+static __device__ __forceinline__ void tf_ds_dense_gemv_pass(
+    const uint16_t* __restrict__ wc, const uint16_t* __restrict__ x, void* __restrict__ y,
+    int k, int col, int64_t ldx, int64_t ldy, int accumulate,
+    int ntiles, int t0, int k256, int r0, int rr, int lane) {
+    float acc[Pass];
+#pragma unroll
+    for (int r = 0; r < Pass; ++r) acc[r] = 0.0f;
+
+    for (int step = 0; step < ntiles; ++step) {
+        int ti = t0 + step;
+        if (ti >= ntiles) ti -= ntiles;
+        const int t = ti << 8;
+        const uint4 wv = *reinterpret_cast<const uint4*>(wc + t + lane * 8);
+#pragma unroll
+        for (int r = 0; r < Pass; ++r) {
+            if (r < rr) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(x + int64_t(r0 + r) * ldx + t + lane * 8);
+                acc[r] = tf_ds_dot_u4_bf16(wv, xv, acc[r]);
+            }
+        }
+    }
+    if (k256 < k) {
+        const uint2 wv = *reinterpret_cast<const uint2*>(wc + k256 + lane * 4);
+#pragma unroll
+        for (int r = 0; r < Pass; ++r) {
+            if (r < rr) {
+                const uint2 xv = *reinterpret_cast<const uint2*>(x + int64_t(r0 + r) * ldx + k256 + lane * 4);
+                acc[r] = tf_ds_dot_u2_bf16(wv, xv, acc[r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Pass; ++r) {
+        if (r < rr) {
+            const float v = tf_ds_wave_sum(acc[r]);
+            if (lane == 0) {
+                if constexpr (OutBf16) {
+                    reinterpret_cast<__hip_bfloat16*>(y)[int64_t(r0 + r) * ldy + col] = __float2bfloat16(v);
+                } else {
+                    float* out = reinterpret_cast<float*>(y) + int64_t(r0 + r) * ldy + col;
+                    *out = accumulate ? (*out + v) : v;
+                }
+            }
+        }
+    }
+}
+
 template <bool OutBf16>
 static __device__ void tf_ds_dense_gemv_body(const uint16_t* __restrict__ w, const uint16_t* __restrict__ x,
                                              void* __restrict__ y, int32_t k, int32_t n, int32_t rows,
@@ -56,39 +104,16 @@ static __device__ void tf_ds_dense_gemv_body(const uint16_t* __restrict__ w, con
     const int t0 = (ntiles > 0) ? ((col * 3) % ntiles) : 0;
     const int k256 = ntiles << 8;
 
-    for (int r0 = 0; r0 < rows; r0 += TF_DS_DENSE_PASS) {
-        const int rr = min(TF_DS_DENSE_PASS, rows - r0);
-        float acc[TF_DS_DENSE_PASS];
-#pragma unroll
-        for (int r = 0; r < TF_DS_DENSE_PASS; ++r) acc[r] = 0.0f;
-
-        for (int step = 0; step < ntiles; ++step) {
-            int ti = t0 + step;
-            if (ti >= ntiles) ti -= ntiles;
-            const int t = ti << 8;
-            const uint4 wv = *reinterpret_cast<const uint4*>(wc + t + lane * 8);
-            for (int r = 0; r < rr; ++r) {
-                const uint4 xv = *reinterpret_cast<const uint4*>(x + int64_t(r0 + r) * ldx + t + lane * 8);
-                acc[r] = tf_ds_dot_u4_bf16(wv, xv, acc[r]);
-            }
-        }
-        if (k256 < k) {
-            const uint2 wv = *reinterpret_cast<const uint2*>(wc + k256 + lane * 4);
-            for (int r = 0; r < rr; ++r) {
-                const uint2 xv = *reinterpret_cast<const uint2*>(x + int64_t(r0 + r) * ldx + k256 + lane * 4);
-                acc[r] = tf_ds_dot_u2_bf16(wv, xv, acc[r]);
-            }
-        }
-        for (int r = 0; r < rr; ++r) {
-            const float v = tf_ds_wave_sum(acc[r]);
-            if (lane == 0) {
-                if constexpr (OutBf16) {
-                    reinterpret_cast<__hip_bfloat16*>(y)[int64_t(r0 + r) * ldy + col] = __float2bfloat16(v);
-                } else {
-                    float* out = reinterpret_cast<float*>(y) + int64_t(r0 + r) * ldy + col;
-                    *out = accumulate ? (*out + v) : v;
-                }
-            }
+    if (rows == 1) {
+        tf_ds_dense_gemv_pass<1, OutBf16>(wc, x, y, k, col, ldx, ldy, accumulate, ntiles, t0, k256, 0, 1, lane);
+    } else if (rows <= 4) {
+        tf_ds_dense_gemv_pass<4, OutBf16>(wc, x, y, k, col, ldx, ldy, accumulate, ntiles, t0, k256, 0, rows, lane);
+    } else if (rows <= 8) {
+        tf_ds_dense_gemv_pass<8, OutBf16>(wc, x, y, k, col, ldx, ldy, accumulate, ntiles, t0, k256, 0, rows, lane);
+    } else {
+        for (int r0 = 0; r0 < rows; r0 += TF_DS_DENSE_PASS) {
+            const int rr = min(TF_DS_DENSE_PASS, rows - r0);
+            tf_ds_dense_gemv_pass<TF_DS_DENSE_PASS, OutBf16>(wc, x, y, k, col, ldx, ldy, accumulate, ntiles, t0, k256, r0, rr, lane);
         }
     }
 }

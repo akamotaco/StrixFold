@@ -1074,7 +1074,7 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
     const iw: usize = sh.w1.n;
     const dk = e.dk orelse return error.NoDenseKernels;
     const has_fused_sh = sh.w1.fp8_scales != 0 and sh.w3.fp8_scales != 0 and dk.fp8_shared_swiglu != null;
-    if (n <= 16 and sh.w1.dense != 0 and sh.w3.dense != 0 and has_fused_sh) {
+    if (window and n <= 20 and sh.w1.dense != 0 and sh.w3.dense != 0 and has_fused_sh) {
         try dense.sharedSwiglu(dk, e.s, sh.w1, sh.w3, x, d, b.h, iw, n, e.c.swiglu_limit);
     } else {
         if (n <= 128) {

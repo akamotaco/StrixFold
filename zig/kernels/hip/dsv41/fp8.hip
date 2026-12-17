@@ -25,7 +25,7 @@
 #include "fitq_common.cuh"
 
 #define TF_DS_FP8_WAVES 8
-#define TF_DS_FP8_PASS 4
+#define TF_DS_FP8_PASS 20
 
 // Exact branchless E4M3fn (0..255, no NaN/Inf in verified weights) -> unscaled FP32.
 // Normal (mag >= 8): exp_f32 = exp_e4 + 120 -> (mag << 20) + 0x3C000000.
@@ -82,6 +82,113 @@ static __device__ __forceinline__ uint4 tf_ds_fp8_u2_to_bf16_u4(uint2 w8, uint32
                       (b6 >> 16) | (b7 & 0xFFFF0000u));
 }
 
+template <int Pass, bool Exact = false>
+static __device__ __forceinline__ void tf_ds_fp8_accum16(
+    uint4 wv, float bs, const uint16_t* __restrict__ x, int64_t ldx,
+    int r0, int rr, int t, int lane, float a[Pass]) {
+    float fw[16];
+    tf_ds_fp8_decode4(wv.x, fw + 0);
+    tf_ds_fp8_decode4(wv.y, fw + 4);
+    tf_ds_fp8_decode4(wv.z, fw + 8);
+    tf_ds_fp8_decode4(wv.w, fw + 12);
+#pragma unroll
+    for (int r = 0; r < Pass; ++r) {
+        if (Exact || r < rr) {
+            const uint4* xp = reinterpret_cast<const uint4*>(x + int64_t(r0 + r) * ldx + t + lane * 16);
+            const uint4 xa = xp[0];
+            const uint4 xb = xp[1];
+            float d = tf_ds_fp8_dot4_bf16(fw + 0, make_uint2(xa.x, xa.y), 0.0f);
+            d = tf_ds_fp8_dot4_bf16(fw + 4, make_uint2(xa.z, xa.w), d);
+            d = tf_ds_fp8_dot4_bf16(fw + 8, make_uint2(xb.x, xb.y), d);
+            d = tf_ds_fp8_dot4_bf16(fw + 12, make_uint2(xb.z, xb.w), d);
+            a[r] = fmaf(d, bs, a[r]);
+        }
+    }
+}
+
+template <int Pass, bool Exact = false>
+static __device__ __forceinline__ void tf_ds_fp8_tail8(
+    const uint8_t* __restrict__ pw, const uint8_t* __restrict__ ps,
+    const uint16_t* __restrict__ x, int64_t ldx,
+    int r0, int rr, int off, int lane, float a[Pass]) {
+    const uint2 wv = *reinterpret_cast<const uint2*>(pw + off + lane * 8);
+    const float bs = __uint_as_float(static_cast<uint32_t>(ps[(off >> 5) + (lane >> 2)]) << 23);
+    float fw0[4], fw1[4];
+    tf_ds_fp8_decode4(wv.x, fw0);
+    tf_ds_fp8_decode4(wv.y, fw1);
+#pragma unroll
+    for (int r = 0; r < Pass; ++r) {
+        if (Exact || r < rr) {
+            const uint4 xa = *reinterpret_cast<const uint4*>(x + int64_t(r0 + r) * ldx + off + lane * 8);
+            float d = tf_ds_fp8_dot4_bf16(fw0, make_uint2(xa.x, xa.y), 0.0f);
+            d = tf_ds_fp8_dot4_bf16(fw1, make_uint2(xa.z, xa.w), d);
+            a[r] = fmaf(d, bs, a[r]);
+        }
+    }
+}
+
+template <int Pass, bool Exact = false>
+static __device__ __forceinline__ void tf_ds_fp8_tail4(
+    const uint8_t* __restrict__ pw, const uint8_t* __restrict__ ps,
+    const uint16_t* __restrict__ x, int64_t ldx,
+    int r0, int rr, int off, int lane, float a[Pass]) {
+    const uint32_t wv = *reinterpret_cast<const uint32_t*>(pw + off + lane * 4);
+    const float bs = __uint_as_float(static_cast<uint32_t>(ps[(off >> 5) + (lane >> 3)]) << 23);
+    float fw[4];
+    tf_ds_fp8_decode4(wv, fw);
+#pragma unroll
+    for (int r = 0; r < Pass; ++r) {
+        if (Exact || r < rr) {
+            const uint2 xa = *reinterpret_cast<const uint2*>(x + int64_t(r0 + r) * ldx + off + lane * 4);
+            a[r] = fmaf(tf_ds_fp8_dot4_bf16(fw, xa, 0.0f), bs, a[r]);
+        }
+    }
+}
+
+template <int Pass, bool OutBf16, bool Exact = false>
+static __device__ __forceinline__ void tf_ds_fp8_gemv_pass(
+    const uint8_t* __restrict__ wc, const uint8_t* __restrict__ sc_row,
+    const uint16_t* __restrict__ x, void* __restrict__ y,
+    int k, int col, int64_t ldx, int64_t ldy, int accumulate,
+    int ntiles, int t0, int k512, int r0, int rr, int lane) {
+    float a[Pass];
+#pragma unroll
+    for (int r = 0; r < Pass; ++r) a[r] = 0.0f;
+
+    for (int step = 0; step < ntiles; ++step) {
+        int ti = t0 + step;
+        if (ti >= ntiles) ti -= ntiles;
+        const int t = ti << 9;
+        const uint4 wv = *reinterpret_cast<const uint4*>(wc + t + lane * 16);
+        const float bs = __uint_as_float(static_cast<uint32_t>(sc_row[(t >> 5) + (lane >> 1)]) << 23);
+        tf_ds_fp8_accum16<Pass, Exact>(wv, bs, x, ldx, r0, rr, t, lane, a);
+    }
+    int rem = k - k512;
+    int off = k512;
+    if (rem >= 256) {
+        tf_ds_fp8_tail8<Pass, Exact>(wc, sc_row, x, ldx, r0, rr, off, lane, a);
+        off += 256;
+        rem -= 256;
+    }
+    if (rem >= 128) {
+        tf_ds_fp8_tail4<Pass, Exact>(wc, sc_row, x, ldx, r0, rr, off, lane, a);
+    }
+#pragma unroll
+    for (int r = 0; r < Pass; ++r) {
+        if (Exact || r < rr) {
+            const float v = tf_ds_wave_sum(a[r]);
+            if (lane == 0) {
+                if constexpr (OutBf16) {
+                    reinterpret_cast<__hip_bfloat16*>(y)[int64_t(r0 + r) * ldy + col] = __float2bfloat16(v);
+                } else {
+                    float* out = reinterpret_cast<float*>(y) + int64_t(r0 + r) * ldy + col;
+                    *out = accumulate ? (*out + v) : v;
+                }
+            }
+        }
+    }
+}
+
 template <bool OutBf16>
 static __device__ void tf_ds_fp8_gemv_body(const uint8_t* __restrict__ w, const uint8_t* __restrict__ scales,
                                            const uint16_t* __restrict__ x, void* __restrict__ y,
@@ -99,124 +206,20 @@ static __device__ void tf_ds_fp8_gemv_body(const uint8_t* __restrict__ w, const 
     const int t0 = (ntiles > 0) ? ((col * 3) % ntiles) : 0;
     const int k512 = ntiles << 9;
 
-    for (int r0 = 0; r0 < rows; r0 += TF_DS_FP8_PASS) {
-        const int rr = min(TF_DS_FP8_PASS, rows - r0);
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-
-        if (rr == 1) {
-            const uint16_t* xr = x + int64_t(r0) * ldx;
-            for (int step = 0; step < ntiles; ++step) {
-                int ti = t0 + step;
-                if (ti >= ntiles) ti -= ntiles;
-                const int t = ti << 9;
-                const uint4 wv = *reinterpret_cast<const uint4*>(wc + t + lane * 16);
-                const float bs = __uint_as_float(static_cast<uint32_t>(sc_row[(t >> 5) + (lane >> 1)]) << 23);
-                const uint4* xp = reinterpret_cast<const uint4*>(xr + t + lane * 16);
-                const uint4 xa = xp[0];
-                const uint4 xb = xp[1];
-                float d = 0.0f;
-                float fw[4];
-                tf_ds_fp8_decode4(wv.x, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa.x, xa.y), d);
-                tf_ds_fp8_decode4(wv.y, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa.z, xa.w), d);
-                tf_ds_fp8_decode4(wv.z, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb.x, xb.y), d);
-                tf_ds_fp8_decode4(wv.w, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb.z, xb.w), d);
-                a0 = fmaf(d, bs, a0);
-            }
-        } else {
-            for (int step = 0; step < ntiles; ++step) {
-                int ti = t0 + step;
-                if (ti >= ntiles) ti -= ntiles;
-                const int t = ti << 9;
-                const uint4 wv = *reinterpret_cast<const uint4*>(wc + t + lane * 16);
-                const float bs = __uint_as_float(static_cast<uint32_t>(sc_row[(t >> 5) + (lane >> 1)]) << 23);
-                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-                float fw[4];
-                {
-                    const uint4 xa0 = *reinterpret_cast<const uint4*>(x + int64_t(r0 + 0) * ldx + t + lane * 16);
-                    const uint4 xa1 = (rr > 1) ? *reinterpret_cast<const uint4*>(x + int64_t(r0 + 1) * ldx + t + lane * 16) : make_uint4(0, 0, 0, 0);
-                    const uint4 xa2 = (rr > 2) ? *reinterpret_cast<const uint4*>(x + int64_t(r0 + 2) * ldx + t + lane * 16) : make_uint4(0, 0, 0, 0);
-                    const uint4 xa3 = (rr > 3) ? *reinterpret_cast<const uint4*>(x + int64_t(r0 + 3) * ldx + t + lane * 16) : make_uint4(0, 0, 0, 0);
-                    tf_ds_fp8_decode4(wv.x, fw);
-                    d0 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa0.x, xa0.y), d0);
-                    if (rr > 1) d1 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa1.x, xa1.y), d1);
-                    if (rr > 2) d2 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa2.x, xa2.y), d2);
-                    if (rr > 3) d3 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa3.x, xa3.y), d3);
-                    tf_ds_fp8_decode4(wv.y, fw);
-                    d0 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa0.z, xa0.w), d0);
-                    if (rr > 1) d1 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa1.z, xa1.w), d1);
-                    if (rr > 2) d2 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa2.z, xa2.w), d2);
-                    if (rr > 3) d3 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa3.z, xa3.w), d3);
-                }
-                {
-                    const uint4 xb0 = *reinterpret_cast<const uint4*>(x + int64_t(r0 + 0) * ldx + t + lane * 16 + 8);
-                    const uint4 xb1 = (rr > 1) ? *reinterpret_cast<const uint4*>(x + int64_t(r0 + 1) * ldx + t + lane * 16 + 8) : make_uint4(0, 0, 0, 0);
-                    const uint4 xb2 = (rr > 2) ? *reinterpret_cast<const uint4*>(x + int64_t(r0 + 2) * ldx + t + lane * 16 + 8) : make_uint4(0, 0, 0, 0);
-                    const uint4 xb3 = (rr > 3) ? *reinterpret_cast<const uint4*>(x + int64_t(r0 + 3) * ldx + t + lane * 16 + 8) : make_uint4(0, 0, 0, 0);
-                    tf_ds_fp8_decode4(wv.z, fw);
-                    d0 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb0.x, xb0.y), d0);
-                    if (rr > 1) d1 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb1.x, xb1.y), d1);
-                    if (rr > 2) d2 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb2.x, xb2.y), d2);
-                    if (rr > 3) d3 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb3.x, xb3.y), d3);
-                    tf_ds_fp8_decode4(wv.w, fw);
-                    d0 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb0.z, xb0.w), d0);
-                    if (rr > 1) d1 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb1.z, xb1.w), d1);
-                    if (rr > 2) d2 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb2.z, xb2.w), d2);
-                    if (rr > 3) d3 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb3.z, xb3.w), d3);
-                }
-                a0 = fmaf(d0, bs, a0);
-                if (rr > 1) a1 = fmaf(d1, bs, a1);
-                if (rr > 2) a2 = fmaf(d2, bs, a2);
-                if (rr > 3) a3 = fmaf(d3, bs, a3);
-            }
-        }
-
-        int rem = k - k512;
-        int off = k512;
-        if (rem >= 256) {
-            const uint2 wv = *reinterpret_cast<const uint2*>(wc + off + lane * 8);
-            const float bs = __uint_as_float(static_cast<uint32_t>(sc_row[(off >> 5) + (lane >> 2)]) << 23);
-            float fw0[4], fw1[4];
-            tf_ds_fp8_decode4(wv.x, fw0);
-            tf_ds_fp8_decode4(wv.y, fw1);
-            auto do_row = [&](int r, float a) -> float {
-                const uint4 xa = *reinterpret_cast<const uint4*>(x + int64_t(r0 + r) * ldx + off + lane * 8);
-                float d = tf_ds_fp8_dot4_bf16(fw0, make_uint2(xa.x, xa.y), 0.0f);
-                d = tf_ds_fp8_dot4_bf16(fw1, make_uint2(xa.z, xa.w), d);
-                return fmaf(d, bs, a);
-            };
-            a0 = do_row(0, a0);
-            if (rr > 1) a1 = do_row(1, a1);
-            if (rr > 2) a2 = do_row(2, a2);
-            if (rr > 3) a3 = do_row(3, a3);
-            off += 256;
-            rem -= 256;
-        }
-        if (rem >= 128) {
-            const uint32_t wv = *reinterpret_cast<const uint32_t*>(wc + off + lane * 4);
-            const float bs = __uint_as_float(static_cast<uint32_t>(sc_row[(off >> 5) + (lane >> 3)]) << 23);
-            float fw[4];
-            tf_ds_fp8_decode4(wv, fw);
-            auto do_row = [&](int r, float a) -> float {
-                const uint2 xa = *reinterpret_cast<const uint2*>(x + int64_t(r0 + r) * ldx + off + lane * 4);
-                return fmaf(tf_ds_fp8_dot4_bf16(fw, xa, 0.0f), bs, a);
-            };
-            a0 = do_row(0, a0);
-            if (rr > 1) a1 = do_row(1, a1);
-            if (rr > 2) a2 = do_row(2, a2);
-            if (rr > 3) a3 = do_row(3, a3);
-        }
-
-        const float as[4] = {a0, a1, a2, a3};
-        for (int r = 0; r < rr; ++r) {
-            const float v = tf_ds_wave_sum(as[r]);
-            if (lane == 0) {
-                if constexpr (OutBf16) {
-                    reinterpret_cast<__hip_bfloat16*>(y)[int64_t(r0 + r) * ldy + col] = __float2bfloat16(v);
-                } else {
-                    float* out = reinterpret_cast<float*>(y) + int64_t(r0 + r) * ldy + col;
-                    *out = accumulate ? (*out + v) : v;
-                }
-            }
+    if (rows == 1) {
+        tf_ds_fp8_gemv_pass<1, OutBf16, true>(wc, sc_row, x, y, k, col, ldx, ldy, accumulate, ntiles, t0, k512, 0, 1, lane);
+    } else if (rows == 2) {
+        tf_ds_fp8_gemv_pass<2, OutBf16, true>(wc, sc_row, x, y, k, col, ldx, ldy, accumulate, ntiles, t0, k512, 0, 2, lane);
+    } else if (rows == 3) {
+        tf_ds_fp8_gemv_pass<3, OutBf16, true>(wc, sc_row, x, y, k, col, ldx, ldy, accumulate, ntiles, t0, k512, 0, 3, lane);
+    } else if (rows == 4) {
+        tf_ds_fp8_gemv_pass<4, OutBf16, true>(wc, sc_row, x, y, k, col, ldx, ldy, accumulate, ntiles, t0, k512, 0, 4, lane);
+    } else if (rows <= 8) {
+        tf_ds_fp8_gemv_pass<8, OutBf16, false>(wc, sc_row, x, y, k, col, ldx, ldy, accumulate, ntiles, t0, k512, 0, rows, lane);
+    } else {
+        for (int r0 = 0; r0 < rows; r0 += TF_DS_FP8_PASS) {
+            const int rr = min(TF_DS_FP8_PASS, rows - r0);
+            tf_ds_fp8_gemv_pass<TF_DS_FP8_PASS, OutBf16, false>(wc, sc_row, x, y, k, col, ldx, ldy, accumulate, ntiles, t0, k512, r0, rr, lane);
         }
     }
 }
@@ -233,6 +236,59 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fp8_gemv_bf16(const uint
                                                                       const uint16_t* x, __hip_bfloat16* y, int32_t k,
                                                                       int32_t n, int32_t rows, int64_t ldx, int64_t ldy) {
     tf_ds_fp8_gemv_body<true>(w, scales, x, y, k, n, rows, ldx, ldy, 0);
+}
+
+template <int Pass, bool Exact = false>
+static __device__ __forceinline__ void tf_ds_fp8_shared_swiglu_pass(
+    const uint8_t* __restrict__ p1, const uint8_t* __restrict__ ps1,
+    const uint8_t* __restrict__ p3, const uint8_t* __restrict__ ps3,
+    const uint16_t* __restrict__ x, __hip_bfloat16* __restrict__ h,
+    int k, int col, int64_t ldx, int64_t ldh, float limit,
+    int ntiles, int t0, int shift, int k512, int r0, int rr, int lane) {
+    float ag[Pass];
+    float au[Pass];
+#pragma unroll
+    for (int r = 0; r < Pass; ++r) {
+        ag[r] = 0.0f;
+        au[r] = 0.0f;
+    }
+
+    for (int step = 0; step < ntiles; ++step) {
+        int ti1 = t0 + step;
+        if (ti1 >= ntiles) ti1 -= ntiles;
+        int ti3 = ti1 + shift;
+        if (ti3 >= ntiles) ti3 -= ntiles;
+        const int t1 = ti1 << 9;
+        const int t3 = ti3 << 9;
+        const uint4 v1 = *reinterpret_cast<const uint4*>(p1 + t1 + lane * 16);
+        const float bs1 = __uint_as_float(static_cast<uint32_t>(ps1[(t1 >> 5) + (lane >> 1)]) << 23);
+        const uint4 v3 = *reinterpret_cast<const uint4*>(p3 + t3 + lane * 16);
+        const float bs3 = __uint_as_float(static_cast<uint32_t>(ps3[(t3 >> 5) + (lane >> 1)]) << 23);
+        tf_ds_fp8_accum16<Pass, Exact>(v1, bs1, x, ldx, r0, rr, t1, lane, ag);
+        tf_ds_fp8_accum16<Pass, Exact>(v3, bs3, x, ldx, r0, rr, t3, lane, au);
+    }
+    int rem = k - k512;
+    int off = k512;
+    if (rem >= 256) {
+        tf_ds_fp8_tail8<Pass, Exact>(p1, ps1, x, ldx, r0, rr, off, lane, ag);
+        tf_ds_fp8_tail8<Pass, Exact>(p3, ps3, x, ldx, r0, rr, off, lane, au);
+        off += 256;
+        rem -= 256;
+    }
+    if (rem >= 128) {
+        tf_ds_fp8_tail4<Pass, Exact>(p1, ps1, x, ldx, r0, rr, off, lane, ag);
+        tf_ds_fp8_tail4<Pass, Exact>(p3, ps3, x, ldx, r0, rr, off, lane, au);
+    }
+#pragma unroll
+    for (int r = 0; r < Pass; ++r) {
+        if (Exact || r < rr) {
+            const float gv = tf_ds_wave_sum(ag[r]);
+            const float uv = tf_ds_wave_sum(au[r]);
+            if (lane == 0) {
+                h[int64_t(r0 + r) * ldh + col] = __float2bfloat16(tf_ds_act_swiglu_clamp(gv, uv, limit));
+            }
+        }
+    }
 }
 
 // Fused FP8 shared-expert gate (w1, s1) + staggered up (w3, s3) + SwiGLU -> h [rows, n] bf16 (8 cols/block).
@@ -254,155 +310,20 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fp8_shared_swiglu(
     const int shift = (ntiles > 5) ? 5 : (ntiles >> 1);
     const int k512 = ntiles << 9;
 
-    for (int r0 = 0; r0 < rows; r0 += TF_DS_FP8_PASS) {
-        const int rr = min(TF_DS_FP8_PASS, rows - r0);
-        float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
-        float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
-
-        if (rr == 1) {
-            const uint16_t* xr = x + int64_t(r0) * ldx;
-            for (int step = 0; step < ntiles; ++step) {
-                int ti1 = t0 + step;
-                if (ti1 >= ntiles) ti1 -= ntiles;
-                int ti3 = ti1 + shift;
-                if (ti3 >= ntiles) ti3 -= ntiles;
-                const int t1 = ti1 << 9;
-                const int t3 = ti3 << 9;
-                const uint4 v1 = *reinterpret_cast<const uint4*>(p1 + t1 + lane * 16);
-                const float bs1 = __uint_as_float(static_cast<uint32_t>(ps1[(t1 >> 5) + (lane >> 1)]) << 23);
-                const uint4 v3 = *reinterpret_cast<const uint4*>(p3 + t3 + lane * 16);
-                const float bs3 = __uint_as_float(static_cast<uint32_t>(ps3[(t3 >> 5) + (lane >> 1)]) << 23);
-                {
-                    const uint4* xp = reinterpret_cast<const uint4*>(xr + t1 + lane * 16);
-                    const uint4 xa = xp[0], xb = xp[1];
-                    float d = 0.0f, fw[4];
-                    tf_ds_fp8_decode4(v1.x, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa.x, xa.y), d);
-                    tf_ds_fp8_decode4(v1.y, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa.z, xa.w), d);
-                    tf_ds_fp8_decode4(v1.z, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb.x, xb.y), d);
-                    tf_ds_fp8_decode4(v1.w, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb.z, xb.w), d);
-                    ag0 = fmaf(d, bs1, ag0);
-                }
-                {
-                    const uint4* xp = reinterpret_cast<const uint4*>(xr + t3 + lane * 16);
-                    const uint4 xa = xp[0], xb = xp[1];
-                    float d = 0.0f, fw[4];
-                    tf_ds_fp8_decode4(v3.x, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa.x, xa.y), d);
-                    tf_ds_fp8_decode4(v3.y, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa.z, xa.w), d);
-                    tf_ds_fp8_decode4(v3.z, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb.x, xb.y), d);
-                    tf_ds_fp8_decode4(v3.w, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb.z, xb.w), d);
-                    au0 = fmaf(d, bs3, au0);
-                }
-            }
-        } else {
-            for (int step = 0; step < ntiles; ++step) {
-                int ti1 = t0 + step;
-                if (ti1 >= ntiles) ti1 -= ntiles;
-                int ti3 = ti1 + shift;
-                if (ti3 >= ntiles) ti3 -= ntiles;
-                const int t1 = ti1 << 9;
-                const int t3 = ti3 << 9;
-                const uint4 v1 = *reinterpret_cast<const uint4*>(p1 + t1 + lane * 16);
-                const float bs1 = __uint_as_float(static_cast<uint32_t>(ps1[(t1 >> 5) + (lane >> 1)]) << 23);
-                const uint4 v3 = *reinterpret_cast<const uint4*>(p3 + t3 + lane * 16);
-                const float bs3 = __uint_as_float(static_cast<uint32_t>(ps3[(t3 >> 5) + (lane >> 1)]) << 23);
-                auto accum_16 = [&](uint4 v, float bs, int t, float& a0, float& a1, float& a2, float& a3) {
-                    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, fw[4];
-                    {
-                        const uint4 xa0 = *reinterpret_cast<const uint4*>(x + int64_t(r0 + 0) * ldx + t + lane * 16);
-                        const uint4 xa1 = (rr > 1) ? *reinterpret_cast<const uint4*>(x + int64_t(r0 + 1) * ldx + t + lane * 16) : make_uint4(0, 0, 0, 0);
-                        const uint4 xa2 = (rr > 2) ? *reinterpret_cast<const uint4*>(x + int64_t(r0 + 2) * ldx + t + lane * 16) : make_uint4(0, 0, 0, 0);
-                        const uint4 xa3 = (rr > 3) ? *reinterpret_cast<const uint4*>(x + int64_t(r0 + 3) * ldx + t + lane * 16) : make_uint4(0, 0, 0, 0);
-                        tf_ds_fp8_decode4(v.x, fw);
-                        d0 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa0.x, xa0.y), d0);
-                        if (rr > 1) d1 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa1.x, xa1.y), d1);
-                        if (rr > 2) d2 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa2.x, xa2.y), d2);
-                        if (rr > 3) d3 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa3.x, xa3.y), d3);
-                        tf_ds_fp8_decode4(v.y, fw);
-                        d0 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa0.z, xa0.w), d0);
-                        if (rr > 1) d1 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa1.z, xa1.w), d1);
-                        if (rr > 2) d2 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa2.z, xa2.w), d2);
-                        if (rr > 3) d3 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa3.z, xa3.w), d3);
-                    }
-                    {
-                        const uint4 xb0 = *reinterpret_cast<const uint4*>(x + int64_t(r0 + 0) * ldx + t + lane * 16 + 8);
-                        const uint4 xb1 = (rr > 1) ? *reinterpret_cast<const uint4*>(x + int64_t(r0 + 1) * ldx + t + lane * 16 + 8) : make_uint4(0, 0, 0, 0);
-                        const uint4 xb2 = (rr > 2) ? *reinterpret_cast<const uint4*>(x + int64_t(r0 + 2) * ldx + t + lane * 16 + 8) : make_uint4(0, 0, 0, 0);
-                        const uint4 xb3 = (rr > 3) ? *reinterpret_cast<const uint4*>(x + int64_t(r0 + 3) * ldx + t + lane * 16 + 8) : make_uint4(0, 0, 0, 0);
-                        tf_ds_fp8_decode4(v.z, fw);
-                        d0 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb0.x, xb0.y), d0);
-                        if (rr > 1) d1 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb1.x, xb1.y), d1);
-                        if (rr > 2) d2 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb2.x, xb2.y), d2);
-                        if (rr > 3) d3 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb3.x, xb3.y), d3);
-                        tf_ds_fp8_decode4(v.w, fw);
-                        d0 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb0.z, xb0.w), d0);
-                        if (rr > 1) d1 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb1.z, xb1.w), d1);
-                        if (rr > 2) d2 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb2.z, xb2.w), d2);
-                        if (rr > 3) d3 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb3.z, xb3.w), d3);
-                    }
-                    a0 = fmaf(d0, bs, a0);
-                    if (rr > 1) a1 = fmaf(d1, bs, a1);
-                    if (rr > 2) a2 = fmaf(d2, bs, a2);
-                    if (rr > 3) a3 = fmaf(d3, bs, a3);
-                };
-                accum_16(v1, bs1, t1, ag0, ag1, ag2, ag3);
-                accum_16(v3, bs3, t3, au0, au1, au2, au3);
-            }
-        }
-
-        int rem = k - k512;
-        int off = k512;
-        if (rem >= 256) {
-            const int sb = (off >> 5) + (lane >> 2);
-            auto do_tail8 = [&](const uint8_t* pw, const uint8_t* ps, float& a0, float& a1, float& a2, float& a3) {
-                const uint2 v = *reinterpret_cast<const uint2*>(pw + off + lane * 8);
-                const float bs = __uint_as_float(static_cast<uint32_t>(ps[sb]) << 23);
-                float fw0[4], fw1[4];
-                tf_ds_fp8_decode4(v.x, fw0);
-                tf_ds_fp8_decode4(v.y, fw1);
-                auto row8 = [&](int r, float a) -> float {
-                    const uint4 xa = *reinterpret_cast<const uint4*>(x + int64_t(r0 + r) * ldx + off + lane * 8);
-                    float d = tf_ds_fp8_dot4_bf16(fw0, make_uint2(xa.x, xa.y), 0.0f);
-                    d = tf_ds_fp8_dot4_bf16(fw1, make_uint2(xa.z, xa.w), d);
-                    return fmaf(d, bs, a);
-                };
-                a0 = row8(0, a0);
-                if (rr > 1) a1 = row8(1, a1);
-                if (rr > 2) a2 = row8(2, a2);
-                if (rr > 3) a3 = row8(3, a3);
-            };
-            do_tail8(p1, ps1, ag0, ag1, ag2, ag3);
-            do_tail8(p3, ps3, au0, au1, au2, au3);
-            off += 256;
-            rem -= 256;
-        }
-        if (rem >= 128) {
-            const int sb = (off >> 5) + (lane >> 3);
-            auto do_tail4 = [&](const uint8_t* pw, const uint8_t* ps, float& a0, float& a1, float& a2, float& a3) {
-                const uint32_t v = *reinterpret_cast<const uint32_t*>(pw + off + lane * 4);
-                const float bs = __uint_as_float(static_cast<uint32_t>(ps[sb]) << 23);
-                float fw[4];
-                tf_ds_fp8_decode4(v, fw);
-                auto row4 = [&](int r, float a) -> float {
-                    const uint2 xa = *reinterpret_cast<const uint2*>(x + int64_t(r0 + r) * ldx + off + lane * 4);
-                    return fmaf(tf_ds_fp8_dot4_bf16(fw, xa, 0.0f), bs, a);
-                };
-                a0 = row4(0, a0);
-                if (rr > 1) a1 = row4(1, a1);
-                if (rr > 2) a2 = row4(2, a2);
-                if (rr > 3) a3 = row4(3, a3);
-            };
-            do_tail4(p1, ps1, ag0, ag1, ag2, ag3);
-            do_tail4(p3, ps3, au0, au1, au2, au3);
-        }
-
-        const float ags[4] = {ag0, ag1, ag2, ag3};
-        const float aus[4] = {au0, au1, au2, au3};
-        for (int r = 0; r < rr; ++r) {
-            const float gv = tf_ds_wave_sum(ags[r]);
-            const float uv = tf_ds_wave_sum(aus[r]);
-            if (lane == 0) {
-                h[int64_t(r0 + r) * ldh + col] = __float2bfloat16(tf_ds_act_swiglu_clamp(gv, uv, limit));
-            }
+    if (rows == 1) {
+        tf_ds_fp8_shared_swiglu_pass<1, true>(p1, ps1, p3, ps3, x, h, k, col, ldx, ldh, limit, ntiles, t0, shift, k512, 0, 1, lane);
+    } else if (rows == 2) {
+        tf_ds_fp8_shared_swiglu_pass<2, true>(p1, ps1, p3, ps3, x, h, k, col, ldx, ldh, limit, ntiles, t0, shift, k512, 0, 2, lane);
+    } else if (rows == 3) {
+        tf_ds_fp8_shared_swiglu_pass<3, true>(p1, ps1, p3, ps3, x, h, k, col, ldx, ldh, limit, ntiles, t0, shift, k512, 0, 3, lane);
+    } else if (rows == 4) {
+        tf_ds_fp8_shared_swiglu_pass<4, true>(p1, ps1, p3, ps3, x, h, k, col, ldx, ldh, limit, ntiles, t0, shift, k512, 0, 4, lane);
+    } else if (rows <= 8) {
+        tf_ds_fp8_shared_swiglu_pass<8, false>(p1, ps1, p3, ps3, x, h, k, col, ldx, ldh, limit, ntiles, t0, shift, k512, 0, rows, lane);
+    } else {
+        for (int r0 = 0; r0 < rows; r0 += TF_DS_FP8_PASS) {
+            const int rr = min(TF_DS_FP8_PASS, rows - r0);
+            tf_ds_fp8_shared_swiglu_pass<TF_DS_FP8_PASS, false>(p1, ps1, p3, ps3, x, h, k, col, ldx, ldh, limit, ntiles, t0, shift, k512, r0, rr, lane);
         }
     }
 }
