@@ -226,8 +226,8 @@ pub fn decodeFp8(
 ) !void {
     if (rows == 0) return;
     if (rows > sc.cap or top_k > sc.top_k or ex.d % 128 != 0 or ex.inter % 128 != 0 or ex.e_local > 512) return error.UnsupportedShape;
-    const gu_fn = dk.fp8_moe_gateup orelse return error.MissingKernel;
-    const dn_fn = dk.fp8_moe_down orelse return error.MissingKernel;
+    const gu_fn = (if (ex.is_q4) dk.fp8_moe_q4_gateup else dk.fp8_moe_gateup) orelse return error.MissingKernel;
+    const dn_fn = (if (ex.is_q4) dk.fp8_moe_q4_down else dk.fp8_moe_down) orelse return error.MissingKernel;
     const args: Args = .{
         .gu_streams = ex.gu_data,
         .gu_s_row = ex.gu_scales,

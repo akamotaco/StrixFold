@@ -378,6 +378,19 @@ pub const Model = struct {
         m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, if (edits) |*x| x else null);
         errdefer m.w.deinit();
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
+        if (gpu.backend == .hip) {
+            const w_gib = @as(f64, @floatFromInt(m.w.bytes)) / @as(f64, 1 << 30);
+            if (hostMemAvailableBytes(io)) |avail| {
+                const a_gib = @as(f64, @floatFromInt(avail)) / @as(f64, 1 << 30);
+                std.log.info("dsv41: rank {d} weights loaded ({d:.2} GiB), MemAvailable {d:.2} GiB", .{ o.rank, w_gib, a_gib });
+                if (avail < 6 * (@as(u64, 1) << 30)) {
+                    std.log.err("dsv41: rank {d} aborting before arena alloc to prevent kernel OOM: MemAvailable {d:.2} GiB < 6.0 GiB floor (weights {d:.2} GiB)", .{ o.rank, a_gib, w_gib });
+                    return error.OutOfDeviceMemory;
+                }
+            } else {
+                std.log.info("dsv41: rank {d} weights loaded ({d:.2} GiB)", .{ o.rank, w_gib });
+            }
+        }
 
         // the ranks' links (rank 0 listens: rank 1 retries its connect while rank 0 loads), then the collectives: a
         // transport handed in (HIP: w-link's host-staged TCP, after the peers' handshake on coll.Identity), else NCCL
@@ -480,9 +493,15 @@ pub const Model = struct {
                 std.log.err("layer {d} has a FITQ linear projection and the kit has no fitq.lin.* kernels", .{lay.idx});
                 return error.MissingKernel;
             }
-            if (lay.fp8_experts != null and (m.dk == null or m.dk.?.fp8_moe_gateup == null or m.dk.?.fp8_moe_down == null or m.fk == null)) {
-                std.log.err("layer {d} has FP8 routed experts and the kit is missing fp8.moe_* / fitq.moe.* kernels", .{lay.idx});
-                return error.MissingKernel;
+            if (lay.fp8_experts) |fex| {
+                const ok = if (fex.is_q4)
+                    (m.dk != null and m.dk.?.fp8_moe_q4_gateup != null and m.dk.?.fp8_moe_q4_down != null and m.fk != null)
+                else
+                    (m.dk != null and m.dk.?.fp8_moe_gateup != null and m.dk.?.fp8_moe_down != null and m.fk != null);
+                if (!ok) {
+                    std.log.err("layer {d} has FP8/Q4 routed experts and the kit is missing fp8.moe_* / fitq.moe.* kernels", .{lay.idx});
+                    return error.MissingKernel;
+                }
             }
         }
         if (m.w.dspark) |ds| {
@@ -496,9 +515,15 @@ pub const Model = struct {
                     std.log.err("dspark layer {d} has an FP8 projection and the kit is missing fp8.* kernels", .{lay.idx});
                     return error.MissingKernel;
                 }
-                if (lay.fp8_experts != null and (m.dk == null or m.dk.?.fp8_moe_gateup == null or m.dk.?.fp8_moe_down == null or m.fk == null)) {
-                    std.log.err("dspark layer {d} has FP8 routed experts and the kit is missing fp8.moe_* / fitq.moe.* kernels", .{lay.idx});
-                    return error.MissingKernel;
+                if (lay.fp8_experts) |fex| {
+                    const ok = if (fex.is_q4)
+                        (m.dk != null and m.dk.?.fp8_moe_q4_gateup != null and m.dk.?.fp8_moe_q4_down != null and m.fk != null)
+                    else
+                        (m.dk != null and m.dk.?.fp8_moe_gateup != null and m.dk.?.fp8_moe_down != null and m.fk != null);
+                    if (!ok) {
+                        std.log.err("dspark layer {d} has FP8/Q4 routed experts and the kit is missing fp8.moe_* / fitq.moe.* kernels", .{lay.idx});
+                        return error.MissingKernel;
+                    }
                 }
             }
         }
@@ -592,8 +617,16 @@ pub const Model = struct {
         if (o.side) try m.rd.useSide(&m.eng);
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
         if (o.drafts) {
+            if (gpu.backend == .hip) {
+                if (hostMemAvailableBytes(io)) |avail| {
+                    if (avail < 4 * (@as(u64, 1) << 30)) {
+                        std.log.err("dsv41: rank {d} aborting before DSpark init to prevent kernel OOM: MemAvailable {d:.2} GiB < 4.0 GiB floor", .{ o.rank, @as(f64, @floatFromInt(avail)) / @as(f64, 1 << 30) });
+                        return error.OutOfDeviceMemory;
+                    }
+                }
+            }
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
-            m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
+            m.dr = try draft.Drafter.initMax(&m.eng, &m.arena, sp, m.streams);
             if (o.graphs) {
                 m.pgraphs = draft.PassGraphs.init(gpa);
                 m.dr.?.graphs = &m.pgraphs.?;
@@ -601,6 +634,13 @@ pub const Model = struct {
         }
         try m.stream.synchronize();
         try ctx.synchronize(); // the setup's legacy-stream copies too
+        if (gpu.backend == .hip) {
+            const used_gib = @as(f64, @floatFromInt(m.arena.used)) / @as(f64, 1 << 30);
+            const res_gib = @as(f64, @floatFromInt(m.arena.reserved)) / @as(f64, 1 << 30);
+            if (hostMemAvailableBytes(io)) |avail| {
+                std.log.info("dsv41: rank {d} arena ready (used {d:.2} GiB, reserved {d:.2} GiB, MemAvailable {d:.2} GiB)", .{ o.rank, used_gib, res_gib, @as(f64, @floatFromInt(avail)) / @as(f64, 1 << 30) });
+            }
+        }
 
         // Engram on the host: the compressed token map, the multipliers, the tables and 64 readers
         if (o.engram_dir) |edir| {
@@ -1619,4 +1659,25 @@ test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and
     // the namespace's directory name (pd.namespaceOf) differs too
     const pd = @import("core").prompt_disk;
     try std.testing.expect(!std.mem.eql(u8, &pd.namespaceOf(id_off), &pd.namespaceOf(id_on)));
+}
+
+/// Linux /proc/meminfo MemAvailable in bytes (null when unavailable or non-Linux).
+fn hostMemAvailableBytes(io: std.Io) ?u64 {
+    if (comptime @import("builtin").os.tag != .linux) return null;
+    var file = std.Io.Dir.cwd().openFile(io, "/proc/meminfo", .{}) catch return null;
+    defer file.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var r = file.readerStreaming(io, &rbuf);
+    var text: [4096]u8 = undefined;
+    const n = r.interface.readSliceShort(&text) catch return null;
+    var it = std.mem.splitScalar(u8, text[0..n], '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "MemAvailable:")) {
+            const rest = std.mem.trim(u8, line["MemAvailable:".len..], " \t");
+            const end = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
+            const kib = std.fmt.parseInt(u64, rest[0..end], 10) catch return null;
+            return kib * 1024;
+        }
+    }
+    return null;
 }

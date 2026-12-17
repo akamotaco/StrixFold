@@ -173,6 +173,7 @@ pub const PassGraphs = struct {
 
 pub const Drafter = struct {
     ds: weights.DSpark,
+    max_r: usize, // allocated row capacity (stream_cap * dspark_block, <= max_rows)
     n: usize, // a stream's block rows: [token, noise x (n - 1)]
     noise: i64,
     topk: usize,
@@ -260,17 +261,24 @@ pub const Drafter = struct {
     /// Every buffer for passes of up to max_rows rows and absorbs of up to a ring of rows; the Markov loop's cached
     /// bias rows (Markov.fill, at load as served) for rank s.rank of s.world.
     pub fn init(e: *const Engine, a: *prompt.Arena, sp: plan.Split) !Drafter {
+        return initMax(e, a, sp, max_streams);
+    }
+
+    /// Same as init, sizing pass buffers to at most `stream_cap` concurrent streams (saves ~195 MiB GTT at streams=4).
+    pub fn initMax(e: *const Engine, a: *prompt.Arena, sp: plan.Split, stream_cap: usize) !Drafter {
         const c = e.c;
         const ds = e.w.dspark orelse return error.NoDrafter;
         if (ds.blocks.len > max_stages or c.dspark_block > max_block or c.dspark_block == 0) return error.DrafterTooLarge;
         const d = c.hidden;
         const hc = c.hc;
         const hd = c.head_dim;
-        const R = max_rows;
+        const s_cap = @max(@as(usize, 1), @min(max_streams, stream_cap));
+        const R = @min(max_rows, s_cap * c.dspark_block);
         const b0 = ds.blocks[0];
         const hl = b0.wq_b.n / hd; // the blocks' heads (TP2's on a 2D node too: TP2 inside the pair)
         var dr: Drafter = undefined;
         dr.ds = ds;
+        dr.max_r = R;
         dr.n = c.dspark_block;
         dr.noise = c.dspark_noise;
         dr.topk = c.draft_top_k;
@@ -413,7 +421,7 @@ pub const Drafter = struct {
     }
 
     fn row(dr: *const Drafter, i: usize) u64 {
-        return dr.rows + i * max_rows * 8;
+        return dr.rows + i * dr.max_r * 8;
     }
 
     /// Drafter.absorb into slot `slot`'s view: the target's taps rows of positions start .. start + n - 1 (bf16
@@ -499,7 +507,8 @@ pub const Drafter = struct {
         const N = tokens.len;
         const n = dr.n;
         const R = N * n;
-        if (N == 0 or N > max_streams or R > max_rows or q0.len != N or slots.len != N) return notPorted(@src());
+        const MR = dr.max_r;
+        if (N == 0 or N > max_streams or R > MR or q0.len != N or slots.len != N) return notPorted(@src());
         if (steps == 0 or steps > n) return error.BadDraftPass;
         const race = if (keys) |k| blk: {
             if (k.len != N) return error.BadDraftPass;
@@ -514,16 +523,16 @@ pub const Drafter = struct {
             if (slots[i] < 0 or slots[i] >= pool.slots) return error.BadSlot;
             for (0..n) |j| {
                 const r = i * n + j;
-                hv[0 * max_rows + r] = if (j == 0) tokens[i] else dr.noise;
-                hv[1 * max_rows + r] = q0[i] + @as(i64, @intCast(j));
-                hv[2 * max_rows + r] = q0[i] - 1;
-                hv[3 * max_rows + r] = slots[i] * @as(i64, @intCast(pool.ring));
-                hv[4 * max_rows + r] = 0;
-                hv[5 * max_rows + r] = -1;
+                hv[0 * MR + r] = if (j == 0) tokens[i] else dr.noise;
+                hv[1 * MR + r] = q0[i] + @as(i64, @intCast(j));
+                hv[2 * MR + r] = q0[i] - 1;
+                hv[3 * MR + r] = slots[i] * @as(i64, @intCast(pool.ring));
+                hv[4 * MR + r] = 0;
+                hv[5 * MR + r] = -1;
                 for (0..n) |k| hb[r * bw + k] = @intCast(i * n + k);
             }
         }
-        try prompt.upload(e, dr.rows, &hv, hv.len * 8);
+        try prompt.upload(e, dr.rows, &hv, 6 * MR * 8);
         try prompt.upload(e, dr.bidx, &hb, R * bw * 8);
         // the Markov loop's out [N, steps + 1]: each stream's last token first
         const ts = steps + 1;

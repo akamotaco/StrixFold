@@ -765,6 +765,94 @@ static Fp8Ue8m0Matrix ReadExactToFp8Ue8m0(
   return out;
 }
 
+static inline float HalfToFloat(uint16_t h) noexcept {
+  uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
+  uint32_t e = (h >> 10) & 0x1Fu;
+  uint32_t m = h & 0x3FFu;
+  uint32_t u = 0;
+  if (e == 0) {
+    if (m == 0) {
+      u = s;
+    } else {
+      float v = std::ldexp(static_cast<float>(m), -24);
+      return (s != 0) ? -v : v;
+    }
+  } else if (e == 31) {
+    u = s | 0x7F800000u | (m << 13);
+  } else {
+    u = s | ((e + 112u) << 23) | (m << 13);
+  }
+  float f = 0.0f;
+  std::memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+struct Q4Block32Matrix {
+  std::vector<uint8_t> data;     // [rn, cn / 2] packed unsigned nibbles (q + 8), 2 elems/byte
+  std::vector<uint16_t> scales;  // [rn, cn / 32] IEEE-754 fp16 scales
+};
+
+static Q4Block32Matrix ReadExactToQ4Block32(const FitqIndex& fx, const TensorRec& rec,
+                                            const std::string& label, uint32_t r0, uint32_t r1,
+                                            uint32_t c0, uint32_t c1, unsigned threads) {
+  if (rec.kind != "exact" || rec.dtype != "F32") {
+    throw std::runtime_error("ReadExactToQ4Block32 expects exact F32 on " + label);
+  }
+  const uint32_t K = static_cast<uint32_t>(rec.shape[1]);
+  const uint32_t rn = r1 - r0;
+  const uint32_t cn = c1 - c0;
+  if ((c0 % 32u) != 0 || (cn % 32u) != 0) {
+    throw std::runtime_error("ReadExactToQ4Block32 requires 32-aligned K slice on " + label);
+  }
+  const uint32_t nb = cn / 32u;
+  const uint32_t kh = cn / 2u;
+  const auto& sp = fx.Part(rec, "data");
+  std::vector<float> raw(static_cast<size_t>(rn) * K);
+  PreadAll(fx.fd, raw.data(), raw.size() * 4ULL,
+           sp.offset + static_cast<uint64_t>(r0) * K * 4ULL);
+
+  Q4Block32Matrix out;
+  out.data.resize(static_cast<size_t>(rn) * kh);
+  out.scales.resize(static_cast<size_t>(rn) * nb);
+
+  const unsigned workers = std::min<unsigned>(threads, std::max(1u, rn / 64u));
+  RunParallel(workers, [&](unsigned wid) {
+    const uint32_t per = (rn + workers - 1u) / workers;
+    const uint32_t lo = wid * per;
+    const uint32_t hi = std::min(rn, lo + per);
+    for (uint32_t r = lo; r < hi; ++r) {
+      const float* src = raw.data() + static_cast<size_t>(r) * K + c0;
+      uint8_t* dst_d = out.data.data() + static_cast<size_t>(r) * kh;
+      uint16_t* dst_s = out.scales.data() + static_cast<size_t>(r) * nb;
+      for (uint32_t b = 0; b < nb; ++b) {
+        const float* blk = src + b * 32u;
+        float amax = 0.0f;
+        for (uint32_t i = 0; i < 32u; ++i) {
+          float av = std::fabs(blk[i]);
+          if (av > amax) amax = av;
+        }
+        uint16_t sc_h = FloatToHalf(amax / 7.0f);
+        float sc = HalfToFloat(sc_h);
+        dst_s[b] = sc_h;
+        uint8_t* pd = dst_d + b * 16u;
+        if (sc == 0.0f) {
+          std::memset(pd, 0x88, 16);
+        } else {
+          const float inv = 1.0f / sc;
+          for (uint32_t j = 0; j < 16u; ++j) {
+            int q0 = static_cast<int>(std::lrintf(blk[2u * j] * inv));
+            int q1 = static_cast<int>(std::lrintf(blk[2u * j + 1u] * inv));
+            if (q0 < -8) q0 = -8; else if (q0 > 7) q0 = 7;
+            if (q1 < -8) q1 = -8; else if (q1 > 7) q1 = 7;
+            pd[j] = static_cast<uint8_t>((q0 + 8) | ((q1 + 8) << 4));
+          }
+        }
+      }
+    }
+  });
+  return out;
+}
+
 static std::vector<float> ReadExactBf16ToF32(const FitqIndex& fx, const TensorRec& rec) {
   auto raw = fx.ReadPart(rec, "data");
   size_t n = raw.size() / 2;
@@ -1502,46 +1590,46 @@ static void BuildRankCache(const FitqIndex& fx, uint32_t rank, uint32_t world,
         w.WriteEntry(p + ".ffn.gate.bias|torch.float32", "float32", gb.shape, raw.data(), raw.size());
       }
 
-      // Native FP8 TP=2 routed experts (128 experts, inter_local = 1152, 0-bit lossless)
+      // Block-32 symmetric INT4 (Q4_0) TP=2 routed experts (128 experts, inter_local = 1152; 3.56 GiB total for 3 stages)
       {
         int32_t meta_i32[4] = {0, static_cast<int32_t>(kDraftExperts), static_cast<int32_t>(kHidden), static_cast<int32_t>(inter_local)};
-        w.WriteEntry(p + ".ffn.fp8.meta_i32|None", "int32", {4}, meta_i32, sizeof(meta_i32));
+        w.WriteEntry(p + ".ffn.q4.meta_i32|None", "int32", {4}, meta_i32, sizeof(meta_i32));
 
-        const uint64_t gu_exp_bytes = static_cast<uint64_t>(2u * inter_local) * kHidden;
-        const uint64_t gu_sc_exp_bytes = static_cast<uint64_t>(2u * inter_local) * (kHidden / 32u);
-        std::vector<uint8_t> gu_scales(static_cast<size_t>(kDraftExperts) * gu_sc_exp_bytes);
-        w.BeginStreamedEntry(p + ".ffn.fp8.gu_data|None", "float8_e4m3fn",
-                             {kDraftExperts, 2u * inter_local, kHidden},
+        const uint64_t gu_exp_bytes = static_cast<uint64_t>(2u * inter_local) * (kHidden / 2u);
+        const uint64_t gu_sc_exp_elems = static_cast<uint64_t>(2u * inter_local) * (kHidden / 32u);
+        std::vector<uint16_t> gu_scales(static_cast<size_t>(kDraftExperts) * gu_sc_exp_elems);
+        w.BeginStreamedEntry(p + ".ffn.q4.gu_data|None", "uint8",
+                             {kDraftExperts, 2u * inter_local, kHidden / 2u},
                              static_cast<uint64_t>(kDraftExperts) * gu_exp_bytes);
         for (uint32_t e = 0; e < kDraftExperts; ++e) {
           const std::string ep = p + ".ffn.experts." + std::to_string(e);
-          auto f1 = ReadExactToFp8Ue8m0(fx, fx.Get(ep + ".w1.weight"), ep + ".w1.weight", sh0, sh1, 0, kHidden, threads);
-          auto f3 = ReadExactToFp8Ue8m0(fx, fx.Get(ep + ".w3.weight"), ep + ".w3.weight", sh0, sh1, 0, kHidden, threads);
-          w.AppendStreamed(f1.data.data(), f1.data.size());
-          w.AppendStreamed(f3.data.data(), f3.data.size());
-          uint8_t* dst = gu_scales.data() + static_cast<size_t>(e) * gu_sc_exp_bytes;
-          std::memcpy(dst, f1.scales.data(), f1.scales.size());
-          std::memcpy(dst + f1.scales.size(), f3.scales.data(), f3.scales.size());
+          auto q1 = ReadExactToQ4Block32(fx, fx.Get(ep + ".w1.weight"), ep + ".w1.weight", sh0, sh1, 0, kHidden, threads);
+          auto q3 = ReadExactToQ4Block32(fx, fx.Get(ep + ".w3.weight"), ep + ".w3.weight", sh0, sh1, 0, kHidden, threads);
+          w.AppendStreamed(q1.data.data(), q1.data.size());
+          w.AppendStreamed(q3.data.data(), q3.data.size());
+          uint16_t* dst = gu_scales.data() + static_cast<size_t>(e) * gu_sc_exp_elems;
+          std::memcpy(dst, q1.scales.data(), q1.scales.size() * 2ULL);
+          std::memcpy(dst + q1.scales.size(), q3.scales.data(), q3.scales.size() * 2ULL);
         }
-        w.WriteEntry(p + ".ffn.fp8.gu_scales|None", "uint8",
+        w.WriteEntry(p + ".ffn.q4.gu_scales|None", "float16",
                      {kDraftExperts, 2u * inter_local, kHidden / 32u},
-                     gu_scales.data(), gu_scales.size());
+                     gu_scales.data(), gu_scales.size() * 2ULL);
 
-        const uint64_t dn_exp_bytes = static_cast<uint64_t>(kHidden) * inter_local;
-        const uint64_t dn_sc_exp_bytes = static_cast<uint64_t>(kHidden) * (inter_local / 32u);
-        std::vector<uint8_t> dn_scales(static_cast<size_t>(kDraftExperts) * dn_sc_exp_bytes);
-        w.BeginStreamedEntry(p + ".ffn.fp8.down_data|None", "float8_e4m3fn",
-                             {kDraftExperts, kHidden, inter_local},
+        const uint64_t dn_exp_bytes = static_cast<uint64_t>(kHidden) * (inter_local / 2u);
+        const uint64_t dn_sc_exp_elems = static_cast<uint64_t>(kHidden) * (inter_local / 32u);
+        std::vector<uint16_t> dn_scales(static_cast<size_t>(kDraftExperts) * dn_sc_exp_elems);
+        w.BeginStreamedEntry(p + ".ffn.q4.down_data|None", "uint8",
+                             {kDraftExperts, kHidden, inter_local / 2u},
                              static_cast<uint64_t>(kDraftExperts) * dn_exp_bytes);
         for (uint32_t e = 0; e < kDraftExperts; ++e) {
           const std::string ep = p + ".ffn.experts." + std::to_string(e);
-          auto f2 = ReadExactToFp8Ue8m0(fx, fx.Get(ep + ".w2.weight"), ep + ".w2.weight", 0, kHidden, sh0, sh1, threads);
-          w.AppendStreamed(f2.data.data(), f2.data.size());
-          std::memcpy(dn_scales.data() + static_cast<size_t>(e) * dn_sc_exp_bytes, f2.scales.data(), f2.scales.size());
+          auto q2 = ReadExactToQ4Block32(fx, fx.Get(ep + ".w2.weight"), ep + ".w2.weight", 0, kHidden, sh0, sh1, threads);
+          w.AppendStreamed(q2.data.data(), q2.data.size());
+          std::memcpy(dn_scales.data() + static_cast<size_t>(e) * dn_sc_exp_elems, q2.scales.data(), q2.scales.size() * 2ULL);
         }
-        w.WriteEntry(p + ".ffn.fp8.down_scales|None", "uint8",
+        w.WriteEntry(p + ".ffn.q4.down_scales|None", "float16",
                      {kDraftExperts, kHidden, inter_local / 32u},
-                     dn_scales.data(), dn_scales.size());
+                     dn_scales.data(), dn_scales.size() * 2ULL);
       }
 
       // Shared expert (TP2 exact F32 -> 0-bit lossless FP8)

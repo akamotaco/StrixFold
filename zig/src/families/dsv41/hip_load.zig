@@ -162,6 +162,8 @@ pub fn dense(kit: *const gpu.Kit) !?dense_mod.Kernels {
         .fp8_gemm_wmma_64_bf16 = try optional(kit, "fp8.gemm_wmma_64_bf16", params.Fp8GemmWmmaBf16),
         .fp8_moe_gateup = try optional(kit, "fp8.moe_gateup", params.FitqMoe),
         .fp8_moe_down = try optional(kit, "fp8.moe_down", params.FitqMoe),
+        .fp8_moe_q4_gateup = try optional(kit, "fp8.moe_q4_gateup", params.FitqMoe),
+        .fp8_moe_q4_down = try optional(kit, "fp8.moe_q4_down", params.FitqMoe),
     };
 }
 
@@ -622,6 +624,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .fp8_gemm_wmma_128_f32 = fake(&n), .fp8_gemm_wmma_128_bf16 = fake(&n),
         .fp8_gemm_wmma_64_f32 = fake(&n), .fp8_gemm_wmma_64_bf16 = fake(&n),
         .fp8_moe_gateup = fake(&n), .fp8_moe_down = fake(&n),
+        .fp8_moe_q4_gateup = fake(&n), .fp8_moe_q4_down = fake(&n),
     };
     const dl: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 5120, .k2 = 0, .dense = 0x10000 };
     const dl_w2: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 5120, .n = 1280, .k2 = 0, .dense = 0x20000 };
@@ -693,6 +696,11 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     };
     try expectPacked(fitq_experts.decodeFp8(&dk, &fk, s, fp8_ex, fsc, 0x1000, 5120, 0x2000, 0x3000, 4, 0x4000, 5120, 5, 3, 10.0), .{
         .{ fk.decode_route, F }, .{ dk.fp8_moe_gateup.?, F }, .{ dk.fp8_moe_down.?, F }, .{ fk.combine, F },
+    });
+    var q4_ex = fp8_ex;
+    q4_ex.is_q4 = true;
+    try expectPacked(fitq_experts.decodeFp8(&dk, &fk, s, q4_ex, fsc, 0x1000, 5120, 0x2000, 0x3000, 4, 0x4000, 5120, 5, 3, 10.0), .{
+        .{ fk.decode_route, F }, .{ dk.fp8_moe_q4_gateup.?, F }, .{ dk.fp8_moe_q4_down.?, F }, .{ fk.combine, F },
     });
     // fitq_linear.hip: native FITQ t4 (wo_b, wq_b, wo_a) + plain8 head
     const flk: fitq_linear.Kernels = .{

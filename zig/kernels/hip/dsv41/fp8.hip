@@ -19,6 +19,7 @@
  *   and executes native gfx1151 WMMA_F32_16x16x16_BF16. */
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
 #include <stdint.h>
 #include "abi.h"
 
@@ -990,6 +991,359 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fp8_moe_down(tf_ds_fitq_
         const float bs = __uint_as_float(static_cast<uint32_t>(sc_row[(off >> 5) + (lane >> 3)]) << 23);
         float fw[4];
         tf_ds_fp8_decode4(wv, fw);
+        auto do_row = [&](int r, float acc) -> float {
+            const uint2 xa = *reinterpret_cast<const uint2*>(mid + int64_t(r) * k + off + lane * 4);
+            return fmaf(tf_ds_fp8_dot4_bf16(fw, xa, 0.0f), bs, acc);
+        };
+        a0 = do_row(0, a0);
+        if (rr > 1) a1 = do_row(1, a1);
+        if (rr > 2) a2 = do_row(2, a2);
+        if (rr > 3) a3 = do_row(3, a3);
+    }
+
+    float* down_out = reinterpret_cast<float*>(a.down_out);
+    const float as[4] = {a0, a1, a2, a3};
+    for (int r = 0; r < rr; ++r) {
+        const float v = tf_ds_fp8_wave_sum(as[r]);
+        if (lane == 0) {
+            down_out[int64_t(pos0 + static_cast<uint32_t>(r)) * n + col] = v;
+        }
+    }
+}
+
+/* Block-32 symmetric INT4 (Q4_0: unsigned nibble [0..15] - 8, FP16 scale) grouped MoE kernels for DSpark.
+ * Cuts DSpark routed experts by ~1.83x in memory (6.53 -> 3.56 GiB/rank, staying safely below the 104 GiB
+ * weight / 108 GiB GTT ceiling on 128 GB Strix Halo) and nearly 2x in draft MoE bandwidth, with zero loss
+ * to target model output (DSpark proposals are verified exactly by the target model).
+ * Reuses tf_ds_fitq_moe_args (240 B) and fitq.moe.dec_route / fitq.moe.combine:
+ *   gu_streams   = gu_q4     u8  [e_local, 2 * inter, d / 2]
+ *   gu_s_row     = gu_scales f16 [e_local, 2 * inter, d / 32]
+ *   down_streams = dn_q4     u8  [e_local, d, inter / 2]
+ *   down_s_row   = dn_scales f16 [e_local, d, inter / 32] */
+
+static __device__ __forceinline__ void tf_ds_q4_decode4(uint32_t packed16, float fw[4]) {
+    fw[0] = static_cast<float>(static_cast<int>(packed16 & 0xFu) - 8);
+    fw[1] = static_cast<float>(static_cast<int>((packed16 >> 4) & 0xFu) - 8);
+    fw[2] = static_cast<float>(static_cast<int>((packed16 >> 8) & 0xFu) - 8);
+    fw[3] = static_cast<float>(static_cast<int>((packed16 >> 12) & 0xFu) - 8);
+}
+
+// Grid: ((inter + 7) / 8, rows * top_k, 1), Block: 256 (8 waves, 1 col/wave).
+extern "C" __global__ void __launch_bounds__(256) tf_ds_fp8_moe_q4_gateup(tf_ds_fitq_moe_args a) {
+    const uint32_t gidx = blockIdx.y;
+    const uint32_t n_groups = reinterpret_cast<const uint32_t*>(a.counters)[0];
+    if (gidx >= n_groups) return;
+
+    const int lane = threadIdx.x & 31;
+    const int col = static_cast<int>(blockIdx.x) * TF_DS_FP8_WAVES + (threadIdx.x >> 5);
+    const int inter = static_cast<int>(a.inter);
+    if (col >= inter) return;
+
+    const uint2 grp = reinterpret_cast<const uint2*>(a.groups)[gidx];
+    const uint32_t le = grp.x & 0xFFFFu;
+    const int rr = static_cast<int>(grp.x >> 16);
+    const uint32_t pos0 = grp.y;
+    if (rr <= 0) return;
+
+    const int32_t* rows_token = reinterpret_cast<const int32_t*>(a.rows_token);
+    const uint16_t* x_base = reinterpret_cast<const uint16_t*>(a.x);
+    const uint16_t* x0 = x_base + int64_t(rows_token[pos0 + 0]) * a.ldx;
+    const uint16_t* x1 = (rr > 1) ? (x_base + int64_t(rows_token[pos0 + 1]) * a.ldx) : x0;
+    const uint16_t* x2 = (rr > 2) ? (x_base + int64_t(rows_token[pos0 + 2]) * a.ldx) : x0;
+    const uint16_t* x3 = (rr > 3) ? (x_base + int64_t(rows_token[pos0 + 3]) * a.ldx) : x0;
+
+    const int k = static_cast<int>(a.d);
+    const int kh = k >> 1;
+    const int ks = k >> 5;
+    const uint64_t exp_w_off = static_cast<uint64_t>(le) * (2ULL * static_cast<uint64_t>(inter)) * static_cast<uint64_t>(kh);
+    const uint64_t exp_s_off = static_cast<uint64_t>(le) * (2ULL * static_cast<uint64_t>(inter)) * static_cast<uint64_t>(ks);
+    const uint8_t* p1 = reinterpret_cast<const uint8_t*>(a.gu_streams) + exp_w_off + uint64_t(col) * kh;
+    const __half* ps1 = reinterpret_cast<const __half*>(a.gu_s_row) + exp_s_off + uint64_t(col) * ks;
+    const uint8_t* p3 = reinterpret_cast<const uint8_t*>(a.gu_streams) + exp_w_off + uint64_t(inter + col) * kh;
+    const __half* ps3 = reinterpret_cast<const __half*>(a.gu_s_row) + exp_s_off + uint64_t(inter + col) * ks;
+
+    const int ntiles = k >> 9;
+    const int t0 = (ntiles > 0) ? ((col * 3) % ntiles) : 0;
+    const int shift = (ntiles > 5) ? 5 : (ntiles >> 1);
+    const int k512 = ntiles << 9;
+
+    float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+    float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+
+    if (rr == 1) {
+        for (int step = 0; step < ntiles; ++step) {
+            int ti1 = t0 + step;
+            if (ti1 >= ntiles) ti1 -= ntiles;
+            int ti3 = ti1 + shift;
+            if (ti3 >= ntiles) ti3 -= ntiles;
+            const int t1 = ti1 << 9;
+            const int t3 = ti3 << 9;
+            const uint2 v1 = *reinterpret_cast<const uint2*>(p1 + (t1 >> 1) + lane * 8);
+            const float bs1 = __half2float(ps1[(t1 >> 5) + (lane >> 1)]);
+            const uint2 v3 = *reinterpret_cast<const uint2*>(p3 + (t3 >> 1) + lane * 8);
+            const float bs3 = __half2float(ps3[(t3 >> 5) + (lane >> 1)]);
+            {
+                const uint4* xp = reinterpret_cast<const uint4*>(x0 + t1 + lane * 16);
+                const uint4 xa = xp[0], xb = xp[1];
+                float d = 0.0f, fw[4];
+                tf_ds_q4_decode4(v1.x, fw);       d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa.x, xa.y), d);
+                tf_ds_q4_decode4(v1.x >> 16, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa.z, xa.w), d);
+                tf_ds_q4_decode4(v1.y, fw);       d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb.x, xb.y), d);
+                tf_ds_q4_decode4(v1.y >> 16, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb.z, xb.w), d);
+                ag0 = fmaf(d, bs1, ag0);
+            }
+            {
+                const uint4* xp = reinterpret_cast<const uint4*>(x0 + t3 + lane * 16);
+                const uint4 xa = xp[0], xb = xp[1];
+                float d = 0.0f, fw[4];
+                tf_ds_q4_decode4(v3.x, fw);       d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa.x, xa.y), d);
+                tf_ds_q4_decode4(v3.x >> 16, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa.z, xa.w), d);
+                tf_ds_q4_decode4(v3.y, fw);       d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb.x, xb.y), d);
+                tf_ds_q4_decode4(v3.y >> 16, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb.z, xb.w), d);
+                au0 = fmaf(d, bs3, au0);
+            }
+        }
+    } else {
+        for (int step = 0; step < ntiles; ++step) {
+            int ti1 = t0 + step;
+            if (ti1 >= ntiles) ti1 -= ntiles;
+            int ti3 = ti1 + shift;
+            if (ti3 >= ntiles) ti3 -= ntiles;
+            const int t1 = ti1 << 9;
+            const int t3 = ti3 << 9;
+            const uint2 v1 = *reinterpret_cast<const uint2*>(p1 + (t1 >> 1) + lane * 8);
+            const float bs1 = __half2float(ps1[(t1 >> 5) + (lane >> 1)]);
+            const uint2 v3 = *reinterpret_cast<const uint2*>(p3 + (t3 >> 1) + lane * 8);
+            const float bs3 = __half2float(ps3[(t3 >> 5) + (lane >> 1)]);
+            auto accum_16 = [&](uint2 v, float bs, int t, float& a0, float& a1, float& a2, float& a3) {
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, fw[4];
+                {
+                    const uint4 xa0 = *reinterpret_cast<const uint4*>(x0 + t + lane * 16);
+                    const uint4 xa1 = (rr > 1) ? *reinterpret_cast<const uint4*>(x1 + t + lane * 16) : make_uint4(0, 0, 0, 0);
+                    const uint4 xa2 = (rr > 2) ? *reinterpret_cast<const uint4*>(x2 + t + lane * 16) : make_uint4(0, 0, 0, 0);
+                    const uint4 xa3 = (rr > 3) ? *reinterpret_cast<const uint4*>(x3 + t + lane * 16) : make_uint4(0, 0, 0, 0);
+                    tf_ds_q4_decode4(v.x, fw);
+                    d0 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa0.x, xa0.y), d0);
+                    if (rr > 1) d1 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa1.x, xa1.y), d1);
+                    if (rr > 2) d2 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa2.x, xa2.y), d2);
+                    if (rr > 3) d3 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa3.x, xa3.y), d3);
+                    tf_ds_q4_decode4(v.x >> 16, fw);
+                    d0 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa0.z, xa0.w), d0);
+                    if (rr > 1) d1 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa1.z, xa1.w), d1);
+                    if (rr > 2) d2 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa2.z, xa2.w), d2);
+                    if (rr > 3) d3 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa3.z, xa3.w), d3);
+                }
+                {
+                    const uint4 xb0 = *reinterpret_cast<const uint4*>(x0 + t + lane * 16 + 8);
+                    const uint4 xb1 = (rr > 1) ? *reinterpret_cast<const uint4*>(x1 + t + lane * 16 + 8) : make_uint4(0, 0, 0, 0);
+                    const uint4 xb2 = (rr > 2) ? *reinterpret_cast<const uint4*>(x2 + t + lane * 16 + 8) : make_uint4(0, 0, 0, 0);
+                    const uint4 xb3 = (rr > 3) ? *reinterpret_cast<const uint4*>(x3 + t + lane * 16 + 8) : make_uint4(0, 0, 0, 0);
+                    tf_ds_q4_decode4(v.y, fw);
+                    d0 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb0.x, xb0.y), d0);
+                    if (rr > 1) d1 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb1.x, xb1.y), d1);
+                    if (rr > 2) d2 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb2.x, xb2.y), d2);
+                    if (rr > 3) d3 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb3.x, xb3.y), d3);
+                    tf_ds_q4_decode4(v.y >> 16, fw);
+                    d0 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb0.z, xb0.w), d0);
+                    if (rr > 1) d1 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb1.z, xb1.w), d1);
+                    if (rr > 2) d2 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb2.z, xb2.w), d2);
+                    if (rr > 3) d3 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb3.z, xb3.w), d3);
+                }
+                a0 = fmaf(d0, bs, a0);
+                if (rr > 1) a1 = fmaf(d1, bs, a1);
+                if (rr > 2) a2 = fmaf(d2, bs, a2);
+                if (rr > 3) a3 = fmaf(d3, bs, a3);
+            };
+            accum_16(v1, bs1, t1, ag0, ag1, ag2, ag3);
+            accum_16(v3, bs3, t3, au0, au1, au2, au3);
+        }
+    }
+
+    int rem = k - k512;
+    int off = k512;
+    if (rem >= 256) {
+        const int sb = (off >> 5) + (lane >> 2);
+        auto do_tail8 = [&](const uint8_t* pw, const __half* ps, float& a0, float& a1, float& a2, float& a3) {
+            const uint32_t v = *reinterpret_cast<const uint32_t*>(pw + (off >> 1) + lane * 4);
+            const float bs = __half2float(ps[sb]);
+            float fw0[4], fw1[4];
+            tf_ds_q4_decode4(v, fw0);
+            tf_ds_q4_decode4(v >> 16, fw1);
+            auto row8 = [&](const uint16_t* xr, float acc) -> float {
+                const uint4 xa = *reinterpret_cast<const uint4*>(xr + off + lane * 8);
+                float d = tf_ds_fp8_dot4_bf16(fw0, make_uint2(xa.x, xa.y), 0.0f);
+                d = tf_ds_fp8_dot4_bf16(fw1, make_uint2(xa.z, xa.w), d);
+                return fmaf(d, bs, acc);
+            };
+            a0 = row8(x0, a0);
+            if (rr > 1) a1 = row8(x1, a1);
+            if (rr > 2) a2 = row8(x2, a2);
+            if (rr > 3) a3 = row8(x3, a3);
+        };
+        do_tail8(p1, ps1, ag0, ag1, ag2, ag3);
+        do_tail8(p3, ps3, au0, au1, au2, au3);
+        off += 256;
+        rem -= 256;
+    }
+    if (rem >= 128) {
+        const int sb = (off >> 5) + (lane >> 3);
+        auto do_tail4 = [&](const uint8_t* pw, const __half* ps, float& a0, float& a1, float& a2, float& a3) {
+            const uint16_t v = *reinterpret_cast<const uint16_t*>(pw + (off >> 1) + lane * 2);
+            const float bs = __half2float(ps[sb]);
+            float fw[4];
+            tf_ds_q4_decode4(v, fw);
+            auto row4 = [&](const uint16_t* xr, float acc) -> float {
+                const uint2 xa = *reinterpret_cast<const uint2*>(xr + off + lane * 4);
+                return fmaf(tf_ds_fp8_dot4_bf16(fw, xa, 0.0f), bs, acc);
+            };
+            a0 = row4(x0, a0);
+            if (rr > 1) a1 = row4(x1, a1);
+            if (rr > 2) a2 = row4(x2, a2);
+            if (rr > 3) a3 = row4(x3, a3);
+        };
+        do_tail4(p1, ps1, ag0, ag1, ag2, ag3);
+        do_tail4(p3, ps3, au0, au1, au2, au3);
+    }
+
+    __hip_bfloat16* mid = reinterpret_cast<__hip_bfloat16*>(a.mid);
+    const float limit = a.swiglu_limit;
+    const float ags[4] = {ag0, ag1, ag2, ag3};
+    const float aus[4] = {au0, au1, au2, au3};
+    for (int r = 0; r < rr; ++r) {
+        float gv = tf_ds_fp8_wave_sum(ags[r]);
+        float uv = tf_ds_fp8_wave_sum(aus[r]);
+        if (lane == 0) {
+            if (limit > 0.0f) {
+                uv = uv < -limit ? -limit : (uv > limit ? limit : uv);
+                gv = gv > limit ? limit : gv;
+            }
+            const float s = gv / (1.0f + expf(-gv));
+            mid[int64_t(pos0 + static_cast<uint32_t>(r)) * inter + col] = __float2bfloat16(s * uv);
+        }
+    }
+}
+
+// Grid: ((d + 7) / 8, rows * top_k, 1), Block: 256 (8 waves, 1 col/wave).
+extern "C" __global__ void __launch_bounds__(256) tf_ds_fp8_moe_q4_down(tf_ds_fitq_moe_args a) {
+    const uint32_t gidx = blockIdx.y;
+    const uint32_t n_groups = reinterpret_cast<const uint32_t*>(a.counters)[0];
+    if (gidx >= n_groups) return;
+
+    const int lane = threadIdx.x & 31;
+    const int col = static_cast<int>(blockIdx.x) * TF_DS_FP8_WAVES + (threadIdx.x >> 5);
+    const int n = static_cast<int>(a.d);
+    if (col >= n) return;
+
+    const uint2 grp = reinterpret_cast<const uint2*>(a.groups)[gidx];
+    const uint32_t le = grp.x & 0xFFFFu;
+    const int rr = static_cast<int>(grp.x >> 16);
+    const uint32_t pos0 = grp.y;
+    if (rr <= 0) return;
+
+    const int k = static_cast<int>(a.inter);
+    const int kh = k >> 1;
+    const int ks = k >> 5;
+    const uint64_t exp_w_off = static_cast<uint64_t>(le) * static_cast<uint64_t>(n) * static_cast<uint64_t>(kh);
+    const uint64_t exp_s_off = static_cast<uint64_t>(le) * static_cast<uint64_t>(n) * static_cast<uint64_t>(ks);
+    const uint8_t* wc = reinterpret_cast<const uint8_t*>(a.down_streams) + exp_w_off + uint64_t(col) * kh;
+    const __half* sc_row = reinterpret_cast<const __half*>(a.down_s_row) + exp_s_off + uint64_t(col) * ks;
+    const uint16_t* mid = reinterpret_cast<const uint16_t*>(a.mid) + int64_t(pos0) * k;
+
+    const int ntiles = k >> 9;
+    const int t0 = (ntiles > 0) ? ((col * 3) % ntiles) : 0;
+    const int k512 = ntiles << 9;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    if (rr == 1) {
+        for (int step = 0; step < ntiles; ++step) {
+            int ti = t0 + step;
+            if (ti >= ntiles) ti -= ntiles;
+            const int t = ti << 9;
+            const uint2 wv = *reinterpret_cast<const uint2*>(wc + (t >> 1) + lane * 8);
+            const float bs = __half2float(sc_row[(t >> 5) + (lane >> 1)]);
+            const uint4* xp = reinterpret_cast<const uint4*>(mid + t + lane * 16);
+            const uint4 xa = xp[0], xb = xp[1];
+            float d = 0.0f, fw[4];
+            tf_ds_q4_decode4(wv.x, fw);       d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa.x, xa.y), d);
+            tf_ds_q4_decode4(wv.x >> 16, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa.z, xa.w), d);
+            tf_ds_q4_decode4(wv.y, fw);       d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb.x, xb.y), d);
+            tf_ds_q4_decode4(wv.y >> 16, fw); d = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb.z, xb.w), d);
+            a0 = fmaf(d, bs, a0);
+        }
+    } else {
+        for (int step = 0; step < ntiles; ++step) {
+            int ti = t0 + step;
+            if (ti >= ntiles) ti -= ntiles;
+            const int t = ti << 9;
+            const uint2 wv = *reinterpret_cast<const uint2*>(wc + (t >> 1) + lane * 8);
+            const float bs = __half2float(sc_row[(t >> 5) + (lane >> 1)]);
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, fw[4];
+            {
+                const uint4 xa0 = *reinterpret_cast<const uint4*>(mid + int64_t(0) * k + t + lane * 16);
+                const uint4 xa1 = (rr > 1) ? *reinterpret_cast<const uint4*>(mid + int64_t(1) * k + t + lane * 16) : make_uint4(0, 0, 0, 0);
+                const uint4 xa2 = (rr > 2) ? *reinterpret_cast<const uint4*>(mid + int64_t(2) * k + t + lane * 16) : make_uint4(0, 0, 0, 0);
+                const uint4 xa3 = (rr > 3) ? *reinterpret_cast<const uint4*>(mid + int64_t(3) * k + t + lane * 16) : make_uint4(0, 0, 0, 0);
+                tf_ds_q4_decode4(wv.x, fw);
+                d0 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa0.x, xa0.y), d0);
+                if (rr > 1) d1 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa1.x, xa1.y), d1);
+                if (rr > 2) d2 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa2.x, xa2.y), d2);
+                if (rr > 3) d3 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa3.x, xa3.y), d3);
+                tf_ds_q4_decode4(wv.x >> 16, fw);
+                d0 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa0.z, xa0.w), d0);
+                if (rr > 1) d1 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa1.z, xa1.w), d1);
+                if (rr > 2) d2 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa2.z, xa2.w), d2);
+                if (rr > 3) d3 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xa3.z, xa3.w), d3);
+            }
+            {
+                const uint4 xb0 = *reinterpret_cast<const uint4*>(mid + int64_t(0) * k + t + lane * 16 + 8);
+                const uint4 xb1 = (rr > 1) ? *reinterpret_cast<const uint4*>(mid + int64_t(1) * k + t + lane * 16 + 8) : make_uint4(0, 0, 0, 0);
+                const uint4 xb2 = (rr > 2) ? *reinterpret_cast<const uint4*>(mid + int64_t(2) * k + t + lane * 16 + 8) : make_uint4(0, 0, 0, 0);
+                const uint4 xb3 = (rr > 3) ? *reinterpret_cast<const uint4*>(mid + int64_t(3) * k + t + lane * 16 + 8) : make_uint4(0, 0, 0, 0);
+                tf_ds_q4_decode4(wv.y, fw);
+                d0 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb0.x, xb0.y), d0);
+                if (rr > 1) d1 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb1.x, xb1.y), d1);
+                if (rr > 2) d2 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb2.x, xb2.y), d2);
+                if (rr > 3) d3 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb3.x, xb3.y), d3);
+                tf_ds_q4_decode4(wv.y >> 16, fw);
+                d0 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb0.z, xb0.w), d0);
+                if (rr > 1) d1 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb1.z, xb1.w), d1);
+                if (rr > 2) d2 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb2.z, xb2.w), d2);
+                if (rr > 3) d3 = tf_ds_fp8_dot4_bf16(fw, make_uint2(xb3.z, xb3.w), d3);
+            }
+            a0 = fmaf(d0, bs, a0);
+            if (rr > 1) a1 = fmaf(d1, bs, a1);
+            if (rr > 2) a2 = fmaf(d2, bs, a2);
+            if (rr > 3) a3 = fmaf(d3, bs, a3);
+        }
+    }
+
+    int rem = k - k512;
+    int off = k512;
+    if (rem >= 256) {
+        const uint32_t wv = *reinterpret_cast<const uint32_t*>(wc + (off >> 1) + lane * 4);
+        const float bs = __half2float(sc_row[(off >> 5) + (lane >> 2)]);
+        float fw0[4], fw1[4];
+        tf_ds_q4_decode4(wv, fw0);
+        tf_ds_q4_decode4(wv >> 16, fw1);
+        auto do_row = [&](int r, float acc) -> float {
+            const uint4 xa = *reinterpret_cast<const uint4*>(mid + int64_t(r) * k + off + lane * 8);
+            float d = tf_ds_fp8_dot4_bf16(fw0, make_uint2(xa.x, xa.y), 0.0f);
+            d = tf_ds_fp8_dot4_bf16(fw1, make_uint2(xa.z, xa.w), d);
+            return fmaf(d, bs, acc);
+        };
+        a0 = do_row(0, a0);
+        if (rr > 1) a1 = do_row(1, a1);
+        if (rr > 2) a2 = do_row(2, a2);
+        if (rr > 3) a3 = do_row(3, a3);
+        off += 256;
+        rem -= 256;
+    }
+    if (rem >= 128) {
+        const uint16_t wv = *reinterpret_cast<const uint16_t*>(wc + (off >> 1) + lane * 2);
+        const float bs = __half2float(sc_row[(off >> 5) + (lane >> 3)]);
+        float fw[4];
+        tf_ds_q4_decode4(wv, fw);
         auto do_row = [&](int r, float acc) -> float {
             const uint2 xa = *reinterpret_cast<const uint2*>(mid + int64_t(r) * k + off + lane * 4);
             return fmaf(tf_ds_fp8_dot4_bf16(fw, xa, 0.0f), bs, acc);

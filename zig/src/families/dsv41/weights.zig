@@ -98,7 +98,7 @@ pub const FitqExperts = struct {
     c_shift: f32,
 };
 
-/// A layer's TP=2 native FP8 E4M3fn + UE8M0 (block-32) routed experts (fp8.hip / fitq_experts.zig).
+/// A layer's TP=2 native FP8 E4M3fn + UE8M0 or block-32 INT4 (Q4_0) routed experts (fp8.hip / fitq_experts.zig).
 pub const Fp8Experts = struct {
     gu_data: u64,
     gu_scales: u64,
@@ -108,6 +108,7 @@ pub const Fp8Experts = struct {
     e_local: u32,
     d: u32,
     inter: u32,
+    is_q4: bool = false,
 };
 
 pub const Layer = struct {
@@ -336,10 +337,16 @@ const Loader = struct {
         L.span = &.{};
     }
 
-    /// plain(name, dtype).cuda(): the entry as it is.
+    /// plain(name, dtype).cuda(): the entry as it is; streams >= 32 MiB entries (e.g. embed.weight 1.23 GiB) via O_DIRECT.
     fn plain(L: *Loader, tensor: []const u8, dtype: ?rank_cache.DType) !u64 {
         var kb: [256]u8 = undefined;
-        return L.upload(tensor, try L.entry(try plan.plainKey(&kb, tensor, dtype)));
+        const key = try plan.plainKey(&kb, tensor, dtype);
+        if (L.src == .cache) {
+            if (L.src.cache.index.get(key)) |e| {
+                if (e.bytes >= (32 << 20)) return L.uploadLargeCache(tensor, key);
+            }
+        }
+        return L.upload(tensor, try L.entry(key));
     }
 
     /// Uploads a large cache entry directly to GPU in 64 MiB O_DIRECT chunks (avoids page-cache pressure on unified memory).
@@ -431,20 +438,20 @@ const Loader = struct {
         };
     }
 
-    /// Loads a layer's TP=2 native FP8 E4M3fn + UE8M0 routed experts from the rank cache.
-    fn fp8Experts(L: *Loader, p: []const u8) !Fp8Experts {
+    /// Loads a layer's TP=2 native FP8 E4M3fn + UE8M0 or block-32 INT4 (Q4_0) routed experts from the rank cache.
+    fn fp8Experts(L: *Loader, p: []const u8, comptime tag: []const u8, is_q4: bool) !Fp8Experts {
         var kb: [256]u8 = undefined;
         var nb: [256]u8 = undefined;
-        const mi_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fp8.meta_i32|None", .{p}));
+        const mi_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.{s}.meta_i32|None", .{ p, tag }));
         if (mi_bytes.len != 16) return error.UnexpectedTensor;
         const expert_lo: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[0..4], .little));
         const e_local: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[4..8], .little));
         const d: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[8..12], .little));
         const inter: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[12..16], .little));
-        const gu_data = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.fp8.gu_data", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.fp8.gu_data|None", .{p}));
-        const gu_scales = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fp8.gu_scales", .{p}), try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fp8.gu_scales|None", .{p})));
-        const down_data = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.fp8.down_data", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.fp8.down_data|None", .{p}));
-        const down_scales = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fp8.down_scales", .{p}), try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fp8.down_scales|None", .{p})));
+        const gu_data = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.{s}.gu_data", .{ p, tag }), try std.fmt.bufPrint(&kb, "{s}.ffn.{s}.gu_data|None", .{ p, tag }));
+        const gu_scales = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.{s}.gu_scales", .{ p, tag }), try std.fmt.bufPrint(&kb, "{s}.ffn.{s}.gu_scales|None", .{ p, tag }));
+        const down_data = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.{s}.down_data", .{ p, tag }), try std.fmt.bufPrint(&kb, "{s}.ffn.{s}.down_data|None", .{ p, tag }));
+        const down_scales = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.{s}.down_scales", .{ p, tag }), try std.fmt.bufPrint(&kb, "{s}.ffn.{s}.down_scales|None", .{ p, tag }));
         return .{
             .gu_data = gu_data,
             .gu_scales = gu_scales,
@@ -454,6 +461,7 @@ const Loader = struct {
             .e_local = e_local,
             .d = d,
             .inter = inter,
+            .is_q4 = is_q4,
         };
     }
 
@@ -805,16 +813,19 @@ const Loader = struct {
         const dense_w2 = L.has(try plan.partKey(&kb2, try std.fmt.bufPrint(&sb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half, "dense"));
         const fp8_w2 = L.has(try plan.partKey(&kb2, try std.fmt.bufPrint(&sb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half, "fp8_data"));
         const has_fitq = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.fitq.meta_i32|None", .{p}));
+        const has_q4_exp = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.q4.meta_i32|None", .{p}));
         const has_fp8_exp = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.fp8.meta_i32|None", .{p}));
         // an edited down runs apart from the table too, as its EXL3 linear, its output edited before it is added
         const w2_edit = if (i < c.layers) try L.edit(i, .shared_w2, c.hidden) else null;
         if (w2_edit != null and (dense_w2 or fp8_w2)) return error.EditOfDenseProjection;
-        const shared_alone = has_fitq or has_fp8_exp or dense_w2 or fp8_w2 or w2_edit != null;
-        if (has_fitq or has_fp8_exp) {
+        const shared_alone = has_fitq or has_q4_exp or has_fp8_exp or dense_w2 or fp8_w2 or w2_edit != null;
+        if (has_fitq or has_q4_exp or has_fp8_exp) {
             if (has_fitq) {
                 lay.fitq_experts = try L.fitqExperts(p);
+            } else if (has_q4_exp) {
+                lay.fp8_experts = try L.fp8Experts(p, "q4", true);
             } else {
-                lay.fp8_experts = try L.fp8Experts(p);
+                lay.fp8_experts = try L.fp8Experts(p, "fp8", false);
             }
             lay.experts = .{
                 .trellis = 0,
