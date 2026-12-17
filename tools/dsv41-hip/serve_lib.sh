@@ -187,14 +187,14 @@ serve_rdma_check() {
     die "rank $RANK: the rdma check failed on $(hostname) (rdma_check.py above)"
 }
 
-# serve_idle (U25): this box is idle before a rank starts: no other engine process, and MemAvailable at least the
-# rank's peak (PEAK_GIB) plus 8 GiB.
+# serve_idle (U25): this box is idle before a rank starts: no other engine process, and non-CMA MemAvailable
+# (MemAvailable - CmaFree, protecting against Linux 7.0 KHO CMA reservations) at least PEAK_GIB + 8 GiB.
 serve_idle() {
   local others avail
   others=$(pgrep -x -d, 'ds4|ds4-server|ds4-bench|tensorfold-nati|tf-dsv41-lanes|tf-dsv41-layer' || true)
   [ -z "$others" ] || die "rank $RANK: $(hostname) is not idle: engine process(es) $others"
-  avail=$(awk '/^MemAvailable:/ { print int($2 / 1048576) }' /proc/meminfo)
-  [ "$avail" -ge $((PEAK_GIB + 8)) ] || die "rank $RANK: MemAvailable ${avail} GiB on $(hostname), a rank needs ${PEAK_GIB} + 8 GiB"
+  avail=$(awk '/^MemAvailable:/ { a = $2 } /^CmaFree:/ { c = $2 } END { u = a - c; if (u < 0) u = 0; print int(u / 1048576) }' /proc/meminfo)
+  [ "$avail" -ge $((PEAK_GIB + 8)) ] || die "rank $RANK: non-CMA MemAvailable ${avail} GiB on $(hostname), a rank needs ${PEAK_GIB} + 8 GiB (check CmaFree / kho=off)"
 }
 
 # serve_env: SERVE_ENV, the rank's whole environment (env -i starts it with exactly this).

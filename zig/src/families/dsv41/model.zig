@@ -368,11 +368,13 @@ pub const Model = struct {
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
         if (gpu.backend == .hip) {
             const w_gib = @as(f64, @floatFromInt(m.w.bytes)) / @as(f64, 1 << 30);
-            if (hostMemAvailableBytes(io)) |avail| {
-                const a_gib = @as(f64, @floatFromInt(avail)) / @as(f64, 1 << 30);
-                std.log.info("dsv41: rank {d} weights loaded ({d:.2} GiB), MemAvailable {d:.2} GiB", .{ o.rank, w_gib, a_gib });
-                if (avail < 6 * (@as(u64, 1) << 30)) {
-                    std.log.err("dsv41: rank {d} aborting before arena alloc to prevent kernel OOM: MemAvailable {d:.2} GiB < 6.0 GiB floor (weights {d:.2} GiB)", .{ o.rank, a_gib, w_gib });
+            if (hostMemInfo(io)) |hm| {
+                const nc_gib = @as(f64, @floatFromInt(hm.nonCma())) / @as(f64, 1 << 30);
+                const a_gib = @as(f64, @floatFromInt(hm.available)) / @as(f64, 1 << 30);
+                const c_gib = @as(f64, @floatFromInt(hm.cma_free)) / @as(f64, 1 << 30);
+                std.log.info("dsv41: rank {d} weights loaded ({d:.2} GiB), NonCmaAvail {d:.2} GiB (MemAvailable {d:.2} GiB, CmaFree {d:.2} GiB)", .{ o.rank, w_gib, nc_gib, a_gib, c_gib });
+                if (hm.nonCma() < 6 * (@as(u64, 1) << 30)) {
+                    std.log.err("dsv41: rank {d} aborting before arena alloc to prevent kernel OOM: NonCmaAvail {d:.2} GiB < 6.0 GiB floor (MemAvailable {d:.2} GiB, CmaFree {d:.2} GiB, weights {d:.2} GiB)", .{ o.rank, nc_gib, a_gib, c_gib, w_gib });
                     return error.OutOfDeviceMemory;
                 }
             } else {
@@ -571,9 +573,12 @@ pub const Model = struct {
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
         if (o.drafts) {
             if (gpu.backend == .hip) {
-                if (hostMemAvailableBytes(io)) |avail| {
-                    if (avail < 4 * (@as(u64, 1) << 30)) {
-                        std.log.err("dsv41: rank {d} aborting before DSpark init to prevent kernel OOM: MemAvailable {d:.2} GiB < 4.0 GiB floor", .{ o.rank, @as(f64, @floatFromInt(avail)) / @as(f64, 1 << 30) });
+                if (hostMemInfo(io)) |hm| {
+                    if (hm.nonCma() < 4 * (@as(u64, 1) << 30)) {
+                        const nc_gib = @as(f64, @floatFromInt(hm.nonCma())) / @as(f64, 1 << 30);
+                        const a_gib = @as(f64, @floatFromInt(hm.available)) / @as(f64, 1 << 30);
+                        const c_gib = @as(f64, @floatFromInt(hm.cma_free)) / @as(f64, 1 << 30);
+                        std.log.err("dsv41: rank {d} aborting before DSpark init to prevent kernel OOM: NonCmaAvail {d:.2} GiB < 4.0 GiB floor (MemAvailable {d:.2} GiB, CmaFree {d:.2} GiB)", .{ o.rank, nc_gib, a_gib, c_gib });
                         return error.OutOfDeviceMemory;
                     }
                 }
@@ -590,8 +595,11 @@ pub const Model = struct {
         if (gpu.backend == .hip) {
             const used_gib = @as(f64, @floatFromInt(m.arena.used)) / @as(f64, 1 << 30);
             const res_gib = @as(f64, @floatFromInt(m.arena.reserved)) / @as(f64, 1 << 30);
-            if (hostMemAvailableBytes(io)) |avail| {
-                std.log.info("dsv41: rank {d} arena ready (used {d:.2} GiB, reserved {d:.2} GiB, MemAvailable {d:.2} GiB)", .{ o.rank, used_gib, res_gib, @as(f64, @floatFromInt(avail)) / @as(f64, 1 << 30) });
+            if (hostMemInfo(io)) |hm| {
+                const nc_gib = @as(f64, @floatFromInt(hm.nonCma())) / @as(f64, 1 << 30);
+                const a_gib = @as(f64, @floatFromInt(hm.available)) / @as(f64, 1 << 30);
+                const c_gib = @as(f64, @floatFromInt(hm.cma_free)) / @as(f64, 1 << 30);
+                std.log.info("dsv41: rank {d} arena ready (used {d:.2} GiB, reserved {d:.2} GiB, NonCmaAvail {d:.2} GiB, MemAvailable {d:.2} GiB, CmaFree {d:.2} GiB)", .{ o.rank, used_gib, res_gib, nc_gib, a_gib, c_gib });
             }
         }
 
@@ -1607,23 +1615,50 @@ test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and
     try std.testing.expect(!std.mem.eql(u8, &pd.namespaceOf(id_off), &pd.namespaceOf(id_on)));
 }
 
-/// Linux /proc/meminfo MemAvailable in bytes (null when unavailable or non-Linux).
-fn hostMemAvailableBytes(io: std.Io) ?u64 {
-    if (comptime @import("builtin").os.tag != .linux) return null;
-    var file = std.Io.Dir.cwd().openFile(io, "/proc/meminfo", .{}) catch return null;
-    defer file.close(io);
-    var rbuf: [4096]u8 = undefined;
-    var r = file.readerStreaming(io, &rbuf);
-    var text: [4096]u8 = undefined;
-    const n = r.interface.readSliceShort(&text) catch return null;
-    var it = std.mem.splitScalar(u8, text[0..n], '\n');
+const HostMemInfo = struct {
+    available: u64,
+    cma_free: u64,
+
+    fn nonCma(self: @This()) u64 {
+        return self.available -| self.cma_free;
+    }
+};
+
+fn parseHostMemInfo(text: []const u8) ?HostMemInfo {
+    var avail: ?u64 = null;
+    var cma_free: u64 = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
         if (std.mem.startsWith(u8, line, "MemAvailable:")) {
             const rest = std.mem.trim(u8, line["MemAvailable:".len..], " \t");
             const end = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
             const kib = std.fmt.parseInt(u64, rest[0..end], 10) catch return null;
-            return kib * 1024;
+            avail = std.math.mul(u64, kib, 1024) catch return null;
+        } else if (std.mem.startsWith(u8, line, "CmaFree:")) {
+            const rest = std.mem.trim(u8, line["CmaFree:".len..], " \t");
+            const end = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
+            const kib = std.fmt.parseInt(u64, rest[0..end], 10) catch return null;
+            cma_free = std.math.mul(u64, kib, 1024) catch return null;
         }
     }
-    return null;
+    return .{ .available = avail orelse return null, .cma_free = cma_free };
+}
+
+/// Linux /proc/meminfo MemAvailable and CmaFree in bytes (null when unavailable or non-Linux).
+fn hostMemInfo(io: std.Io) ?HostMemInfo {
+    if (comptime @import("builtin").os.tag != .linux) return null;
+    var file = std.Io.Dir.cwd().openFile(io, "/proc/meminfo", .{}) catch return null;
+    defer file.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var r = file.readerStreaming(io, &rbuf);
+    var text: [8192]u8 = undefined;
+    const n = r.interface.readSliceShort(&text) catch return null;
+    return parseHostMemInfo(text[0..n]);
+}
+
+test "parseHostMemInfo subtracts CmaFree from MemAvailable" {
+    const hm = parseHostMemInfo("MemTotal: 128650908 kB\nMemAvailable: 13283328 kB\nCmaTotal: 0 kB\nCmaFree: 13152280 kB\n").?;
+    try std.testing.expectEqual(@as(u64, 13283328 * 1024), hm.available);
+    try std.testing.expectEqual(@as(u64, 13152280 * 1024), hm.cma_free);
+    try std.testing.expectEqual(@as(u64, (13283328 - 13152280) * 1024), hm.nonCma());
 }

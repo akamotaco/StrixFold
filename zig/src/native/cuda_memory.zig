@@ -2,32 +2,42 @@
 const std = @import("std");
 const gib: f64 = 1 << 30;
 
-/// What /proc/meminfo says: MemTotal and MemAvailable in bytes (the page cache counts as available).
+/// What /proc/meminfo says: MemTotal and non-CMA MemAvailable in bytes.
+/// Linux 7.0 KHO (CONFIG_KEXEC_HANDOVER_ENABLE_DEFAULT=y) reserves MIGRATE_CMA pages
+/// counted inside MemAvailable (and CmaFree) that unmovable amdgpu/TTM and kernel
+/// allocations cannot use, so subtract CmaFree when present.
 pub const MemInfo = struct { total: u64, available: u64 };
 
 pub fn meminfo(text: []const u8) ?MemInfo {
     var total: ?u64 = null;
     var available: ?u64 = null;
+    var cma_free: ?u64 = null;
     var rows = std.mem.tokenizeScalar(u8, text, '\n');
     while (rows.next()) |row| {
         var words = std.mem.tokenizeAny(u8, row, ": \t");
         const key = words.next() orelse continue;
         const is_total = std.mem.eql(u8, key, "MemTotal");
-        if (!is_total and !std.mem.eql(u8, key, "MemAvailable")) continue;
+        const is_avail = !is_total and std.mem.eql(u8, key, "MemAvailable");
+        const is_cma = !is_total and !is_avail and std.mem.eql(u8, key, "CmaFree");
+        if (!is_total and !is_avail and !is_cma) continue;
         const kib = std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null;
         if (!std.mem.eql(u8, words.next() orelse return null, "kB") or words.next() != null) return null;
         const bytes = std.math.mul(u64, kib, 1024) catch return null;
         if (is_total) {
             if (total != null) return null;
             total = bytes;
-        } else {
+        } else if (is_avail) {
             if (available != null) return null;
             available = bytes;
+        } else {
+            if (cma_free != null) return null;
+            cma_free = bytes;
         }
     }
     const t = total orelse return null;
     const a = available orelse return null;
-    return if (t > 0 and a <= t) .{ .total = t, .available = a } else null;
+    if (t == 0 or a > t) return null;
+    return .{ .total = t, .available = a -| (cma_free orelse 0) };
 }
 
 /// CUDA allocation room after the reserve and optional process-memory cap.
@@ -104,10 +114,15 @@ test "the memory plan: reserve, cap, and admission that fails closed" {
     try std.testing.expectError(error.NoStream, admit(g - 1, g, 8, false));
 }
 
-test "meminfo: total and available in bytes" {
+test "meminfo: total and available in bytes (subtracts CmaFree)" {
     const m = meminfo("MemTotal:       131072 kB\nMemFree:          1024 kB\nMemAvailable:    65536 kB\n").?;
     try std.testing.expectEqual(@as(u64, 131072 * 1024), m.total);
     try std.testing.expectEqual(@as(u64, 65536 * 1024), m.available);
+    const m_cma = meminfo("MemTotal:       131072 kB\nMemAvailable:    65536 kB\nCmaTotal:            0 kB\nCmaFree:         16384 kB\n").?;
+    try std.testing.expectEqual(@as(u64, (65536 - 16384) * 1024), m_cma.available);
+    const m_sat = meminfo("MemTotal:       131072 kB\nMemAvailable:     8192 kB\nCmaFree:         16384 kB\n").?;
+    try std.testing.expectEqual(@as(u64, 0), m_sat.available);
+    try std.testing.expect(meminfo("MemTotal: 131072 kB\nMemAvailable: 65536 kB\nCmaFree: 1 kB\nCmaFree: 2 kB\n") == null);
     try std.testing.expect(meminfo("MemTotal: 5 kB\n") == null);
 }
 
