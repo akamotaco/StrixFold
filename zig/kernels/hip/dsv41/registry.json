@@ -179,7 +179,7 @@
     {"id": "fitq.moe.dec_route", "symbol": "tf_ds_fitq_decode_route", "block": [512, 1, 1], "numerics": "exact"},
     {"id": "fitq.moe.pre_route", "symbol": "tf_ds_fitq_prefill_route", "block": [512, 1, 1], "numerics": "exact"},
     {"id": "fitq.moe.gateup_dec_ks4", "symbol": "tf_ds_fitq_gateup_dec_ks4_t3", "block": [512, 1, 1], "numerics": "fitq_t3_swiglu10"},
-    {"id": "fitq.moe.down_dec", "symbol": "tf_ds_fitq_down_dec_t3", "block": [256, 1, 1], "numerics": "fitq_t3_down"},
+    {"id": "fitq.moe.down_dec", "symbol": "tf_ds_fitq_down_dec_t3", "block": [512, 1, 1], "numerics": "fitq_t3_down"},
     {"id": "fitq.moe.gateup_pre", "symbol": "tf_ds_fitq_gateup_pre_t3", "block": [512, 1, 1], "numerics": "fitq_t3_swiglu10"},
     {"id": "fitq.moe.down_pre", "symbol": "tf_ds_fitq_down_pre_t3", "block": [512, 1, 1], "numerics": "fitq_t3_down"},
     {"id": "fitq.moe.combine", "symbol": "tf_ds_fitq_combine", "block": [256, 1, 1], "numerics": "fitq_combine_fp32"}

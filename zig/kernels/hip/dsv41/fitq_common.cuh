@@ -17,6 +17,35 @@
 
 using tf_ds_i32x4_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
 using tf_ds_i32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+using tf_ds_u32x2_t = uint32_t __attribute__((ext_vector_type(2)));
+using tf_ds_u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
+using tf_ds_f32x4_t = float __attribute__((ext_vector_type(4)));
+
+#if defined(__HIP_DEVICE_COMPILE__)
+template <typename T>
+using tf_ds_gptr_t = T __attribute__((address_space(1)))*;
+template <typename T>
+using tf_ds_cgptr_t = const T __attribute__((address_space(1)))*;
+#else
+template <typename T>
+using tf_ds_gptr_t = T*;
+template <typename T>
+using tf_ds_cgptr_t = const T*;
+#endif
+
+template <typename T>
+static __device__ __forceinline__ tf_ds_cgptr_t<T> tf_ds_gconst(uint64_t addr) {
+    return reinterpret_cast<tf_ds_cgptr_t<T>>(static_cast<uintptr_t>(addr));
+}
+
+template <typename T>
+static __device__ __forceinline__ tf_ds_gptr_t<T> tf_ds_gmut(uint64_t addr) {
+    return reinterpret_cast<tf_ds_gptr_t<T>>(static_cast<uintptr_t>(addr));
+}
+
+static __device__ __forceinline__ float tf_ds_readfirstlane_f32(float v) {
+    return __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(v)));
+}
 
 static __device__ __forceinline__ tf_ds_i32x8_t tf_ds_wmma_i8(
     tf_ds_i32x4_t a, tf_ds_i32x4_t b, tf_ds_i32x8_t c) {

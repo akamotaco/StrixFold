@@ -166,21 +166,21 @@ fn makeArgs(ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64,
 /// FITQ routed MoE decode path (1..63 rows; supports EP=2 and TP=2, graph-capturable, zero host sync).
 pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32) !void {
     if (rows == 0) return;
-    if (rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512) return error.UnsupportedShape;
-    const args = makeArgs(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 4, limit);
+    if (rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
+    const args = makeArgs(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 8, limit);
     const slots: u32 = @intCast(rows * top_k);
     try launchOne(k.rot_quant_in, s, @intCast(rows), 1, 640, args);
     try launchOne(k.decode_route, s, 1, 1, 512, args);
     try launchOne(k.gateup_dec_ks4, s, ex.inter / 128, slots, 512, args);
     try launchOne(k.rot_quant_mid, s, slots, 1, 288, args);
-    try launchOne(k.down_dec, s, ex.d / 128, slots, 256, args);
-    try launchOne(k.combine, s, (ex.d + 255) / 256, @intCast(rows), 256, args);
+    try launchOne(k.down_dec, s, ex.d / 128, slots, 512, args);
+    try launchOne(k.combine, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
 }
 
 /// FITQ routed MoE prefill path (WMMA_I8, 64..cap rows; supports EP=2 and TP=2, zero host sync).
 pub fn prompt(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scratch, x: u64, ldx: usize, pick: u64, wts: u64, pick_stride: usize, out: u64, ldo: usize, rows: usize, top_k: usize, limit: f32) !void {
     if (rows == 0) return;
-    if (rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512) return error.UnsupportedShape;
+    if (rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
     const args = makeArgs(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 64, limit);
     const slots: u32 = @intCast(rows * top_k);
     const max_tiles: u32 = @min(slots, ex.e_local + (slots + 63) / 64);
@@ -189,7 +189,7 @@ pub fn prompt(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scr
     try launchOne(k.gateup_pre, s, ex.inter / 128, max_tiles, 512, args);
     try launchOne(k.rot_quant_mid, s, slots, 1, 288, args);
     try launchOne(k.down_pre, s, ex.d / 256, max_tiles, 512, args);
-    try launchOne(k.combine, s, (ex.d + 255) / 256, @intCast(rows), 256, args);
+    try launchOne(k.combine, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
 }
 
 /// Native 0-bit lossless FP8 E4M3fn + UE8M0 grouped MoE decode path (graph-capturable, zero host sync, row-invariant).
@@ -211,7 +211,7 @@ pub fn decodeFp8(
     limit: f32,
 ) !void {
     if (rows == 0) return;
-    if (!ex.is_q4 or rows > sc.cap or top_k > sc.top_k or ex.d % 128 != 0 or ex.inter % 128 != 0 or ex.e_local > 512) return error.UnsupportedShape;
+    if (!ex.is_q4 or rows > sc.cap or top_k > sc.top_k or ex.d % 128 != 0 or ex.inter % 128 != 0 or ex.e_local > 512 or (ldo & 3) != 0) return error.UnsupportedShape;
     const gu_fn = dk.fp8_moe_q4_gateup orelse return error.MissingKernel;
     const dn_fn = dk.fp8_moe_q4_down orelse return error.MissingKernel;
     const args: Args = .{
@@ -257,5 +257,5 @@ pub fn decodeFp8(
     try launchOne(fk.decode_route, s, 1, 1, 512, args);
     try launchOne(gu_fn, s, (ex.inter + 7) / 8, slots, 256, args);
     try launchOne(dn_fn, s, (ex.d + 7) / 8, slots, 256, args);
-    try launchOne(fk.combine, s, (ex.d + 255) / 256, @intCast(rows), 256, args);
+    try launchOne(fk.combine, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
 }
