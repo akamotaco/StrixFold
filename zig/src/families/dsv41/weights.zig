@@ -98,6 +98,18 @@ pub const FitqExperts = struct {
     c_shift: f32,
 };
 
+/// A layer's TP=2 native FP8 E4M3fn + UE8M0 (block-32) routed experts (fp8.hip / fitq_experts.zig).
+pub const Fp8Experts = struct {
+    gu_data: u64,
+    gu_scales: u64,
+    down_data: u64,
+    down_scales: u64,
+    expert_lo: u32,
+    e_local: u32,
+    d: u32,
+    inter: u32,
+};
+
 pub const Layer = struct {
     idx: u32,
     ratio: u8,
@@ -128,6 +140,7 @@ pub const Layer = struct {
     gate_b_vl: u64 = 0, // [E] f32: the routing bias of image-span tokens (the checkpoint's extra gate_bias_vl)
     experts: Experts = undefined, // the routed experts and, unless `shared` is set, the shared one last
     fitq_experts: ?FitqExperts = null, // EP=2 FITQ t3 routed experts (replaces EXL3 `experts` when set)
+    fp8_experts: ?Fp8Experts = null, // TP=2 native FP8 E4M3fn + UE8M0 routed experts (DSpark / FP8 MoE)
     shared: ?SharedFfn = null, // the shared expert alone (w2 dense or edited): experts.count is the routed experts'
     engram_wkv: ?Linear = null, // this rank's hash columns' input rows
     engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
@@ -415,6 +428,32 @@ const Loader = struct {
             .unit_gu = unit_gu,
             .unit_down = unit_down,
             .c_shift = c_shift,
+        };
+    }
+
+    /// Loads a layer's TP=2 native FP8 E4M3fn + UE8M0 routed experts from the rank cache.
+    fn fp8Experts(L: *Loader, p: []const u8) !Fp8Experts {
+        var kb: [256]u8 = undefined;
+        var nb: [256]u8 = undefined;
+        const mi_bytes = try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fp8.meta_i32|None", .{p}));
+        if (mi_bytes.len != 16) return error.UnexpectedTensor;
+        const expert_lo: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[0..4], .little));
+        const e_local: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[4..8], .little));
+        const d: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[8..12], .little));
+        const inter: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[12..16], .little));
+        const gu_data = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.fp8.gu_data", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.fp8.gu_data|None", .{p}));
+        const gu_scales = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fp8.gu_scales", .{p}), try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fp8.gu_scales|None", .{p})));
+        const down_data = try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.ffn.fp8.down_data", .{p}), try std.fmt.bufPrint(&kb, "{s}.ffn.fp8.down_data|None", .{p}));
+        const down_scales = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.fp8.down_scales", .{p}), try L.entry(try std.fmt.bufPrint(&kb, "{s}.ffn.fp8.down_scales|None", .{p})));
+        return .{
+            .gu_data = gu_data,
+            .gu_scales = gu_scales,
+            .down_data = down_data,
+            .down_scales = down_scales,
+            .expert_lo = expert_lo,
+            .e_local = e_local,
+            .d = d,
+            .inter = inter,
         };
     }
 
@@ -766,12 +805,17 @@ const Loader = struct {
         const dense_w2 = L.has(try plan.partKey(&kb2, try std.fmt.bufPrint(&sb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half, "dense"));
         const fp8_w2 = L.has(try plan.partKey(&kb2, try std.fmt.bufPrint(&sb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half, "fp8_data"));
         const has_fitq = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.fitq.meta_i32|None", .{p}));
+        const has_fp8_exp = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.fp8.meta_i32|None", .{p}));
         // an edited down runs apart from the table too, as its EXL3 linear, its output edited before it is added
         const w2_edit = if (i < c.layers) try L.edit(i, .shared_w2, c.hidden) else null;
         if (w2_edit != null and (dense_w2 or fp8_w2)) return error.EditOfDenseProjection;
-        const shared_alone = has_fitq or dense_w2 or fp8_w2 or w2_edit != null;
-        if (has_fitq) {
-            lay.fitq_experts = try L.fitqExperts(p);
+        const shared_alone = has_fitq or has_fp8_exp or dense_w2 or fp8_w2 or w2_edit != null;
+        if (has_fitq or has_fp8_exp) {
+            if (has_fitq) {
+                lay.fitq_experts = try L.fitqExperts(p);
+            } else {
+                lay.fp8_experts = try L.fp8Experts(p);
+            }
             lay.experts = .{
                 .trellis = 0,
                 .gate_ptr = 0,

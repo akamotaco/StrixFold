@@ -23,6 +23,8 @@ const tri_markov = @import("tri_markov.zig");
 const tri_aux = @import("tri_aux.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
+const dense = @import("dense.zig");
+const fitq_experts = @import("fitq_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
 const draft2d = @import("draft2d.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");
@@ -217,6 +219,10 @@ pub const Drafter = struct {
     gm: u64,
     xsd: exl3_experts.DecodeScratch,
     xs: exl3_experts.Scratch, // a pass of EXACT_ROWS rows or more (13+ streams): the chunk path on a scratch of its own (d48)
+    fp8_sc: ?fitq_experts.Scratch = null, // native FP8 grouped MoE scratch (replaces xsd/xs when blocks use fp8_experts)
+    sh_g: u64 = 0, // shared expert scratch for R > 16 fallback
+    sh_u: u64 = 0,
+    sh_h: u64 = 0,
     // the head
     xc: u64, // bf16 [R, D]: the collapsed streams (pre-norm: the confidence head reads them)
     xn: u64,
@@ -289,7 +295,7 @@ pub const Drafter = struct {
         dr.qa = try a.take(R * b0.wq_a.n * 2);
         dr.ykv = try a.take(R * hd * 2);
         dr.qr = try a.take(R * b0.wq_a.n * 2);
-        dr.xhq = try a.take(R * b0.wq_b.k * 2);
+        dr.xhq = if (b0.wq_b.dense == 0 and b0.wq_b.fitq == null) try a.take(R * b0.wq_b.k * 2) else 0;
         dr.q = try a.take(R * hl * hd * 2);
         dr.kvb = try a.take(R * hd * 2);
         dr.o = try a.take(R * hl * hd * 2);
@@ -297,10 +303,10 @@ pub const Drafter = struct {
         dr.pl_ = try a.take(R * hl * tri_attn.attn_splits * 4);
         dr.po_ = try a.take(R * hl * tri_attn.attn_splits * hd * 4);
         dr.u = try a.take(R * b0.groups * b0.wo_a[0].n * 2);
-        dr.xb = try a.take(R * b0.wo_b.k * 2);
+        dr.xb = if (b0.wo_b.dense == 0 and b0.wo_b.fitq == null) try a.take(R * b0.wo_b.k * 2) else 0;
         dr.pa = try a.take(R * d * 4);
         dr.ga = try a.take(e.world * R * d * 4);
-        const ne: usize = b0.experts.count - 1;
+        const ne: usize = c.draft_experts;
         dr.gl = try a.take(@max(16 * (d / 256), R) * ne * 4);
         dr.xf = try a.take(R * d * 4);
         dr.gate_f = @splat(0);
@@ -312,15 +318,45 @@ pub const Drafter = struct {
         dr.mw = try a.take(R * dr.slots_moe * 4);
         dr.pm = try a.take(R * d * 4);
         dr.gm = try a.take(e.world * R * d * 4);
-        // Model._moe_scratch(("moe", top-k + 1, the stages' experts, decode)): one decode scratch of their own
-        dr.xsd = try prompt.decodeScratch(e, a, b0.experts, dr.slots_moe);
-        {
-            const ex = b0.experts;
-            const sz = exl3_experts.Scratch.sizes(R, dr.slots_moe, ex.dims, ex.width, ex.count);
-            dr.xs.rows = R;
-            dr.xs.slots = dr.slots_moe;
-            inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d", "order", "jobs", "meta" }, 0..) |f, j| {
-                @field(dr.xs, f) = try a.take(sz[j]);
+        dr.fp8_sc = null;
+        dr.sh_g = 0;
+        dr.sh_u = 0;
+        dr.sh_h = 0;
+        if (b0.fp8_experts) |fex| {
+            dr.xsd = std.mem.zeroes(exl3_experts.DecodeScratch);
+            dr.xs = std.mem.zeroes(exl3_experts.Scratch);
+            const sz = fitq_experts.Scratch.fp8Sizes(R, dr.topk, d, fex.inter, fex.e_local);
+            dr.fp8_sc = .{
+                .cap = R,
+                .top_k = dr.topk,
+                .e_local = fex.e_local,
+                .act_i8 = 0,
+                .act_scale = 0,
+                .act_sum = 0,
+                .mid = try a.take(sz[3]),
+                .down_out = try a.take(sz[4]),
+                .rows_token = try a.take(sz[5]),
+                .rows_expert = try a.take(sz[6]),
+                .slot_to_pos = try a.take(sz[7]),
+                .groups = try a.take(sz[8]),
+                .bounds = 0,
+                .counters = try a.take(sz[10]),
+            };
+            const iw: usize = if (b0.shared) |sh| sh.w1.n else fex.inter;
+            dr.sh_g = try a.take(R * iw * 4);
+            dr.sh_u = try a.take(R * iw * 4);
+            dr.sh_h = try a.take(R * iw * 2);
+        } else {
+            // Model._moe_scratch(("moe", top-k + 1, the stages' experts, decode)): one decode scratch of their own
+            dr.xsd = try prompt.decodeScratch(e, a, b0.experts, dr.slots_moe);
+            {
+                const ex = b0.experts;
+                const sz = exl3_experts.Scratch.sizes(R, dr.slots_moe, ex.dims, ex.width, ex.count);
+                dr.xs.rows = R;
+                dr.xs.slots = dr.slots_moe;
+                inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d", "order", "jobs", "meta" }, 0..) |f, j| {
+                    @field(dr.xs, f) = try a.take(sz[j]);
+                }
             }
         }
         dr.xc = try a.take(R * d * 2);
@@ -536,7 +572,7 @@ pub const Drafter = struct {
             pending = dr.ga;
             h = try dr.mix(e, h, &spare, &pending, lay.hc_ffn, dr.pre_a, lay.ffn_norm, pre_f, R);
             try Probe.check(probe, .moe_in, j, dr.x);
-            try dr.moe(e, j, R);
+            try dr.moe(e, ch, j, R);
             try Probe.check(probe, .moe_out, j, e.sendOf(dr.pm, dr.gm, R * d * 4));
             if (two2d(e)) |tw| try tw.pairGather(e, dr.pm, dr.gm, R, d, 4) else try e.gatherF32(e.sendOf(dr.pm, dr.gm, R * d * 4), dr.gm, R * d, .at(.draft_moe, j));
             try Probe.check(probe, .moe_gather, j, dr.gm);
@@ -597,11 +633,21 @@ pub const Drafter = struct {
         const pos = dr.row(1);
         // attn_in(comp=False): wq_a and wkv, one group
         try prompt.grouped(e, ch, R, &.{ lay.wq_a, lay.wkv }, &.{ dr.x, dr.x }, &.{ c.hidden, c.hidden }, &.{ dr.qa, dr.ykv }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
-        // q_proj with rope (rot_q): q's RMSNorm writes wq_b's rotated rows; wq_b's epilogue applies q's RoPE
-        const rot = [_]tri_norm.Rot{.{ .suh = lay.wq_b.suh, .h = dr.xhq }};
-        try tri_norm.rmsnormRot(t, dr.qa, lay.wq_a.n, lay.q_norm, c.eps, &rot, dr.qr, lay.wq_a.n, R, lay.wq_a.n);
-        var qc = [_]exl3_linear.Call{.{ .layer = lay.wq_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = dr.xhq, .y = dr.q, .ldy = @intCast(lay.wq_b.n), .y_dtype = .bf16, .counters = 0, .rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd) } }};
-        try prompt.groupedRotated(e, ch, R, &qc);
+        // q_proj with rope (rot_q): EXL3 folds q's rotation & RoPE; dense/FP8 runs rmsnorm -> gemv/gemm -> ropeHeads
+        if (lay.wq_b.dense != 0) {
+            try tri_basic.rmsnorm(t, dr.qa, lay.wq_a.n, lay.q_norm, dr.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
+            if (R <= 16) {
+                try dense.gemvBf16(e.dk orelse return error.NoDenseKernels, e.s, lay.wq_b, dr.qr, lay.wq_a.n, dr.q, lay.wq_b.n, R);
+            } else {
+                try dense.gemmOut(e.dk, e.s, e.blas, lay.wq_b, dr.qr, lay.wq_a.n, dr.q, lay.wq_b.n, R, false, true);
+            }
+            try tri_norm.ropeHeads(t, dr.q, rope.cos, rope.sin, pos, rd, false, R, hl, hd);
+        } else {
+            const rot = [_]tri_norm.Rot{.{ .suh = lay.wq_b.suh, .h = dr.xhq }};
+            try tri_norm.rmsnormRot(t, dr.qa, lay.wq_a.n, lay.q_norm, c.eps, &rot, dr.qr, lay.wq_a.n, R, lay.wq_a.n);
+            var qc = [_]exl3_linear.Call{.{ .layer = lay.wq_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = dr.xhq, .y = dr.q, .ldy = @intCast(lay.wq_b.n), .y_dtype = .bf16, .counters = 0, .rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd) } }};
+            try prompt.groupedRotated(e, ch, R, &qc);
+        }
         // the block rows' keys: normed and roped, stored nowhere (ring row -1)
         const plane_rows = pool.slots * pool.ring;
         try tri_norm.kvNormRope(t, dr.ykv, lay.kv_norm, rope.cos, rope.sin, pos, pool.rings[j], plane_rows, dr.row(5), c.eps, true, rd, dr.kvb, R, hd);
@@ -629,31 +675,53 @@ pub const Drafter = struct {
             .parts = .{ .pm = dr.pm_, .pl = dr.pl_, .po = dr.po_ },
         });
         try tri_norm.ropeHeads(t, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
-        // wo_ab: wo_a's inputs rotated from o's column blocks, its epilogue writing wo_b's rotated rows; wo_b (fp32)
-        var calls: [exl3_linear.gmax]exl3_linear.Call = undefined;
+        // wo_ab: dense/FP8 runs per-group GEMV/GEMM directly; EXL3 rotates inputs and folds wo_b rotation into wo_a
         const uw = lay.groups * lay.wo_a[0].n;
         const gw = hl * hd / lay.groups;
-        var col: usize = 0;
-        var off: usize = 0;
-        for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-            calls[gi] = .{ .layer = wo, .x = dr.o + gi * gw * 2, .ldx = @intCast(hl * hd), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = dr.u + col * 2, .ldy = @intCast(uw), .y_dtype = .bf16, .counters = try prompt.counterOf(ch, wo), .rot = .{ .suh = lay.wo_b.suh, .xh = dr.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) } };
-            col += wo.n;
-            off += R * wo.k;
+        if (lay.wo_a[0].dense != 0) {
+            var col: usize = 0;
+            for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+                if (R <= 16) {
+                    try dense.gemvBf16(e.dk orelse return error.NoDenseKernels, e.s, wo, dr.o + gi * gw * 2, hl * hd, dr.u + col * 2, uw, R);
+                } else {
+                    try dense.gemmOut(e.dk, e.s, e.blas, wo, dr.o + gi * gw * 2, hl * hd, dr.u + col * 2, uw, R, false, true);
+                }
+                col += wo.n;
+            }
+        } else {
+            var calls: [exl3_linear.gmax]exl3_linear.Call = undefined;
+            var col: usize = 0;
+            var off: usize = 0;
+            for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+                const rot: ?exl3_linear.RotOut = if (lay.wo_b.dense != 0) null else .{ .suh = lay.wo_b.suh, .xh = dr.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) };
+                calls[gi] = .{ .layer = wo, .x = dr.o + gi * gw * 2, .ldx = @intCast(hl * hd), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = dr.u + col * 2, .ldy = @intCast(uw), .y_dtype = .bf16, .counters = try prompt.counterOf(ch, wo), .rot = rot };
+                col += wo.n;
+                off += R * wo.k;
+            }
+            try exl3_linear.rotMany(e.lin, e.s, calls[0..lay.groups], R, true);
+            try exl3_linear.glinear(e.lin, e.s, calls[0..lay.groups], R, ch.gz, true, true);
         }
-        try exl3_linear.rotMany(e.lin, e.s, calls[0..lay.groups], R, true);
-        try exl3_linear.glinear(e.lin, e.s, calls[0..lay.groups], R, ch.gz, true, true);
         // (on HIP the attention gather's own block: an in-place gather, Engine.sendOf)
-        var cb = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = dr.xb, .y = e.sendOf(dr.pa, dr.ga, R * c.hidden * 4), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
-        try prompt.groupedRotated(e, ch, R, &cb);
+        const pa_out = e.sendOf(dr.pa, dr.ga, R * c.hidden * 4);
+        if (lay.wo_b.dense != 0) {
+            if (R <= 16) {
+                try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, dr.u, uw, pa_out, c.hidden, R, false);
+            } else {
+                try dense.gemm(e.dk, e.s, e.blas, lay.wo_b, dr.u, uw, pa_out, c.hidden, R, false);
+            }
+        } else {
+            var cb = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = dr.xb, .y = pa_out, .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
+            try prompt.groupedRotated(e, ch, R, &cb);
+        }
     }
 
     /// Model.moe(lay, x, topk) of a pass's rows: the gate's chunk sums (rowmm_gate; past decode_rows rows the gate's fp32
     /// matmul), the routing at the stages' top-k with the shared expert in every row's last slot, the routed experts'
     /// decode path on the stages' own scratch.
-    fn moe(dr: *Drafter, e: *const Engine, j: usize, R: usize) !void {
+    fn moe(dr: *Drafter, e: *const Engine, ch: *const Chunk, j: usize, R: usize) !void {
         const c = e.c;
         const lay = dr.ds.blocks[j];
-        const ne: usize = lay.experts.count - 1;
+        const ne: usize = c.draft_experts;
         var kc: usize = 0;
         if (R <= tri.decode_rows) {
             kc = try tri_norm.rowmmGate(e.t, dr.x, c.hidden, lay.gate_w, dr.gl, R, c.hidden, ne);
@@ -662,10 +730,19 @@ pub const Drafter = struct {
             try e.ops.toF32(e.s, dr.x, dr.xf, R * c.hidden);
             try e.blas.xwT(dr.xf, dr.gate_f[j], dr.gl, R, c.hidden, ne);
         }
-        try tri_norm.route(e.t, dr.gl, kc, lay.gate_b, dr.topk, c.routed_scaling, lay.experts.count - 1, dr.pick, dr.mw, R, ne, dr.slots_moe);
-        // routed(): fewer than EXACT_ROWS rows take the decode window's fused path, more the chunk's (13+ streams)
+        const shared_id = lay.experts.count - @intFromBool(lay.shared == null);
+        try tri_norm.route(e.t, dr.gl, kc, lay.gate_b, dr.topk, c.routed_scaling, shared_id, dr.pick, dr.mw, R, ne, dr.slots_moe);
+        // routed(): native FP8 grouped MoE when fp8_experts is loaded, else EXL3 decode/prompt path
         // (on HIP the MoE gather's own block: an in-place gather, Engine.sendOf)
         const pm = e.sendOf(dr.pm, dr.gm, R * c.hidden * 4);
+        if (lay.fp8_experts) |fex| {
+            const dk = e.dk orelse return error.NoDenseKernels;
+            const fk = e.fk orelse return error.NoFitqKernels;
+            const fsc = dr.fp8_sc orelse return error.NoFitqScratch;
+            try fitq_experts.decodeFp8(dk, fk, e.s, fex, fsc, dr.x, c.hidden, dr.pick, dr.mw, dr.slots_moe, pm, c.hidden, R, dr.topk, c.swiglu_limit);
+            if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, dr.x, R, .{ .g = dr.sh_g, .u = dr.sh_u, .h = dr.sh_h, .y = 0 }, pm, R <= 16);
+            return;
+        }
         if (R < exl3_experts.exact_rows) return exl3_experts.decode(e.ex, e.s, lay.experts, dr.xsd, dr.x, c.hidden, dr.pick, dr.mw, pm, R, c.swiglu_limit);
         try exl3_experts.prompt(e.ex, e.s, lay.experts, dr.xs, dr.x, c.hidden, dr.pick, dr.mw, pm, R, c.swiglu_limit);
     }

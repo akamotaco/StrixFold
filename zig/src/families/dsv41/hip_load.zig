@@ -160,6 +160,8 @@ pub fn dense(kit: *const gpu.Kit) !?dense_mod.Kernels {
         .fp8_gemm_wmma_128_bf16 = try optional(kit, "fp8.gemm_wmma_128_bf16", params.Fp8GemmWmmaBf16),
         .fp8_gemm_wmma_64_f32 = try optional(kit, "fp8.gemm_wmma_64_f32", params.Fp8GemmWmmaF32),
         .fp8_gemm_wmma_64_bf16 = try optional(kit, "fp8.gemm_wmma_64_bf16", params.Fp8GemmWmmaBf16),
+        .fp8_moe_gateup = try optional(kit, "fp8.moe_gateup", params.FitqMoe),
+        .fp8_moe_down = try optional(kit, "fp8.moe_down", params.FitqMoe),
     };
 }
 
@@ -385,7 +387,7 @@ const Coverage = struct {
             c.dense(sh.w3, prompt);
             c.dense(sh.w2, prompt); // an edited block's EXL3 down (a dense one returns at once)
         }
-        if (lay.fitq_experts == null) c.experts(lay.experts);
+        if (lay.fitq_experts == null and lay.fp8_experts == null) c.experts(lay.experts);
     }
 };
 
@@ -619,6 +621,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .fp8_gemv = fake(&n), .fp8_gemv_bf16 = fake(&n), .fp8_shared_swiglu = fake(&n),
         .fp8_gemm_wmma_128_f32 = fake(&n), .fp8_gemm_wmma_128_bf16 = fake(&n),
         .fp8_gemm_wmma_64_f32 = fake(&n), .fp8_gemm_wmma_64_bf16 = fake(&n),
+        .fp8_moe_gateup = fake(&n), .fp8_moe_down = fake(&n),
     };
     const dl: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 5120, .k2 = 0, .dense = 0x10000 };
     const dl_w2: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 5120, .n = 1280, .k2 = 0, .dense = 0x20000 };
@@ -682,6 +685,14 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     fsc_tp2.e_local = 384;
     try expectPacked(fitq_experts.decode(&fk, s, fex_tp2, fsc_tp2, 0x1000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 4, 6, 10.0), .{
         .{ fk.rot_quant_in, F }, .{ fk.decode_route, F }, .{ fk.gateup_dec_ks4, F }, .{ fk.rot_quant_mid, F }, .{ fk.down_dec, F }, .{ fk.combine, F },
+    });
+    // Native FP8 grouped MoE (DSpark TP=2 shape: e_local=128, inter=1152, top_k=3)
+    const fp8_ex: weights.Fp8Experts = .{
+        .gu_data = 0x180000, .gu_scales = 0x190000, .down_data = 0x1a0000, .down_scales = 0x1b0000,
+        .expert_lo = 0, .e_local = 128, .d = 5120, .inter = 1152,
+    };
+    try expectPacked(fitq_experts.decodeFp8(&dk, &fk, s, fp8_ex, fsc, 0x1000, 5120, 0x2000, 0x3000, 4, 0x4000, 5120, 5, 3, 10.0), .{
+        .{ fk.decode_route, F }, .{ dk.fp8_moe_gateup.?, F }, .{ dk.fp8_moe_down.?, F }, .{ fk.combine, F },
     });
     // fitq_linear.hip: native FITQ t4 (wo_b, wq_b, wo_a) + plain8 head
     const flk: fitq_linear.Kernels = .{

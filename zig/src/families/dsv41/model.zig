@@ -480,6 +480,27 @@ pub const Model = struct {
                 std.log.err("layer {d} has a FITQ linear projection and the kit has no fitq.lin.* kernels", .{lay.idx});
                 return error.MissingKernel;
             }
+            if (lay.fp8_experts != null and (m.dk == null or m.dk.?.fp8_moe_gateup == null or m.dk.?.fp8_moe_down == null or m.fk == null)) {
+                std.log.err("layer {d} has FP8 routed experts and the kit is missing fp8.moe_* / fitq.moe.* kernels", .{lay.idx});
+                return error.MissingKernel;
+            }
+        }
+        if (m.w.dspark) |ds| {
+            if (ds.main_proj.fp8_scales != 0 and (m.dk == null or m.dk.?.fp8_gemv_bf16 == null or m.dk.?.fp8_gemm_wmma_64_bf16 == null or m.dk.?.fp8_gemm_wmma_128_bf16 == null)) {
+                std.log.err("dspark main_proj is FP8 and the kit is missing fp8.* kernels", .{});
+                return error.MissingKernel;
+            }
+            for (ds.blocks) |lay| {
+                const any_fp8 = lay.wq_a.fp8_scales != 0 or lay.wq_b.fp8_scales != 0 or lay.wkv.fp8_scales != 0 or lay.wo_a[0].fp8_scales != 0 or lay.wo_b.fp8_scales != 0 or (lay.shared != null and (lay.shared.?.w1.fp8_scales != 0 or lay.shared.?.w2.fp8_scales != 0));
+                if (any_fp8 and (m.dk == null or m.dk.?.fp8_gemv == null or m.dk.?.fp8_gemv_bf16 == null or m.dk.?.fp8_shared_swiglu == null or m.dk.?.fp8_gemm_wmma_64_f32 == null or m.dk.?.fp8_gemm_wmma_64_bf16 == null or m.dk.?.fp8_gemm_wmma_128_f32 == null or m.dk.?.fp8_gemm_wmma_128_bf16 == null)) {
+                    std.log.err("dspark layer {d} has an FP8 projection and the kit is missing fp8.* kernels", .{lay.idx});
+                    return error.MissingKernel;
+                }
+                if (lay.fp8_experts != null and (m.dk == null or m.dk.?.fp8_moe_gateup == null or m.dk.?.fp8_moe_down == null or m.fk == null)) {
+                    std.log.err("dspark layer {d} has FP8 routed experts and the kit is missing fp8.moe_* / fitq.moe.* kernels", .{lay.idx});
+                    return error.MissingKernel;
+                }
+            }
         }
         if (m.w.head.dense != 0 and m.dk == null) {
             std.log.err("head is dense and the kit has no dense.gemv", .{});

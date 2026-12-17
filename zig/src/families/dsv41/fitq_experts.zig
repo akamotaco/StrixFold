@@ -4,6 +4,7 @@
 const std = @import("std");
 const gpu = @import("gpu");
 const weights = @import("weights.zig");
+const dense = @import("dense.zig");
 
 /// Threshold above which prompt chunks switch from decode group kernels to WMMA prefill tiles.
 pub const prefill_min_rows: usize = 64;
@@ -92,6 +93,24 @@ pub const Scratch = struct {
             max_slots * 4, // slot_to_pos
             @max(max_slots, e_local + (max_slots + 63) / 64) * 8, // groups (uint2 in decode, int32 tiles in prefill)
             (e_local + 1) * 4, // bounds
+            16, // counters
+        };
+    }
+
+    /// Compact scratch sizes for native FP8 grouped MoE (no A8 rotation buffers; BF16 mid).
+    pub fn fp8Sizes(cap: usize, top_k: usize, d: usize, inter: usize, e_local: usize) [11]usize {
+        const max_slots = cap * top_k;
+        return .{
+            0, // act_i8 (unused)
+            0, // act_scale (unused)
+            0, // act_sum (unused)
+            max_slots * inter * 2, // mid (bf16 [max_slots, inter])
+            max_slots * d * 4, // down_out (fp32 [max_slots, d])
+            max_slots * 4, // rows_token
+            max_slots * 4, // rows_expert
+            max_slots * 4, // slot_to_pos
+            @max(max_slots, e_local + (max_slots + 63) / 64) * 8, // groups
+            0, // bounds (unused)
             16, // counters
         };
     }
@@ -185,4 +204,72 @@ pub fn prompt(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scr
     try launchOne(k.rot_quant_mid, s, slots, 1, 288, args);
     try launchOne(k.down_pre, s, ex.d / 256, max_tiles, 512, args);
     try launchOne(k.combine, s, (ex.d + 255) / 256, @intCast(rows), 256, args);
+}
+
+/// Native 0-bit lossless FP8 E4M3fn + UE8M0 grouped MoE decode path (graph-capturable, zero host sync, row-invariant).
+pub fn decodeFp8(
+    dk: *const dense.Kernels,
+    fk: *const Kernels,
+    s: gpu.Stream,
+    ex: weights.Fp8Experts,
+    sc: Scratch,
+    x: u64,
+    ldx: usize,
+    pick: u64,
+    wts: u64,
+    pick_stride: usize,
+    out: u64,
+    ldo: usize,
+    rows: usize,
+    top_k: usize,
+    limit: f32,
+) !void {
+    if (rows == 0) return;
+    if (rows > sc.cap or top_k > sc.top_k or ex.d % 128 != 0 or ex.inter % 128 != 0 or ex.e_local > 512) return error.UnsupportedShape;
+    const gu_fn = dk.fp8_moe_gateup orelse return error.MissingKernel;
+    const dn_fn = dk.fp8_moe_down orelse return error.MissingKernel;
+    const args: Args = .{
+        .gu_streams = ex.gu_data,
+        .gu_s_row = ex.gu_scales,
+        .gu_out_signs = 0,
+        .gu_sign_in = 0,
+        .down_streams = ex.down_data,
+        .down_s_row = ex.down_scales,
+        .down_out_signs = 0,
+        .down_sign_in = 0,
+        .x = x,
+        .pick = pick,
+        .wts = wts,
+        .out = out,
+        .act_i8 = 0,
+        .act_scale = 0,
+        .act_sum = 0,
+        .mid = sc.mid,
+        .down_out = sc.down_out,
+        .rows_token = sc.rows_token,
+        .rows_expert = sc.rows_expert,
+        .slot_to_pos = sc.slot_to_pos,
+        .groups = sc.groups,
+        .bounds = 0,
+        .counters = sc.counters,
+        .rows = @intCast(rows),
+        .top_k = @intCast(top_k),
+        .pick_stride = @intCast(pick_stride),
+        .expert_lo = ex.expert_lo,
+        .e_local = ex.e_local,
+        .d = ex.d,
+        .inter = ex.inter,
+        .ldx = @intCast(ldx),
+        .ldo = @intCast(ldo),
+        .max_group = 4,
+        .unit_gu = 0.0,
+        .unit_down = 0.0,
+        .c_shift = 0.0,
+        .swiglu_limit = limit,
+    };
+    const slots: u32 = @intCast(rows * top_k);
+    try launchOne(fk.decode_route, s, 1, 1, 512, args);
+    try launchOne(gu_fn, s, (ex.inter + 7) / 8, slots, 256, args);
+    try launchOne(dn_fn, s, (ex.d + 7) / 8, slots, 256, args);
+    try launchOne(fk.combine, s, (ex.d + 255) / 256, @intCast(rows), 256, args);
 }

@@ -589,15 +589,21 @@ pub const Chunk = struct {
             // the drafter (draft.zig): its stages' linears as a layer's, main_proj, and the stages' wkv as one group
             // (Drafter.stage_kv)
             var kv_k: usize = 0;
+            var kv_n: usize = 0;
             var kv: [8]weights.Linear = undefined;
             if (ds.blocks.len > kv.len) return error.TooManyStages;
-            for (ds.blocks, 0..) |lay, j| {
+            for (ds.blocks) |lay| {
                 try layerLinears(e, &ch, a, lay, &max_gk, &max_gz);
-                kv[j] = lay.wkv;
-                kv_k += lay.wkv.k;
+                if (lay.wkv.dense == 0 and lay.wkv.fitq == null) {
+                    kv[kv_n] = lay.wkv;
+                    kv_k += lay.wkv.k;
+                    kv_n += 1;
+                }
             }
-            max_gk = @max(max_gk, kv_k);
-            max_gz = @max(max_gz, exl3_linear.zFloats(kv[0..ds.blocks.len], 128));
+            if (kv_n > 0) {
+                max_gk = @max(max_gk, kv_k);
+                max_gz = @max(max_gz, exl3_linear.zFloats(kv[0..kv_n], 128));
+            }
             try addLinear(e, &ch, a, ds.main_proj, &max_gk, &max_gz);
         }
         ch.taps = try a.take(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);

@@ -975,7 +975,7 @@ static bool InList(int v, std::initializer_list<int> xs) {
 }
 
 static void BuildRankCache(const FitqIndex& fx, uint32_t rank, uint32_t world,
-                           const std::string& out_path, unsigned threads) {
+                           const std::string& out_path, unsigned threads, bool include_dspark) {
   if (world != 2 || rank >= 2) throw std::runtime_error("only world=2 supported");
   auto t0 = std::chrono::steady_clock::now();
   RankCacheWriter w(out_path);
@@ -1009,8 +1009,9 @@ static void BuildRankCache(const FitqIndex& fx, uint32_t rank, uint32_t world,
   const uint32_t exp_local = kExperts;
   const uint32_t inter_local = kInter / world;
 
-  std::cout << "Building rank " << rank << " of " << world << " (TP=2 MoE + native t4/plain8) -> " << out_path
-            << " (" << threads << " threads)\n" << std::flush;
+  std::cout << "Building rank " << rank << " of " << world
+            << " (TP=2 MoE + native t4/plain8 + FP8" << (include_dspark ? " + DSpark FP8" : "")
+            << ") -> " << out_path << " (" << threads << " threads)\n" << std::flush;
 
   // 1. embed.weight|None (int8row -> BF16)
   {
@@ -1395,6 +1396,219 @@ static void BuildRankCache(const FitqIndex& fx, uint32_t rank, uint32_t world,
     }
   }
 
+  // 5. DSpark drafter (mtp.0..2 + main_proj + markov/confidence heads): 0-bit lossless native FP8 E4M3fn + UE8M0
+  if (include_dspark && fx.tensors.count("mtp.0.main_proj.weight") > 0) {
+    constexpr uint32_t kDraftLayers = 3;
+    constexpr uint32_t kDraftExperts = 128;
+    constexpr uint32_t kTapsW = 3 * kHidden;  // 15360
+
+    for (uint32_t j = 0; j < kDraftLayers; ++j) {
+      auto dt0 = std::chrono::steady_clock::now();
+      const std::string p = "mtp." + std::to_string(j);
+
+      // hc_attn / hc_ffn (exact F32)
+      for (const char* part : {"fn", "scale", "base"}) {
+        for (const char* hc : {"hc_attn", "hc_ffn"}) {
+          std::string nm = p + "." + hc + "_" + part;
+          const auto& rec = fx.Get(nm);
+          auto raw = fx.ReadPart(rec, "data");
+          w.WriteEntry(nm + "|torch.float32", "float32", rec.shape, raw.data(), raw.size());
+        }
+      }
+
+      // attn_norm, ffn_norm (exact BF16)
+      for (const char* nm : {"attn_norm.weight", "ffn_norm.weight"}) {
+        std::string full = p + "." + nm;
+        const auto& rec = fx.Get(full);
+        auto raw = fx.ReadPart(rec, "data");
+        w.WriteEntry(full + "|None", "bfloat16", rec.shape, raw.data(), raw.size());
+      }
+
+      // attn.wq_a (exact F32 -> 0-bit lossless FP8)
+      {
+        const auto& rec = fx.Get(p + ".attn.wq_a.weight");
+        auto fp8 = ReadExactToFp8Ue8m0(fx, rec, p + ".attn.wq_a.weight", 0, kQLora, 0, kHidden, threads);
+        w.WriteEntry(p + ".attn.wq_a|None|None|fp8_data", "float8_e4m3fn", {kQLora, kHidden}, fp8.data.data(), fp8.data.size());
+        w.WriteEntry(p + ".attn.wq_a|None|None|fp8_scales", "uint8", {kQLora, kHidden / 32u}, fp8.scales.data(), fp8.scales.size());
+      }
+
+      // attn.q_norm.weight (exact BF16)
+      {
+        const auto& rec = fx.Get(p + ".attn.q_norm.weight");
+        auto raw = fx.ReadPart(rec, "data");
+        w.WriteEntry(p + ".attn.q_norm.weight|None", "bfloat16", rec.shape, raw.data(), raw.size());
+      }
+
+      // attn.wq_b (TP2 rows [qb0, qb1), exact F32 -> 0-bit lossless FP8)
+      {
+        const auto& rec = fx.Get(p + ".attn.wq_b.weight");
+        auto fp8 = ReadExactToFp8Ue8m0(fx, rec, p + ".attn.wq_b.weight", qb0, qb1, 0, kQLora, threads);
+        const std::string kp = p + ".attn.wq_b|" + TupleStr(qb0, qb1) + "|None|";
+        w.WriteEntry(kp + "fp8_data", "float8_e4m3fn", {qb1 - qb0, kQLora}, fp8.data.data(), fp8.data.size());
+        w.WriteEntry(kp + "fp8_scales", "uint8", {qb1 - qb0, kQLora / 32u}, fp8.scales.data(), fp8.scales.size());
+      }
+
+      // attn.wkv (exact F32 -> 0-bit lossless FP8)
+      {
+        const auto& rec = fx.Get(p + ".attn.wkv.weight");
+        auto fp8 = ReadExactToFp8Ue8m0(fx, rec, p + ".attn.wkv.weight", 0, kHeadDim, 0, kHidden, threads);
+        w.WriteEntry(p + ".attn.wkv|None|None|fp8_data", "float8_e4m3fn", {kHeadDim, kHidden}, fp8.data.data(), fp8.data.size());
+        w.WriteEntry(p + ".attn.wkv|None|None|fp8_scales", "uint8", {kHeadDim, kHidden / 32u}, fp8.scales.data(), fp8.scales.size());
+      }
+
+      // attn.kv_norm.weight (exact BF16)
+      {
+        const auto& rec = fx.Get(p + ".attn.kv_norm.weight");
+        auto raw = fx.ReadPart(rec, "data");
+        w.WriteEntry(p + ".attn.kv_norm.weight|None", "bfloat16", rec.shape, raw.data(), raw.size());
+      }
+
+      // attn.attn_sink (exact F32 [64])
+      {
+        const auto& rec = fx.Get(p + ".attn.attn_sink");
+        auto raw = fx.ReadPart(rec, "data");
+        w.WriteEntry(p + ".attn.attn_sink|torch.float32", "float32", rec.shape, raw.data(), raw.size());
+      }
+
+      // attn.wo_a.slice.{g} (4 slices of [1024, 4096], exact F32 -> 0-bit lossless FP8)
+      {
+        const auto& rec = fx.Get(p + ".attn.wo_a.weight");
+        for (uint32_t g = 0; g < g_cnt; ++g) {
+          const uint32_t sr0 = (g0 + g) * kOLora;
+          const uint32_t sr1 = sr0 + kOLora;
+          const std::string kp = p + ".attn.wo_a.slice." + std::to_string(g0 + g) + "|None|None|";
+          auto fp8 = ReadExactToFp8Ue8m0(fx, rec, p + ".attn.wo_a.slice." + std::to_string(g0 + g), sr0, sr1, 0, 4096, threads);
+          w.WriteEntry(kp + "fp8_data", "float8_e4m3fn", {kOLora, 4096}, fp8.data.data(), fp8.data.size());
+          w.WriteEntry(kp + "fp8_scales", "uint8", {kOLora, 4096u / 32u}, fp8.scales.data(), fp8.scales.size());
+        }
+      }
+
+      // attn.wo_b (TP2 cols [wob_k0, wob_k1), exact F32 -> 0-bit lossless FP8)
+      {
+        const auto& rec = fx.Get(p + ".attn.wo_b.weight");
+        auto fp8 = ReadExactToFp8Ue8m0(fx, rec, p + ".attn.wo_b.weight", 0, kHidden, wob_k0, wob_k1, threads);
+        const std::string kp = p + ".attn.wo_b|None|" + TupleStr(wob_k0, wob_k1) + "|";
+        w.WriteEntry(kp + "fp8_data", "float8_e4m3fn", {kHidden, wob_k1 - wob_k0}, fp8.data.data(), fp8.data.size());
+        w.WriteEntry(kp + "fp8_scales", "uint8", {kHidden, (wob_k1 - wob_k0) / 32u}, fp8.scales.data(), fp8.scales.size());
+      }
+
+      // ffn.gate.weight (BF16 -> F16) & bias (F32)
+      {
+        const auto& gw = fx.Get(p + ".ffn.gate.weight");
+        auto f16 = ReadExactBf16ToF16(fx, gw);
+        w.WriteEntry(p + ".ffn.gate.weight|torch.float16", "float16", gw.shape, f16.data(), f16.size() * 2ULL);
+        const auto& gb = fx.Get(p + ".ffn.gate.bias");
+        auto raw = fx.ReadPart(gb, "data");
+        w.WriteEntry(p + ".ffn.gate.bias|torch.float32", "float32", gb.shape, raw.data(), raw.size());
+      }
+
+      // Native FP8 TP=2 routed experts (128 experts, inter_local = 1152, 0-bit lossless)
+      {
+        int32_t meta_i32[4] = {0, static_cast<int32_t>(kDraftExperts), static_cast<int32_t>(kHidden), static_cast<int32_t>(inter_local)};
+        w.WriteEntry(p + ".ffn.fp8.meta_i32|None", "int32", {4}, meta_i32, sizeof(meta_i32));
+
+        const uint64_t gu_exp_bytes = static_cast<uint64_t>(2u * inter_local) * kHidden;
+        const uint64_t gu_sc_exp_bytes = static_cast<uint64_t>(2u * inter_local) * (kHidden / 32u);
+        std::vector<uint8_t> gu_scales(static_cast<size_t>(kDraftExperts) * gu_sc_exp_bytes);
+        w.BeginStreamedEntry(p + ".ffn.fp8.gu_data|None", "float8_e4m3fn",
+                             {kDraftExperts, 2u * inter_local, kHidden},
+                             static_cast<uint64_t>(kDraftExperts) * gu_exp_bytes);
+        for (uint32_t e = 0; e < kDraftExperts; ++e) {
+          const std::string ep = p + ".ffn.experts." + std::to_string(e);
+          auto f1 = ReadExactToFp8Ue8m0(fx, fx.Get(ep + ".w1.weight"), ep + ".w1.weight", sh0, sh1, 0, kHidden, threads);
+          auto f3 = ReadExactToFp8Ue8m0(fx, fx.Get(ep + ".w3.weight"), ep + ".w3.weight", sh0, sh1, 0, kHidden, threads);
+          w.AppendStreamed(f1.data.data(), f1.data.size());
+          w.AppendStreamed(f3.data.data(), f3.data.size());
+          uint8_t* dst = gu_scales.data() + static_cast<size_t>(e) * gu_sc_exp_bytes;
+          std::memcpy(dst, f1.scales.data(), f1.scales.size());
+          std::memcpy(dst + f1.scales.size(), f3.scales.data(), f3.scales.size());
+        }
+        w.WriteEntry(p + ".ffn.fp8.gu_scales|None", "uint8",
+                     {kDraftExperts, 2u * inter_local, kHidden / 32u},
+                     gu_scales.data(), gu_scales.size());
+
+        const uint64_t dn_exp_bytes = static_cast<uint64_t>(kHidden) * inter_local;
+        const uint64_t dn_sc_exp_bytes = static_cast<uint64_t>(kHidden) * (inter_local / 32u);
+        std::vector<uint8_t> dn_scales(static_cast<size_t>(kDraftExperts) * dn_sc_exp_bytes);
+        w.BeginStreamedEntry(p + ".ffn.fp8.down_data|None", "float8_e4m3fn",
+                             {kDraftExperts, kHidden, inter_local},
+                             static_cast<uint64_t>(kDraftExperts) * dn_exp_bytes);
+        for (uint32_t e = 0; e < kDraftExperts; ++e) {
+          const std::string ep = p + ".ffn.experts." + std::to_string(e);
+          auto f2 = ReadExactToFp8Ue8m0(fx, fx.Get(ep + ".w2.weight"), ep + ".w2.weight", 0, kHidden, sh0, sh1, threads);
+          w.AppendStreamed(f2.data.data(), f2.data.size());
+          std::memcpy(dn_scales.data() + static_cast<size_t>(e) * dn_sc_exp_bytes, f2.scales.data(), f2.scales.size());
+        }
+        w.WriteEntry(p + ".ffn.fp8.down_scales|None", "uint8",
+                     {kDraftExperts, kHidden, inter_local / 32u},
+                     dn_scales.data(), dn_scales.size());
+      }
+
+      // Shared expert (TP2 exact F32 -> 0-bit lossless FP8)
+      {
+        const auto& w1 = fx.Get(p + ".ffn.shared_experts.w1.weight");
+        auto f1 = ReadExactToFp8Ue8m0(fx, w1, p + ".ffn.shared_experts.w1.weight", sh0, sh1, 0, kHidden, threads);
+        w.WriteEntry(p + ".ffn.shared_experts.w1|" + TupleStr(sh0, sh1) + "|None|fp8_data",
+                     "float8_e4m3fn", {sh1 - sh0, kHidden}, f1.data.data(), f1.data.size());
+        w.WriteEntry(p + ".ffn.shared_experts.w1|" + TupleStr(sh0, sh1) + "|None|fp8_scales",
+                     "uint8", {sh1 - sh0, kHidden / 32u}, f1.scales.data(), f1.scales.size());
+
+        const auto& w3 = fx.Get(p + ".ffn.shared_experts.w3.weight");
+        auto f3 = ReadExactToFp8Ue8m0(fx, w3, p + ".ffn.shared_experts.w3.weight", sh0, sh1, 0, kHidden, threads);
+        w.WriteEntry(p + ".ffn.shared_experts.w3|" + TupleStr(sh0, sh1) + "|None|fp8_data",
+                     "float8_e4m3fn", {sh1 - sh0, kHidden}, f3.data.data(), f3.data.size());
+        w.WriteEntry(p + ".ffn.shared_experts.w3|" + TupleStr(sh0, sh1) + "|None|fp8_scales",
+                     "uint8", {sh1 - sh0, kHidden / 32u}, f3.scales.data(), f3.scales.size());
+
+        const auto& w2 = fx.Get(p + ".ffn.shared_experts.w2.weight");
+        auto f2 = ReadExactToFp8Ue8m0(fx, w2, p + ".ffn.shared_experts.w2.weight", 0, kHidden, sh0, sh1, threads);
+        w.WriteEntry(p + ".ffn.shared_experts.w2|None|" + TupleStr(sh0, sh1) + "|fp8_data",
+                     "float8_e4m3fn", {kHidden, sh1 - sh0}, f2.data.data(), f2.data.size());
+        w.WriteEntry(p + ".ffn.shared_experts.w2|None|" + TupleStr(sh0, sh1) + "|fp8_scales",
+                     "uint8", {kHidden, (sh1 - sh0) / 32u}, f2.scales.data(), f2.scales.size());
+      }
+
+      auto dt1 = std::chrono::steady_clock::now();
+      double dsec = std::chrono::duration<double>(dt1 - dt0).count();
+      std::cout << "  dspark mtp." << j << " (" << dsec << " s, total written "
+                << (static_cast<double>(w.pos) / (1024.0 * 1024.0 * 1024.0)) << " GiB)\n"
+                << std::flush;
+    }
+
+    // DSpark main_proj (exact F32 -> 0-bit lossless FP8) & norms / Markov / confidence heads
+    {
+      const auto& mp = fx.Get("mtp.0.main_proj.weight");
+      auto fp8 = ReadExactToFp8Ue8m0(fx, mp, "mtp.0.main_proj.weight", 0, kHidden, 0, kTapsW, threads);
+      w.WriteEntry("mtp.0.main_proj|None|None|fp8_data", "float8_e4m3fn", {kHidden, kTapsW}, fp8.data.data(), fp8.data.size());
+      w.WriteEntry("mtp.0.main_proj|None|None|fp8_scales", "uint8", {kHidden, kTapsW / 32u}, fp8.scales.data(), fp8.scales.size());
+
+      const auto& mn = fx.Get("mtp.0.main_norm.weight");
+      auto mn_raw = fx.ReadPart(mn, "data");
+      w.WriteEntry("mtp.0.main_norm.weight|None", "bfloat16", mn.shape, mn_raw.data(), mn_raw.size());
+
+      const std::string last = "mtp." + std::to_string(kDraftLayers - 1);
+      const auto& ln = fx.Get(last + ".norm.weight");
+      auto ln_raw = fx.ReadPart(ln, "data");
+      w.WriteEntry(last + ".norm.weight|None", "bfloat16", ln.shape, ln_raw.data(), ln_raw.size());
+
+      // markov_head.embed is BF16; markov_head.head and confidence_head.proj are FP16 in StrixFold (tri_markov.zig / draft.zig)
+      const auto& me = fx.Get(last + ".markov_head.embed.weight");
+      auto me_raw = fx.ReadPart(me, "data");
+      w.WriteEntry(last + ".markov_head.embed.weight|None", "bfloat16", me.shape, me_raw.data(), me_raw.size());
+
+      const auto& mh = fx.Get(last + ".markov_head.head.weight");
+      auto mh_f16 = ReadExactBf16ToF16(fx, mh);
+      w.WriteEntry(last + ".markov_head.head.weight|None", "float16", mh.shape, mh_f16.data(), mh_f16.size() * 2ULL);
+
+      const auto& ch = fx.Get(last + ".confidence_head.proj.weight");
+      auto ch_f16 = ReadExactBf16ToF16(fx, ch);
+      w.WriteEntry(last + ".confidence_head.proj.weight|None", "float16", ch.shape, ch_f16.data(), ch_f16.size() * 2ULL);
+      std::cout << "  [dspark heads] main_proj FP8 + markov/conf done (total "
+                << (static_cast<double>(w.pos) / (1024.0 * 1024.0 * 1024.0)) << " GiB)\n"
+                << std::flush;
+    }
+  }
+
   w.Finalize();
   auto t1 = std::chrono::steady_clock::now();
   double sec = std::chrono::duration<double>(t1 - t0).count();
@@ -1413,6 +1627,7 @@ int main(int argc, char** argv) {
     uint32_t world = 2;
     unsigned threads = std::max(1u, std::thread::hardware_concurrency());
     bool self_test = false;
+    bool include_dspark = true;
 
     for (int i = 1; i < argc; ++i) {
       std::string arg = argv[i];
@@ -1422,13 +1637,14 @@ int main(int argc, char** argv) {
       else if (arg == "--world" && i + 1 < argc) world = static_cast<uint32_t>(std::stoul(argv[++i]));
       else if (arg == "--threads" && i + 1 < argc) threads = static_cast<unsigned>(std::stoul(argv[++i]));
       else if (arg == "--self-test") self_test = true;
+      else if (arg == "--no-dspark") include_dspark = false;
       else {
         std::cerr << "Unknown arg: " << arg << "\n";
         return 2;
       }
     }
     if (model_path.empty()) {
-      std::cerr << "Usage: prepare_fitq_inputs --model <model.fitq> [--self-test | --rank R --world 2 --out <out.bin>]\n";
+      std::cerr << "Usage: prepare_fitq_inputs --model <model.fitq> [--self-test | --rank R --world 2 --out <out.bin> [--no-dspark]]\n";
       return 2;
     }
 
@@ -1445,7 +1661,7 @@ int main(int argc, char** argv) {
       std::cerr << "--out is required\n";
       return 2;
     }
-    BuildRankCache(fx, rank, world, out_path, threads);
+    BuildRankCache(fx, rank, world, out_path, threads, include_dspark);
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "FATAL: " << e.what() << "\n";

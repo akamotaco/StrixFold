@@ -27,6 +27,8 @@ pub const Kernels = struct {
     fp8_gemm_wmma_128_bf16: ?gpu.Function = null,
     fp8_gemm_wmma_64_f32: ?gpu.Function = null,
     fp8_gemm_wmma_64_bf16: ?gpu.Function = null,
+    fp8_moe_gateup: ?gpu.Function = null,
+    fp8_moe_down: ?gpu.Function = null,
 };
 
 /// Output columns a WCols=1 / WCols=2 GEMV block owns (8 waves of 1 or 2).

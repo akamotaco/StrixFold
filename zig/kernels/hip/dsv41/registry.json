@@ -257,7 +257,9 @@
     {"id": "fp8.gemm_wmma_128_f32", "symbol": "tf_ds_fp8_gemm_wmma_128_f32", "block": [256, 1, 1], "numerics": "fp8_wmma_bf16_f32"},
     {"id": "fp8.gemm_wmma_128_bf16", "symbol": "tf_ds_fp8_gemm_wmma_128_bf16", "block": [256, 1, 1], "numerics": "fp8_wmma_bf16_bf16"},
     {"id": "fp8.gemm_wmma_64_f32", "symbol": "tf_ds_fp8_gemm_wmma_64_f32", "block": [128, 1, 1], "numerics": "fp8_wmma_bf16_f32"},
-    {"id": "fp8.gemm_wmma_64_bf16", "symbol": "tf_ds_fp8_gemm_wmma_64_bf16", "block": [128, 1, 1], "numerics": "fp8_wmma_bf16_bf16"}
+    {"id": "fp8.gemm_wmma_64_bf16", "symbol": "tf_ds_fp8_gemm_wmma_64_bf16", "block": [128, 1, 1], "numerics": "fp8_wmma_bf16_bf16"},
+    {"id": "fp8.moe_gateup", "symbol": "tf_ds_fp8_moe_gateup", "block": [256, 1, 1], "numerics": "fp8_e4m3_ue8m0_swiglu_row_invariant"},
+    {"id": "fp8.moe_down", "symbol": "tf_ds_fp8_moe_down", "block": [256, 1, 1], "numerics": "fp8_e4m3_ue8m0_gemv_row_invariant"}
    ]
   },
   {
