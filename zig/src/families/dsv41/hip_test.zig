@@ -46,6 +46,7 @@ test {
     _ = @import("engram.zig");
     _ = @import("engram_io.zig");
     _ = @import("engram_aio.zig");
+    _ = @import("engram_cache.zig");
     _ = @import("sampling.zig");
     _ = @import("text.zig");
     _ = @import("markov_tokens.zig");

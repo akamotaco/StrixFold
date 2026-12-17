@@ -8,6 +8,7 @@ pub const plan = @import("plan.zig");
 pub const engram = @import("engram.zig");
 pub const engram_io = @import("engram_io.zig");
 pub const engram_aio = @import("engram_aio.zig");
+pub const engram_cache = @import("engram_cache.zig");
 
 test {
     const refAll = @import("std").testing.refAllDecls;
@@ -18,4 +19,5 @@ test {
     refAll(engram);
     refAll(engram_io);
     refAll(engram_aio);
+    refAll(engram_cache);
 }

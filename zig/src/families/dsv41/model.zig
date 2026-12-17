@@ -16,6 +16,7 @@ const draft = @import("draft.zig");
 const engram = @import("engram.zig");
 const engram_io = @import("engram_io.zig");
 const engram_aio = @import("engram_aio.zig");
+const engram_cache = @import("engram_cache.zig");
 const dense = @import("dense.zig");
 const fitq_experts = @import("fitq_experts.zig");
 const fitq_linear = @import("fitq_linear.zig");
@@ -207,6 +208,7 @@ pub const Model = struct {
     epool: ?*engram_io.Pool = null,
     aio: ?*engram_aio.Aio = null,
     paio: ?*engram_aio.Aio = null, // the prompt chunks' Engram reads, on a ring of their own
+    engram_cache: ?*engram_cache.EngramCache = null,
     eh: ?prompt.EngramHost = null,
     host_pos: []i64,
     ids64: []i64,
@@ -305,6 +307,7 @@ pub const Model = struct {
         m.epool = null;
         m.aio = null;
         m.paio = null;
+        m.engram_cache = null;
         m.eh = null;
         m.rdma_mod = null;
         m.ring = null;
@@ -653,6 +656,82 @@ pub const Model = struct {
 
         // fillSplit's Engram rows exchange: the peer's projection of this rank's columns (both ranks alike)
         if (m.split_min > 0 and m.split_zip and m.engram_rows and m.eh != null and prompt.engramHalves(&m.eng)) try prompt.engramPeerLoad(&m.eng, &m.arena);
+        // Engram host-RAM acceleration (OOM-guarded after arena, vision buf, and peer weights are allocated).
+        if (m.eh) |*eh| {
+            const apst_keep = if (std.c.getenv("TF_DS_ENGRAM_APST_KEEP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+            eh.apst_keep = apst_keep;
+            var req_cache_mib: usize = 0;
+            if (std.c.getenv("TF_DS_ENGRAM_ROW_CACHE_MIB")) |v| {
+                const sv = std.mem.span(v);
+                if (sv.len > 0) req_cache_mib = std.fmt.parseInt(usize, sv, 10) catch return error.BadSetting;
+            }
+            var pin_scales = if (std.c.getenv("TF_DS_ENGRAM_PIN_SCALES")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
+            var cache_bytes: usize = req_cache_mib << 20;
+            var pin_bytes: usize = 0;
+            if (pin_scales) {
+                const cols = eh.hasher.cols();
+                for (c.engram_layers.slice(), 0..) |li, j| {
+                    if (j >= engram.max_layers) break;
+                    if (m.tables.?.layers.get(li)) |t| {
+                        if (t.format == .int8row and t.row_s <= 4 and eh.lo < eh.hi and eh.hi <= cols) {
+                            const rlo: u64 = @intCast(eh.hasher.offsets[j][eh.lo]);
+                            const rhi: u64 = if (eh.hi < cols) @intCast(eh.hasher.offsets[j][eh.hi]) else t.rows;
+                            if (rhi > rlo) pin_bytes += @as(usize, @intCast(rhi - rlo)) * t.row_s;
+                        }
+                    }
+                }
+            }
+            if (gpu.backend == .hip and (pin_scales or cache_bytes > 0)) {
+                if (hostMemInfo(io)) |hm| {
+                    var res_gib: u64 = 6;
+                    if (std.c.getenv("TENSORFOLD_MEMORY_RESERVE_GIB")) |rv| {
+                        const s = std.mem.span(rv);
+                        if (s.len > 0) res_gib = std.fmt.parseInt(u64, s, 10) catch 6;
+                    }
+                    // On rank 0 with text_image, reserve 1.5 GiB for the ViT vision tower loaded after Model.open.
+                    const vit_margin: u64 = if (o.rank == 0 and o.modalities == .text_image) (1536 << 20) else 0;
+                    const floor = (res_gib << 30) + vit_margin;
+                    const headroom: usize = @intCast(hm.nonCma() -| floor);
+                    if (pin_scales and pin_bytes > headroom) {
+                        std.log.warn("dsv41: rank {d} disabling ENGRAM_PIN_SCALES ({d:.0} MiB > {d:.0} MiB headroom above reserve)", .{ o.rank, @as(f64, @floatFromInt(pin_bytes)) / (1 << 20), @as(f64, @floatFromInt(headroom)) / (1 << 20) });
+                        pin_scales = false;
+                        pin_bytes = 0;
+                    }
+                    const rem = headroom -| pin_bytes;
+                    if (cache_bytes > rem) {
+                        std.log.warn("dsv41: rank {d} clamping ENGRAM_ROW_CACHE_MIB {d} -> {d} MiB to preserve reserve", .{ o.rank, req_cache_mib, rem >> 20 });
+                        cache_bytes = rem;
+                    }
+                }
+            }
+            const t_ec = std.Io.Timestamp.now(io, .awake);
+            const k = eh.hi - eh.lo;
+            m.engram_cache = try engram_cache.EngramCache.init(
+                gpa,
+                io,
+                c.engram_layers.slice(),
+                &m.tables.?,
+                &eh.hasher,
+                eh.lo,
+                eh.hi,
+                round.max_rows * k,
+                chunk_rows * k,
+                .{ .row_cache_bytes = cache_bytes, .pin_scales = pin_scales },
+            );
+            eh.cache = m.engram_cache;
+            const ec = m.engram_cache.?;
+            const load_ms = @as(f64, @floatFromInt(t_ec.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
+            const post_nc = if (hostMemInfo(io)) |hm| @as(f64, @floatFromInt(hm.nonCma())) / @as(f64, 1 << 30) else 0.0;
+            std.log.info("dsv41: rank {d} engram accel ready (pin_scales {d:.1} MiB, row_cache {d:.1} MiB / {d} slots, dedup=on, apst_keep={}, init {d:.1} ms, NonCmaAvail {d:.2} GiB)", .{
+                o.rank,
+                @as(f64, @floatFromInt(ec.totalPinBytes())) / (1 << 20),
+                @as(f64, @floatFromInt(ec.totalCacheBytes())) / (1 << 20),
+                ec.totalCacheSlots(),
+                apst_keep,
+                load_ms,
+                post_nc,
+            });
+        }
         m.host_pos = try a.alloc(i64, chunk_rows);
         m.ids64 = try a.alloc(i64, chunk_rows);
         m.vocab = sp.world * m.w.head.n;
@@ -681,6 +760,23 @@ pub const Model = struct {
         m.rd.dropPrefetch();
         if (m.aio) |x| x.deinit();
         if (m.paio) |x| x.deinit();
+        if (m.engram_cache) |x| {
+            const st = x.stats();
+            if (st.lookups > 0) {
+                const denom = @as(f64, @floatFromInt(st.lookups));
+                std.log.info("dsv41: engram accel stats: lookups={d} cache_hit={d} ({d:.1}%) dedup={d} ({d:.1}%) disk_rows={d} ({d:.1}%) pin_scales={d}", .{
+                    st.lookups,
+                    st.cache_hits,
+                    100.0 * @as(f64, @floatFromInt(st.cache_hits)) / denom,
+                    st.dedup_hits,
+                    100.0 * @as(f64, @floatFromInt(st.dedup_hits)) / denom,
+                    st.disk_rows,
+                    100.0 * @as(f64, @floatFromInt(st.disk_rows)) / denom,
+                    st.pin_scale_hits,
+                });
+            }
+            x.deinit();
+        }
         if (m.epool) |p| p.deinit(m.gpa);
         if (m.tables) |*t| t.close();
         if (gpu.features.world4 and gpu.features.verbs_rdma) if (m.rdma_rings) |*r| r.close(m.gpa);
@@ -1136,6 +1232,7 @@ pub const Model = struct {
             prompt.endLayer(ch);
         }
         try m.dumpWindow(ch, seq);
+        m.wakeEngramNvme();
         try prompt.head(e, ch);
         if (pt) |t| try t.mark(m.stream, .head);
         if (m.dr) |*dr| {
@@ -1317,6 +1414,7 @@ pub const Model = struct {
             prompt.endLayer(ch);
         }
         try m.dumpWindow(ch, seq);
+        m.wakeEngramNvme();
         try prompt.head(e, ch);
         // the prompt's logits where promptLogits reads them
         try gpu.copyD2DAsync(e.d, e.s.handle, m.ch.head_g, ch.head_g, e.world * e.w.head.n * 4);
@@ -1326,6 +1424,18 @@ pub const Model = struct {
             try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
         }
         return true;
+    }
+
+    /// Kick a single-block async NVMe read at the end of a prompt chunk (while head + drafter absorb run) so NVMe
+    /// APST has already woken up before decode round 0's Layer 1 Engram read.
+    fn wakeEngramNvme(m: *Model) void {
+        const eh = if (m.eh) |*x| x else return;
+        if (!eh.apst_keep) return;
+        const aio = eh.aio orelse return;
+        const ls = m.eng.c.engram_layers.slice();
+        if (ls.len == 0) return;
+        const tbl = eh.tables.layers.get(ls[0]) orelse return;
+        aio.touchOne(tbl, eh.hasher.offsets[0][eh.lo]) catch {};
     }
 
     /// TF_DS_WINDOW_LOGITS=DIR: before the head, every row the chunk took through the decoder (the replay window) gets
@@ -1421,6 +1531,8 @@ pub const Model = struct {
         // a gather inside the round that gave up (a captured proxy gather past its deadline: its stretch ran on with
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
+        // Wake NVMe APST right as the target round finishes so the ~5-9 ms wakeup hides completely behind the drafter pass.
+        m.wakeEngramNvme();
         if (m.prof) m.t_absorb = m.now() - t1;
     }
 

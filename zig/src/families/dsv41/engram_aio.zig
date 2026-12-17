@@ -134,12 +134,14 @@ pub const Aio = struct {
         }
     }
 
-    /// The submission (`mutex` held): rows `ids` of table `t`, a weight then a scale read each, copied into out_w /
-    /// out_s as they complete when given (null: a touch). Returns the batch id.
-    fn submitLocked(a: *Aio, t: engram_io.Table, ids: []const i64, out_w: ?[]u8, out_s: ?[]u8) !u64 {
-        const reads = 2 * ids.len;
+    /// The submission (`mutex` held): rows `ids` of table `t`, either weight + scale (`read_scales == true`) or
+    /// weight-only (`read_scales == false`), copied into out_w / out_s as they complete when given (null: a touch).
+    /// Returns the batch id (0 when `ids.len == 0`).
+    fn submitLocked(a: *Aio, t: engram_io.Table, ids: []const i64, out_w: ?[]u8, out_s: ?[]u8, read_scales: bool) !u64 {
+        if (ids.len == 0) return 0;
+        const reads = if (read_scales) 2 * ids.len else ids.len;
         if (reads > a.slots or reads >= 1 << 20) return error.TooManyRows;
-        if (t.row_w + block > slot or t.row_s + block > slot) return error.RowTooWide;
+        if (t.row_w + block > slot or (read_scales and t.row_s + block > slot)) return error.RowTooWide;
         for (ids) |x| if (x < 0 or @as(u64, @intCast(x)) >= t.rows) return error.RowOutOfRange; // before the batch allocates
         const fd_w = if (t.fd_wd >= 0) t.fd_wd else t.fd_w;
         const fd_s = if (t.fd_sd >= 0) t.fd_sd else t.fd_s;
@@ -174,8 +176,8 @@ pub const Aio = struct {
         const ptrs = try a.gpa.alloc(*Iocb, reads);
         defer a.gpa.free(ptrs);
         for (0..reads) |j| {
-            const i = j >> 1;
-            const sc = j & 1 == 1;
+            const i = if (read_scales) j >> 1 else j;
+            const sc = read_scales and (j & 1 == 1);
             const rb = if (sc) t.row_s else t.row_w;
             const row: u64 = @intCast(ids[i]); // checked above
             const off = (if (sc) t.base_s else t.base_w) + row * rb;
@@ -208,6 +210,7 @@ pub const Aio = struct {
             sent += @intCast(r);
         }
         // finished touches leave the bookkeeping (a waited-for batch leaves in wait)
+        a.reap();
         var k: usize = 0;
         while (k < a.live.items.len) {
             const lid = a.live.items[k][0];
@@ -220,13 +223,22 @@ pub const Aio = struct {
         return id;
     }
 
+    /// Submit rows `ids` of table `t` (weight and optional scale rows), landing in out_w ([ids.len, row_w]) and
+    /// out_s (when non-null) as they complete. When `out_s == null`, scale reads are skipped (50% fewer NVMe IOPS).
+    /// Returns batch id (0 when `ids.len == 0`).
+    pub fn startOpt(a: *Aio, t: engram_io.Table, ids: []const i64, out_w: []u8, out_s: ?[]u8) !u64 {
+        if (ids.len == 0) return 0;
+        if (out_w.len < ids.len * t.row_w) return error.BadSize;
+        if (out_s) |s| if (s.len < ids.len * t.row_s) return error.BadSize;
+        a.mutex.lockUncancelable(a.io);
+        defer a.mutex.unlock(a.io);
+        return a.submitLocked(t, ids, out_w, out_s, out_s != null);
+    }
+
     /// Submit rows `ids` of table `t` (weight and scale rows), landing in out_w ([ids.len, row_w]) and out_s as they
     /// complete (keep both alive until `wait` returns). Returns the batch id.
     pub fn start(a: *Aio, t: engram_io.Table, ids: []const i64, out_w: []u8, out_s: []u8) !u64 {
-        if (out_w.len < ids.len * t.row_w or out_s.len < ids.len * t.row_s) return error.BadSize;
-        a.mutex.lockUncancelable(a.io);
-        defer a.mutex.unlock(a.io);
-        return a.submitLocked(t, ids, out_w, out_s);
+        return a.startOpt(t, ids, out_w, out_s);
     }
 
     /// A touch of rows `ids`: their reads submitted, nothing copied, nobody waits (the lane hands these to a thread of
@@ -234,11 +246,21 @@ pub const Aio = struct {
     pub fn touch(a: *Aio, t: engram_io.Table, ids: []const i64) !void {
         a.mutex.lockUncancelable(a.io);
         defer a.mutex.unlock(a.io);
-        _ = try a.submitLocked(t, ids, null, null);
+        _ = try a.submitLocked(t, ids, null, null, true);
+    }
+
+    /// Single-block asynchronous NVMe keep-awake touch (1 weight read, nothing copied, nobody waits) to reset
+    /// Linux NVMe APST idle timers across long (>100 ms) GPU stretches without stalling the host thread.
+    pub fn touchOne(a: *Aio, t: engram_io.Table, row_id: i64) !void {
+        const one = [_]i64{row_id};
+        a.mutex.lockUncancelable(a.io);
+        defer a.mutex.unlock(a.io);
+        _ = try a.submitLocked(t, &one, null, null, false);
     }
 
     /// Reap (polling) until batch `id`'s rows are all in; error.ReadFailed when one failed. A batch is waited for once.
     pub fn wait(a: *Aio, id: u64) !void {
+        if (id == 0) return;
         while (true) {
             a.mutex.lockUncancelable(a.io);
             defer a.mutex.unlock(a.io);
@@ -302,6 +324,14 @@ test "AIO rows equal the pool's, across a ring that wraps" {
         try aio.wait(id);
         try std.testing.expectEqualSlices(u8, &want_w, &got_w);
         try std.testing.expectEqualSlices(u8, &want_s, &got_s);
+        // Weight-only startOpt(null) matches weights byte-for-byte, and empty/touchOne work cleanly.
+        @memset(&got_w, 0);
+        const wid = try aio.startOpt(tab, &ids, &got_w, null);
+        try aio.wait(wid);
+        try std.testing.expectEqualSlices(u8, &want_w, &got_w);
+        try std.testing.expectEqual(@as(u64, 0), try aio.startOpt(tab, &.{}, &got_w, null));
+        try aio.wait(0);
+        if (round % 4 == 0) try aio.touchOne(tab, ids[0]);
     }
     var big_w: [9 * 100]u8 = undefined;
     var big_s: [9 * 3]u8 = undefined;

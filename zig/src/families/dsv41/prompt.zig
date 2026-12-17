@@ -26,6 +26,7 @@ const coll = @import("coll.zig");
 const engram = @import("engram.zig");
 const engram_io = @import("engram_io.zig");
 const engram_aio = @import("engram_aio.zig");
+const engram_cache = @import("engram_cache.zig");
 const exact = @import("exact.zig");
 const tri_index = @import("tri_index.zig");
 const dense = @import("dense.zig");
@@ -1133,6 +1134,8 @@ pub const EngramHost = struct {
     rows: []u16, // bf16 [cap, (hi - lo) * head_dim]
     aio: ?*engram_aio.Aio = null, // a round's reads by Linux AIO on the tables' O_DIRECT descriptors (else the pool)
     paio: ?*engram_aio.Aio = null, // a prompt chunk's reads the same way, on a ring of its own (else the pool)
+    cache: ?*engram_cache.EngramCache = null, // optional pinned scales + host-RAM row cache + in-batch dedup
+    apst_keep: bool = true, // split L1/L14 decode AIO + single-block NVMe APST keep-awake touches
     // the rounds' Engram host time (ns, summed; a profile reads it): hashing, the table reads, the decode, the upload
     io: ?std.Io = null,
     t_hash: u64 = 0,
@@ -1225,9 +1228,25 @@ fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usiz
     }
     const m = n * k;
     // by AIO on the prompt's ring when it is open (the main thread reads by it only after joining this one)
-    if (eh.paio) |aio| try aioGather(aio, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]) else try eh.pool.gather(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
+    try readEngramBatch(eh, j, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
     engram.decodeRowsFmt(t.format, eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
     eh.ahead_ready[j] = true;
+}
+
+fn readEngramBatch(eh: *EngramHost, j: usize, t: engram_io.Table, ids: []const i64, out_w: []u8, out_s: []u8) !void {
+    if (eh.cache) |ec| {
+        const plan = &ec.prefill_plan;
+        try ec.prepare(j, t, ids, out_w, out_s, plan);
+        if (plan.n_miss > 0) {
+            if (eh.paio) |aio|
+                try aioGatherOpt(aio, t, plan.missIds(), plan.missW(), plan.missS())
+            else
+                try eh.pool.gather(t, plan.missIds(), plan.missW(), plan.missSAlways());
+        }
+        ec.finish(j, t, out_w, out_s, plan);
+        return;
+    }
+    if (eh.paio) |aio| try aioGatherOpt(aio, t, ids, out_w, out_s) else try eh.pool.gather(t, ids, out_w, out_s);
 }
 
 /// Layer li's Engram on the chunk (engram_apply, no image span), as _forward_k runs it before the attention mixes: a
@@ -1273,7 +1292,7 @@ pub fn engramRows(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq:
         for (0..n) |r| {
             for (0..k) |j| eh.flat[r * k + j] = eh.hashes[(r * eh.hasher.layers + l) * cols + eh.lo + j];
         }
-        if (eh.paio) |aio| try aioGather(aio, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]) else try eh.pool.gather(t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
+        try readEngramBatch(eh, l, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
         engram.decodeRowsFmt(t.format, eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.row_w], m, t.row_w, t.row_s, 8); // the rows on 8 threads
     }
     if (m * t.row_w != n * ew.k) return error.EngramShape;
@@ -1504,11 +1523,11 @@ fn lap(e: *const Engine, eh: *const EngramHost, t: *u64) u64 {
     return now - t.*;
 }
 
-/// A chunk's rows `ids` of table `t` by AIO (the pool's bytes, at ~0.07 s for 24,576 rows where the pool's preads take
-/// ~0.5 s on one GB10): batches of a quarter of the ring's slots (two reads a row), all submitted (a submit reaps while the
-/// ring is full), then waited for in order.
-fn aioGather(aio: *engram_aio.Aio, t: engram_io.Table, ids: []const i64, out_w: []u8, out_s: []u8) !void {
-    const per = @max(aio.slots / 4, 1);
+/// A chunk's rows `ids` of table `t` by AIO: batches of a quarter (weight+scale) or half (weight-only) of the ring's
+/// slots, all submitted (a submit reaps while the ring is full), then waited for in order.
+fn aioGatherOpt(aio: *engram_aio.Aio, t: engram_io.Table, ids: []const i64, out_w: []u8, out_s: ?[]u8) !void {
+    if (ids.len == 0) return;
+    const per = @max(aio.slots / (if (out_s != null) @as(usize, 4) else @as(usize, 2)), 1);
     var batch: [64]u64 = undefined;
     var nb: usize = 0;
     var at: usize = 0;
@@ -1516,7 +1535,8 @@ fn aioGather(aio: *engram_aio.Aio, t: engram_io.Table, ids: []const i64, out_w: 
     while (at < ids.len) : (at += per) {
         const n = @min(per, ids.len - at);
         if (nb == batch.len) return error.TooManyRows;
-        batch[nb] = try aio.start(t, ids[at..][0..n], out_w[at * t.row_w ..][0 .. n * t.row_w], out_s[at * t.row_s ..][0 .. n * t.row_s]);
+        const s_slice: ?[]u8 = if (out_s) |s| s[at * t.row_s ..][0 .. n * t.row_s] else null;
+        batch[nb] = try aio.startOpt(t, ids[at..][0..n], out_w[at * t.row_w ..][0 .. n * t.row_w], s_slice);
         nb += 1;
     }
     for (batch[0..nb], 0..) |id, i| {
