@@ -273,16 +273,29 @@ async def run_server(args: argparse.Namespace) -> None:
     ssl_ctx.load_cert_chain(certfile=args.cert, keyfile=args.key)
 
     proxy = ProxyServer(args.upstream_host, args.upstream_port, valid_keys)
-    server = await asyncio.start_server(
-        proxy.handle_client,
-        host=args.listen_host,
-        port=args.listen_port,
-        ssl=ssl_ctx,
-        limit=1024 * 1024,
-        backlog=128,
-    )
+    servers = [
+        await asyncio.start_server(
+            proxy.handle_client,
+            host=args.listen_host,
+            port=args.listen_port,
+            ssl=ssl_ctx,
+            limit=1024 * 1024,
+            backlog=128,
+        )
+    ]
+    if args.http_port > 0:
+        servers.append(
+            await asyncio.start_server(
+                proxy.handle_client,
+                host=args.listen_host,
+                port=args.http_port,
+                limit=1024 * 1024,
+                backlog=128,
+            )
+        )
+    http_note = f" + http://{args.listen_host}:{args.http_port}" if args.http_port > 0 else ""
     print(
-        f"[https-proxy] listening on https://{args.listen_host}:{args.listen_port} -> "
+        f"[https-proxy] listening on https://{args.listen_host}:{args.listen_port}{http_note} -> "
         f"http://{args.upstream_host}:{args.upstream_port} (keys={len(valid_keys)})",
         flush=True,
     )
@@ -290,14 +303,20 @@ async def run_server(args: argparse.Namespace) -> None:
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop_evt.set)
-    async with server:
+    try:
         await stop_evt.wait()
+    finally:
+        for s in servers:
+            s.close()
+        for s in servers:
+            await s.wait_closed()
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--listen-host", default="0.0.0.0")
     ap.add_argument("--listen-port", type=int, default=8443)
+    ap.add_argument("--http-port", type=int, default=0, help="Optional LAN HTTP+API-Key port (e.g. 8080; 0=off)")
     ap.add_argument("--upstream-host", default="127.0.0.1")
     ap.add_argument("--upstream-port", type=int, default=18080)
     ap.add_argument("--cert", required=True)

@@ -1,7 +1,7 @@
 {
   "providers": {
     "strixfold": {
-      "baseUrl": "https://192.168.1.157:8443/v1",
+      "baseUrl": "http://192.168.1.157:8080/v1",
       "api": "openai-completions",
       "apiKey": "YOUR_STRIXFOLD_API_KEY",
       "models": [
@@ -14,7 +14,7 @@
             "image"
           ],
           "contextWindow": 524288,
-          "maxTokens": 32768,
+          "maxTokens": 65536,
           "cost": {
             "input": 0,
             "output": 0,
@@ -39,7 +39,7 @@
             "image"
           ],
           "contextWindow": 524288,
-          "maxTokens": 32768,
+          "maxTokens": 65536,
           "cost": {
             "input": 0,
             "output": 0,
@@ -58,7 +58,7 @@
       ]
     },
     "strixfold-anthropic": {
-      "baseUrl": "https://192.168.1.157:8443",
+      "baseUrl": "http://192.168.1.157:8080",
       "api": "anthropic-messages",
       "apiKey": "YOUR_STRIXFOLD_API_KEY",
       "models": [
@@ -71,7 +71,7 @@
             "image"
           ],
           "contextWindow": 524288,
-          "maxTokens": 32768,
+          "maxTokens": 65536,
           "cost": {
             "input": 0,
             "output": 0,
@@ -88,7 +88,7 @@
             "image"
           ],
           "contextWindow": 524288,
-          "maxTokens": 32768,
+          "maxTokens": 65536,
           "cost": {
             "input": 0,
             "output": 0,
