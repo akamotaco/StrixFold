@@ -21,6 +21,7 @@ const weights = @import("weights.zig");
 const tri_aux = @import("tri_aux.zig");
 const dense_mod = @import("dense.zig");
 const fitq_experts = @import("fitq_experts.zig");
+const fitq_linear = @import("fitq_linear.zig");
 const vit_hip = @import("vit_hip.zig");
 
 /// The parameter lists, field for field in the order ops.zig and exact.zig add them (u64: a device address or a u64).
@@ -84,6 +85,15 @@ pub const params = struct {
     pub const PfExperts = extern struct { a: exl3_experts.PfArgs };
     // fitq_experts.zig: every fitq.moe.* kernel takes tf_ds_fitq_moe_args (240 B)
     pub const FitqMoe = extern struct { a: fitq_experts.Args };
+    // fitq_linear.zig (fitq_linear.hip): native FITQ t4 attention projections & plain8 head
+    pub const FitqRotQ = extern struct { x: u64, sign_in: u64, act_i8: u64, act_scale: u64, act_sum: u64, rows: i32, k: i32, ldx: i64 };
+    pub const FitqRotF32 = extern struct { x: u64, sign_in: u64, x_rot: u64, rows: i32, ldx: i64 };
+    pub const FitqLinDecT4F32 = extern struct { streams: u64, s_row: u64, out_signs: u64, act_i8: u64, act_scale: u64, act_sum: u64, y: u64, n: i32, k: i32, rows: i32, ldy: i64, unit: f32, c_shift: f32, accumulate: i32 };
+    pub const FitqLinDecT4Bf16 = extern struct { streams: u64, s_row: u64, out_signs: u64, act_i8: u64, act_scale: u64, act_sum: u64, y: u64, n: i32, k: i32, rows: i32, ldy: i64, unit: f32, c_shift: f32 };
+    pub const FitqWoaDecT4Bf16 = extern struct { st0: u64, st1: u64, st2: u64, st3: u64, sr0: u64, sr1: u64, sr2: u64, sr3: u64, os0: u64, os1: u64, os2: u64, os3: u64, act_i8: u64, act_scale: u64, act_sum: u64, y: u64, n_group: i32, k: i32, groups: i32, rows: i32, ldy: i64, unit: f32, c_shift: f32 };
+    pub const FitqLinPreT4F32 = extern struct { streams: u64, s_row: u64, out_signs: u64, act_i8: u64, act_scale: u64, act_sum: u64, y: u64, m: i32, n: i32, k: i32, ldy: i64, unit: f32, c_shift: f32, accumulate: i32 };
+    pub const FitqLinPreT4Bf16 = extern struct { streams: u64, s_row: u64, out_signs: u64, act_i8: u64, act_scale: u64, act_sum: u64, y: u64, m: i32, n: i32, k: i32, ldy: i64, unit: f32, c_shift: f32 };
+    pub const FitqHeadPlain8 = extern struct { q8: u64, s_row: u64, x_rot: u64, y: u64, k: i32, n: i32, rows: i32, ldy: i64 };
 };
 
 /// The EXL3 by-value arguments have one definition for hipcc and Zig: abi.h's structs. The family's Zig structs must
@@ -156,6 +166,24 @@ pub fn fitqExperts(kit: *const gpu.Kit) !?fitq_experts.Kernels {
         .gateup_pre = try bind(kit, "fitq.moe.gateup_pre", p),
         .down_pre = try bind(kit, "fitq.moe.down_pre", p),
         .combine = try bind(kit, "fitq.moe.combine", p),
+    };
+}
+
+/// fitq_linear.hip's kernels (native FITQ t4 linears & plain8 head): null when absent from the kit.
+pub fn fitqLinear(kit: *const gpu.Kit) !?fitq_linear.Kernels {
+    const p = params;
+    const rot128 = try optional(kit, "fitq.lin.rot_q_128", p.FitqRotQ) orelse return null;
+    return .{
+        .rot_q_128 = rot128,
+        .rot_q_256 = try bind(kit, "fitq.lin.rot_q_256", p.FitqRotQ),
+        .rot_q_1024 = try bind(kit, "fitq.lin.rot_q_1024", p.FitqRotQ),
+        .rot_f32_1024 = try bind(kit, "fitq.lin.rot_f32_1024", p.FitqRotF32),
+        .dec_t4_f32 = try bind(kit, "fitq.lin.dec_t4_f32", p.FitqLinDecT4F32),
+        .dec_t4_bf16 = try bind(kit, "fitq.lin.dec_t4_bf16", p.FitqLinDecT4Bf16),
+        .woa_dec_t4_bf16 = try bind(kit, "fitq.lin.woa_dec_t4_bf16", p.FitqWoaDecT4Bf16),
+        .pre_t4_f32 = try bind(kit, "fitq.lin.pre_t4_f32", p.FitqLinPreT4F32),
+        .pre_t4_bf16 = try bind(kit, "fitq.lin.pre_t4_bf16", p.FitqLinPreT4Bf16),
+        .head_plain8 = try bind(kit, "fitq.lin.head_plain8", p.FitqHeadPlain8),
     };
 }
 
@@ -319,7 +347,7 @@ const Coverage = struct {
     }
 
     fn dense(c: *Coverage, l: weights.Linear, prompt: bool) void {
-        if (l.dense != 0) return; // a dense projection: dense.zig's (model.zig checks its kernels)
+        if (l.dense != 0 or l.fitq != null) return; // dense.zig's or fitq_linear.zig's (model.zig checks their kernels)
         const cb = exl3_linear.codebook_mul1;
         if (l.k2 > 16) return c.miss(0xff00 | l.k2, "EXL3 kernel for k2 {d} (above 16)", .{l.k2});
         const wk = exl3_linear.plan(l.k, if (l.plan_n != 0) l.plan_n else l.n).wk;
@@ -619,6 +647,34 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(fitq_experts.prompt(&fk, s, fex, fsc, 0x1000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 64, 6, 10.0), .{
         .{ fk.rot_quant_in, F }, .{ fk.prefill_route, F }, .{ fk.gateup_pre, F }, .{ fk.rot_quant_mid, F }, .{ fk.down_pre, F }, .{ fk.combine, F },
     });
+    // Pure TP=2 MoE shape (e_local=384, inter=1152)
+    var fex_tp2 = fex;
+    fex_tp2.e_local = 384;
+    fex_tp2.inter = 1152;
+    var fsc_tp2 = fsc;
+    fsc_tp2.e_local = 384;
+    try expectPacked(fitq_experts.decode(&fk, s, fex_tp2, fsc_tp2, 0x1000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 4, 6, 10.0), .{
+        .{ fk.rot_quant_in, F }, .{ fk.decode_route, F }, .{ fk.gateup_dec, F }, .{ fk.rot_quant_mid, F }, .{ fk.down_dec, F }, .{ fk.combine, F },
+    });
+    // fitq_linear.hip: native FITQ t4 (wo_b, wq_b, wo_a) + plain8 head
+    const flk: fitq_linear.Kernels = .{
+        .rot_q_128 = fake(&n), .rot_q_256 = fake(&n), .rot_q_1024 = fake(&n), .rot_f32_1024 = fake(&n),
+        .dec_t4_f32 = fake(&n), .dec_t4_bf16 = fake(&n), .woa_dec_t4_bf16 = fake(&n),
+        .pre_t4_f32 = fake(&n), .pre_t4_bf16 = fake(&n), .head_plain8 = fake(&n),
+    };
+    const flsc: fitq_linear.Scratch = .{ .cap = 128, .x_rot_cap = 64, .act_i8 = 0x300000, .act_scale = 0x310000, .act_sum = 0x320000, .x_rot = 0x330000 };
+    const fl_wob: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 5120, .k2 = 0, .fitq = .{ .kind = .t4, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .rot_in = 128, .rot_out = 128, .unit = 0.12, .c_shift = 28.5, .stream_bytes = 10485760 } };
+    const fl_wqb: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 1280, .n = 16384, .k2 = 0, .fitq = .{ .kind = .t4, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .rot_in = 256, .rot_out = 128, .unit = 0.12, .c_shift = 28.5, .stream_bytes = 10485760 } };
+    const fl_woa_one: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 1024, .k2 = 0, .fitq = .{ .kind = .t4, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .rot_in = 1024, .rot_out = 128, .unit = 0.12, .c_shift = 28.5, .stream_bytes = 2097152 } };
+    const fl_woa = [_]weights.Linear{ fl_woa_one, fl_woa_one, fl_woa_one, fl_woa_one };
+    const fl_head: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 5120, .n = 64640, .k2 = 0, .fitq = .{ .kind = .plain8, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0, .sign_in = 0x4000, .rot_in = 1024, .rot_out = 1, .unit = 1.0, .c_shift = 0.0, .stream_bytes = 330956800 } };
+    try expectPacked(fitq_linear.linear(&flk, s, fl_wob, flsc, 0x1000, 4096, 0x2000, 5120, 4, false, false), .{ .{ flk.rot_q_128, p.FitqRotQ }, .{ flk.dec_t4_f32, p.FitqLinDecT4F32 } });
+    try expectPacked(fitq_linear.linear(&flk, s, fl_wqb, flsc, 0x1000, 1280, 0x2000, 16384, 4, true, false), .{ .{ flk.rot_q_256, p.FitqRotQ }, .{ flk.dec_t4_bf16, p.FitqLinDecT4Bf16 } });
+    try expectPacked(fitq_linear.woa(&flk, s, &fl_woa, flsc, 0x1000, 16384, 0x2000, 4096, 4), .{ .{ flk.rot_q_1024, p.FitqRotQ }, .{ flk.woa_dec_t4_bf16, p.FitqWoaDecT4Bf16 } });
+    try expectPacked(fitq_linear.linear(&flk, s, fl_wob, flsc, 0x1000, 4096, 0x2000, 5120, 64, false, false), .{ .{ flk.rot_q_128, p.FitqRotQ }, .{ flk.pre_t4_f32, p.FitqLinPreT4F32 } });
+    try expectPacked(fitq_linear.linear(&flk, s, fl_wqb, flsc, 0x1000, 1280, 0x2000, 16384, 64, true, false), .{ .{ flk.rot_q_256, p.FitqRotQ }, .{ flk.pre_t4_bf16, p.FitqLinPreT4Bf16 } });
+    try expectPacked(fitq_linear.woa(&flk, s, &fl_woa, flsc, 0x1000, 16384, 0x2000, 4096, 64), .{ .{ flk.rot_q_1024, p.FitqRotQ }, .{ flk.pre_t4_bf16, p.FitqLinPreT4Bf16 }, .{ flk.pre_t4_bf16, p.FitqLinPreT4Bf16 }, .{ flk.pre_t4_bf16, p.FitqLinPreT4Bf16 }, .{ flk.pre_t4_bf16, p.FitqLinPreT4Bf16 } });
+    try expectPacked(fitq_linear.linear(&flk, s, fl_head, flsc, 0x1000, 5120, 0x2000, 64640, 4, false, false), .{ .{ flk.rot_f32_1024, p.FitqRotF32 }, .{ flk.head_plain8, p.FitqHeadPlain8 } });
     // the edit (edit.zig) of a block's wo_b output in place, and of its shared down's added to the MoE sum
     try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0 }, 0x3000, 5120, 0x3000, 5120, 5120, 6, false), .{.{ dk.edit.?, p.DenseEdit }});
     try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0 }, 0x3000, 5120, 0x4000, 5120, 5120, 6, true), .{.{ dk.edit.?, p.DenseEdit }});

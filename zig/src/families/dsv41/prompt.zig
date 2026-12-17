@@ -34,6 +34,7 @@ const tri_index = @import("tri_index.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const dense = @import("dense.zig");
 const fitq_experts = @import("fitq_experts.zig");
+const fitq_linear = @import("fitq_linear.zig");
 const prompt2d = @import("prompt2d.zig");
 const rdma = @import("rdma.zig");
 
@@ -140,7 +141,8 @@ pub const Engine = struct {
     ring: ?*Ring = null, // TP2 on CUDA: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
     staging: ?*gpu.Staging = null, // host bytes to the device (upload); required on HIP, where pageable copies are not staged
     dk: ?*const dense.Kernels = null, // dense.hip's GEMV and swiglu (weights with a dense projection need them)
-    fk: ?*const fitq_experts.Kernels = null, // fitq_moe.hip's kernels (EP=2 FITQ t3 routed experts)
+    fk: ?*const fitq_experts.Kernels = null, // fitq_moe.hip's kernels (FITQ t3 routed experts)
+    fql: ?*const fitq_linear.Kernels = null, // fitq_linear.hip's kernels (FITQ t4 attention & plain8 head)
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
     // half (colHalf of its linear: its strips' words and svh, and its suh); null: the fp32 projections exchange
     engram_peer: [2]?weights.Linear = .{ null, null },
@@ -283,7 +285,8 @@ pub const Chunk = struct {
     // Model._moe_scratch's decode scratch: windows under 64 rows (a prompt's small chunk, every decode round), one for
     // every layer of the same slots and experts, its epoch carried from call to call
     xsd: exl3_experts.DecodeScratch,
-    fitq: ?fitq_experts.Scratch = null, // EP=2 FITQ routed MoE scratch (when layers have fitq_experts)
+    fitq: ?fitq_experts.Scratch = null, // FITQ routed MoE scratch (when layers have fitq_experts)
+    fql: ?fitq_linear.Scratch = null, // FITQ t4 linear & plain8 head scratch (when any linear/head has fitq)
     gl: u64, // fp32 [16, D / 256, experts]: rowmm_gate's chunk sums (chunks of up to 16 rows)
     cidxp: u64 = 0, // int64 [cap, index_topk + 16]: the selection padded with -1 to whole 16-column tiles
     // Engram (zero when no layer has it)
@@ -497,6 +500,28 @@ pub const Chunk = struct {
             }
             ch.fitq = fsc;
         }
+        var has_fitq_lin = e.w.head.fitq != null;
+        if (!has_fitq_lin) {
+            for (e.w.layers) |lay| {
+                if (lay.wq_a.fitq != null or lay.wq_b.fitq != null or lay.wkv.fitq != null or lay.wo_a[0].fitq != null or lay.wo_b.fitq != null) {
+                    has_fitq_lin = true;
+                    break;
+                }
+            }
+        }
+        ch.fql = null;
+        if (has_fitq_lin) {
+            const xrc = @max(@as(usize, 64), e.round_rows);
+            const lsz = fitq_linear.Scratch.sizes(cap, xrc);
+            ch.fql = .{
+                .cap = cap,
+                .x_rot_cap = xrc,
+                .act_i8 = try a.take(lsz[0]),
+                .act_scale = try a.take(lsz[1]),
+                .act_sum = try a.take(lsz[2]),
+                .x_rot = try a.take(lsz[3]),
+            };
+        }
         var sz: [14]usize = @splat(0);
         if (has_exl3_exp) {
             sz = exl3_experts.Scratch.sizes(cap, sl, ex.dims, ex.width, ex.count);
@@ -535,7 +560,7 @@ pub const Chunk = struct {
             }
             for (ls) |ol| {
                 const l = ol orelse continue;
-                if (l.dense != 0) continue; // (hipBLAS reads it as it is)
+                if (l.dense != 0 or l.fitq != null) continue; // (dense.zig / fitq_linear.zig run it directly)
                 max_xk = @max(max_xk, l.k);
                 max_kn = @max(max_kn, @as(usize, l.k) * l.n);
             }
@@ -597,12 +622,12 @@ pub const Chunk = struct {
 /// A layer's linears in the chunk's grouped-linear sizes (its attention input group, its wo_a group, each alone at 128
 /// rows) and each one's split-K counters (Chunk.init).
 fn layerLinears(e: *const Engine, ch: *Chunk, a: *Arena, lay: weights.Layer, max_gk: *usize, max_gz: *usize) !void {
-    if (lay.wq_a.dense == 0 and lay.wkv.dense == 0) {
+    if (lay.wq_a.dense == 0 and lay.wq_a.fitq == null and lay.wkv.dense == 0 and lay.wkv.fitq == null) {
         const in_group = [_]weights.Linear{ lay.wq_a, lay.wkv };
         max_gk.* = @max(max_gk.*, lay.wq_a.k + lay.wkv.k);
         max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&in_group, 128));
     }
-    if (lay.wo_a[0].dense == 0) {
+    if (lay.wo_a[0].dense == 0 and lay.wo_a[0].fitq == null) {
         var wo_k: usize = 0;
         for (lay.wo_a[0..lay.groups]) |wo| wo_k += wo.k;
         max_gk.* = @max(max_gk.*, wo_k);
@@ -620,7 +645,7 @@ fn layerLinears(e: *const Engine, ch: *Chunk, a: *Arena, lay: weights.Layer, max
     ls[11] = lay.idx_wk;
     ls[12] = lay.engram_wkv;
     if (lay.shared) |sh| {
-        if (sh.w1.dense == 0 and sh.w3.dense == 0) {
+        if (sh.w1.dense == 0 and sh.w1.fitq == null and sh.w3.dense == 0 and sh.w3.fitq == null) {
             const g = [_]weights.Linear{ sh.w1, sh.w3 };
             max_gk.* = @max(max_gk.*, sh.w1.k + sh.w3.k);
             max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&g, 128));
@@ -638,7 +663,7 @@ fn layerLinears(e: *const Engine, ch: *Chunk, a: *Arena, lay: weights.Layer, max
 /// One linear alone at 128 rows in the chunk's grouped-linear sizes, and its split-K counters (int32 [8 N / 128], zeros,
 /// left zero by each launch).
 fn addLinear(e: *const Engine, ch: *Chunk, a: *Arena, l: weights.Linear, max_gk: *usize, max_gz: *usize) !void {
-    if (l.dense != 0) return; // dense.zig's: no rotated rows, no split-K counters
+    if (l.dense != 0 or l.fitq != null) return; // dense.zig / fitq_linear.zig: no EXL3 rotated rows or split-K counters
     max_gk.* = @max(max_gk.*, l.k);
     max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&[_]weights.Linear{l}, 128));
     if (ch.n_counters == ch.counters.len) return error.TooManyLinears;
@@ -703,6 +728,12 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
     var n_exl3: usize = 0;
     var off: usize = 0;
     for (ls, 0..) |l, i| {
+        if (l.fitq != null) {
+            const fql = e.fql orelse return error.NoFitqLinearKernels;
+            const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+            try fitq_linear.linear(fql, e.s, l, fsc, xs[i], ldxs[i], outs[i], ldos[i], m, types[i] == .bf16, false);
+            continue;
+        }
         if (l.dense != 0) {
             const out_bf16 = types[i] == .bf16;
             if (m <= 16) {
@@ -874,6 +905,15 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
 
 /// mm(layer, x, out_dtype) of m rows: the prompt GEMM beyond 128 rows, the layer's own group (GROUPED) up to 128.
 fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize) !void {
+    if (l.fitq != null) {
+        const fql = e.fql orelse return error.NoFitqLinearKernels;
+        const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+        const out_bf16 = switch (out_type) {
+            .bf16 => true,
+            .fp32 => false,
+        };
+        return fitq_linear.linear(fql, e.s, l, fsc, x, ldx, out, os, m, out_bf16, false);
+    }
     if (l.dense != 0) {
         const out_bf16 = switch (out_type) {
             .bf16 => true,
@@ -1015,7 +1055,11 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const gk = hl * hd / groups;
     const uw = groups * lay.wo_a[0].n;
     var col: usize = 0;
-    if (n <= 16 and lay.wo_a[0].dense != 0 and groups <= 4 and (if (e.dk) |dk| dk.woa_bf16 != null else false)) {
+    if (lay.wo_a[0].fitq != null and groups <= 4) {
+        const fql = e.fql orelse return error.NoFitqLinearKernels;
+        const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+        try fitq_linear.woa(fql, e.s, lay.wo_a[0..groups], fsc, ch.o, hl * hd, ch.u, uw, n);
+    } else if (n <= 16 and lay.wo_a[0].dense != 0 and groups <= 4 and (if (e.dk) |dk| dk.woa_bf16 != null else false)) {
         try dense.woaBf16(e.dk.?, e.s, lay.wo_a[0..groups], ch.o, hl * hd, ch.u, uw, n);
     } else if (n > 128) {
         for (lay.wo_a[0..groups], 0..) |wo, g| {
@@ -1665,7 +1709,7 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
     for (e.c.engram_layers.slice()[0..ne], 0..) |li16, j| {
         const li: usize = li16;
         const ew = e.w.layers[li].engram_wkv orelse continue;
-        if (ew.dense != 0) continue; // dense engram_wkv keeps the projections exchange without EXL3 strip exchange
+        if (ew.dense != 0 or ew.fitq != null) continue; // dense/FITQ engram_wkv keeps the projections exchange without EXL3 strip exchange
         const mine = colHalf(ew, 1 - r); // the peer's columns, as the peer projects this rank's rows with them
         const st = exl3_linear.strides(ew);
         const wb = std.mem.alignForward(usize, (mine.n / 128) * @as(usize, @intCast(st[1])) * 4, 256);

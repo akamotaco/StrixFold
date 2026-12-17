@@ -390,8 +390,8 @@ extern "C" __global__ void __launch_bounds__(640) tf_ds_fitq_rot_quant_in_bf16(t
     }
 }
 
-/* 2. Mid Hadamard rot_in=128 + dynamic A8 quantize on compacted FP32 mid [total_active, 2304] (per-expert sign_in).
- * Grid: (max_slots, 1, 1), Block: 288 (9 waves, 2 blocks of 128 per wave = 18*128 = 2304, zero WHT LDS). */
+/* 2. Mid Hadamard rot_in=128 + dynamic A8 quantize on compacted FP32 mid [total_active, inter] (per-expert sign_in).
+ * Grid: (max_slots, 1, 1), Block: 288 (9 waves; 1 iter for TP2 inter=1152, 2 iters for EP2 inter=2304, zero WHT LDS). */
 extern "C" __global__ void __launch_bounds__(288) tf_ds_fitq_rot_quant_mid_f32(tf_ds_fitq_moe_args a) {
     const uint32_t total_active = reinterpret_cast<const uint32_t*>(a.counters)[1];
     const uint32_t pos = blockIdx.x;
@@ -400,10 +400,14 @@ extern "C" __global__ void __launch_bounds__(288) tf_ds_fitq_rot_quant_mid_f32(t
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
+    const uint32_t inter = a.inter;
+    const uint32_t n_blocks = inter >> 7;        // 9 for 1152, 18 for 2304
+    const int n_it = static_cast<int>((n_blocks + 8u) / 9u);
+    const uint32_t sig_stride = inter >> 5;      // 36 for 1152, 72 for 2304
 
     const int32_t le = reinterpret_cast<const int32_t*>(a.rows_expert)[pos];
-    const float* x_row = reinterpret_cast<const float*>(a.mid) + static_cast<uint64_t>(pos) * 2304ULL;
-    const uint32_t* sig = reinterpret_cast<const uint32_t*>(a.down_sign_in) + static_cast<uint64_t>(le) * 72ULL;
+    const float* x_row = reinterpret_cast<const float*>(a.mid) + static_cast<uint64_t>(pos) * inter;
+    const uint32_t* sig = reinterpret_cast<const uint32_t*>(a.down_sign_in) + static_cast<uint64_t>(le) * sig_stride;
 
     __shared__ float s_max[9];
     __shared__ int32_t s_sum[9];
@@ -411,24 +415,25 @@ extern "C" __global__ void __launch_bounds__(288) tf_ds_fitq_rot_quant_mid_f32(t
     constexpr float kInvSqrt128 = 0.08838834764831844f;
     float r_v[2][4];
     float local_max = 0.0f;
+    for (int it = 0; it < n_it; ++it) {
+        const uint32_t b = static_cast<uint32_t>(wave * n_it + it);
+        if (b < n_blocks) {
+            const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
+            const float4 f = reinterpret_cast<const float4*>(x_row)[col0 >> 2];
+            const uint32_t sw = sig[col0 >> 5];
+            const uint32_t sb = col0 & 31u;
+            float v[4];
+            v[0] = ((sw >> (sb + 0u)) & 1u) ? -f.x : f.x;
+            v[1] = ((sw >> (sb + 1u)) & 1u) ? -f.y : f.y;
+            v[2] = ((sw >> (sb + 2u)) & 1u) ? -f.z : f.z;
+            v[3] = ((sw >> (sb + 3u)) & 1u) ? -f.w : f.w;
+            Wht128(v);
 #pragma unroll
-    for (int it = 0; it < 2; ++it) {
-        const uint32_t b = static_cast<uint32_t>(wave * 2 + it);
-        const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
-        const float4 f = reinterpret_cast<const float4*>(x_row)[col0 >> 2];
-        const uint32_t sw = sig[col0 >> 5];
-        const uint32_t sb = col0 & 31u;
-        float v[4];
-        v[0] = ((sw >> (sb + 0u)) & 1u) ? -f.x : f.x;
-        v[1] = ((sw >> (sb + 1u)) & 1u) ? -f.y : f.y;
-        v[2] = ((sw >> (sb + 2u)) & 1u) ? -f.z : f.z;
-        v[3] = ((sw >> (sb + 3u)) & 1u) ? -f.w : f.w;
-        Wht128(v);
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float r = v[i] * kInvSqrt128;
-            r_v[it][i] = r;
-            local_max = fmaxf(local_max, fabsf(r));
+            for (int i = 0; i < 4; ++i) {
+                const float r = v[i] * kInvSqrt128;
+                r_v[it][i] = r;
+                local_max = fmaxf(local_max, fabsf(r));
+            }
         }
     }
 
@@ -449,19 +454,20 @@ extern "C" __global__ void __launch_bounds__(288) tf_ds_fitq_rot_quant_mid_f32(t
     const float amax = s_max[0];
     const float inv_s = 127.0f / amax;
     uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(
-        reinterpret_cast<int8_t*>(a.act_i8) + static_cast<uint64_t>(pos) * 2304ULL);
+        reinterpret_cast<int8_t*>(a.act_i8) + static_cast<uint64_t>(pos) * inter);
     int32_t local_sum = 0;
+    for (int it = 0; it < n_it; ++it) {
+        const uint32_t b = static_cast<uint32_t>(wave * n_it + it);
+        if (b < n_blocks) {
+            uint32_t packed = 0u;
 #pragma unroll
-    for (int it = 0; it < 2; ++it) {
-        const uint32_t b = static_cast<uint32_t>(wave * 2 + it);
-        uint32_t packed = 0u;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int q = max(-127, min(127, __float2int_rn(r_v[it][i] * inv_s)));
-            local_sum += q;
-            packed |= static_cast<uint32_t>(static_cast<uint8_t>(q)) << (8 * i);
+            for (int i = 0; i < 4; ++i) {
+                const int q = max(-127, min(127, __float2int_rn(r_v[it][i] * inv_s)));
+                local_sum += q;
+                packed |= static_cast<uint32_t>(static_cast<uint8_t>(q)) << (8 * i);
+            }
+            dst_u32[b * 32u + static_cast<uint32_t>(lane)] = packed;
         }
-        dst_u32[b * 32u + static_cast<uint32_t>(lane)] = packed;
     }
 
 #pragma unroll
@@ -481,9 +487,9 @@ extern "C" __global__ void __launch_bounds__(288) tf_ds_fitq_rot_quant_mid_f32(t
     }
 }
 
-/* 3. EP=2 Decode Routing & Compaction (max e_local <= 256).
- * Grid: (1, 1, 1), Block: 256. */
-extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_decode_route(tf_ds_fitq_moe_args a) {
+/* 3. Decode Routing & Compaction (max e_local <= 512: supports EP2=192 and TP2=384).
+ * Grid: (1, 1, 1), Block: 512. */
+extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_decode_route(tf_ds_fitq_moe_args a) {
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
@@ -495,15 +501,15 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_decode_route(tf_ds_
     uint2* groups = reinterpret_cast<uint2*>(a.groups);
     uint32_t* counters = reinterpret_cast<uint32_t*>(a.counters);
 
-    __shared__ uint32_t s_cnt[256];
-    __shared__ uint32_t s_off[256];
-    __shared__ uint32_t s_wave_c[8];
-    __shared__ uint32_t s_wave_g[8];
+    __shared__ uint32_t s_cnt[512];
+    __shared__ uint32_t s_off[512];
+    __shared__ uint32_t s_wave_c[16];
+    __shared__ uint32_t s_wave_g[16];
 
     s_cnt[tid] = 0u;
     __syncthreads();
 
-    for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 256u) {
+    for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 512u) {
         slot_to_pos[s] = -1;
         const uint32_t r = s / a.top_k;
         const uint32_t k = s - r * a.top_k;
@@ -534,10 +540,10 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_decode_route(tf_ds_
     __syncthreads();
 
     if (wave == 0) {
-        uint32_t wc = (lane < 8) ? s_wave_c[lane] : 0u;
-        uint32_t wg = (lane < 8) ? s_wave_g[lane] : 0u;
+        uint32_t wc = (lane < 16) ? s_wave_c[lane] : 0u;
+        uint32_t wg = (lane < 16) ? s_wave_g[lane] : 0u;
 #pragma unroll
-        for (int off = 1; off < 8; off <<= 1) {
+        for (int off = 1; off < 16; off <<= 1) {
             const uint32_t up_c = __shfl_up(wc, off, 32);
             const uint32_t up_g = __shfl_up(wg, off, 32);
             if (lane >= off) {
@@ -545,7 +551,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_decode_route(tf_ds_
                 wg += up_g;
             }
         }
-        if (lane < 8) {
+        if (lane < 16) {
             s_wave_c[lane] = wc;
             s_wave_g[lane] = wg;
         }
@@ -556,9 +562,9 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_decode_route(tf_ds_
     const uint32_t g_excl = ((wave > 0) ? s_wave_g[wave - 1] : 0u) + scan_g - ng;
     s_off[tid] = c_excl;
     s_cnt[tid] = 0u;
-    if (tid == 255) {
-        counters[0] = s_wave_g[7];
-        counters[1] = s_wave_c[7];
+    if (tid == 511) {
+        counters[0] = s_wave_g[15];
+        counters[1] = s_wave_c[15];
     }
 
     for (uint32_t k = 0; k < ng; ++k) {
@@ -568,7 +574,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_decode_route(tf_ds_
     }
     __syncthreads();
 
-    for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 256u) {
+    for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 512u) {
         const uint32_t r = s / a.top_k;
         const uint32_t k = s - r * a.top_k;
         const int32_t le = pick[r * a.pick_stride + k] - static_cast<int32_t>(a.expert_lo);
@@ -581,9 +587,9 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_decode_route(tf_ds_
     }
 }
 
-/* 4. EP=2 Prefill Routing, Bounds & 64-Row Tile Builder (max e_local <= 256).
- * Grid: (1, 1, 1), Block: 256. */
-extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_prefill_route(tf_ds_fitq_moe_args a) {
+/* 4. Prefill Routing, Bounds & 64-Row Tile Builder (max e_local <= 512: supports EP2=192 and TP2=384).
+ * Grid: (1, 1, 1), Block: 512. */
+extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_prefill_route(tf_ds_fitq_moe_args a) {
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
@@ -596,15 +602,15 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_prefill_route(tf_ds
     int32_t* bounds = reinterpret_cast<int32_t*>(a.bounds);
     uint32_t* counters = reinterpret_cast<uint32_t*>(a.counters);
 
-    __shared__ uint32_t s_cnt[256];
-    __shared__ uint32_t s_off[256];
-    __shared__ uint32_t s_wave_c[8];
-    __shared__ uint32_t s_wave_t[8];
+    __shared__ uint32_t s_cnt[512];
+    __shared__ uint32_t s_off[512];
+    __shared__ uint32_t s_wave_c[16];
+    __shared__ uint32_t s_wave_t[16];
 
     s_cnt[tid] = 0u;
     __syncthreads();
 
-    for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 256u) {
+    for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 512u) {
         slot_to_pos[s] = -1;
         const uint32_t r = s / a.top_k;
         const uint32_t k = s - r * a.top_k;
@@ -635,10 +641,10 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_prefill_route(tf_ds
     __syncthreads();
 
     if (wave == 0) {
-        uint32_t wc = (lane < 8) ? s_wave_c[lane] : 0u;
-        uint32_t wt = (lane < 8) ? s_wave_t[lane] : 0u;
+        uint32_t wc = (lane < 16) ? s_wave_c[lane] : 0u;
+        uint32_t wt = (lane < 16) ? s_wave_t[lane] : 0u;
 #pragma unroll
-        for (int off = 1; off < 8; off <<= 1) {
+        for (int off = 1; off < 16; off <<= 1) {
             const uint32_t up_c = __shfl_up(wc, off, 32);
             const uint32_t up_t = __shfl_up(wt, off, 32);
             if (lane >= off) {
@@ -646,7 +652,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_prefill_route(tf_ds
                 wt += up_t;
             }
         }
-        if (lane < 8) {
+        if (lane < 16) {
             s_wave_c[lane] = wc;
             s_wave_t[lane] = wt;
         }
@@ -660,11 +666,11 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_prefill_route(tf_ds
     if (static_cast<uint32_t>(tid) < a.e_local) {
         bounds[tid] = static_cast<int32_t>(c_excl);
     } else if (static_cast<uint32_t>(tid) == a.e_local) {
-        bounds[a.e_local] = static_cast<int32_t>(s_wave_c[7]);
+        bounds[a.e_local] = static_cast<int32_t>(s_wave_c[15]);
     }
-    if (tid == 255) {
-        counters[0] = s_wave_t[7];
-        counters[1] = s_wave_c[7];
+    if (tid == 511) {
+        counters[0] = s_wave_t[15];
+        counters[1] = s_wave_c[15];
     }
 
     for (uint32_t k = 0; k < nt; ++k) {
@@ -672,7 +678,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_prefill_route(tf_ds
     }
     __syncthreads();
 
-    for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 256u) {
+    for (uint32_t s = static_cast<uint32_t>(tid); s < total_slots; s += 512u) {
         const uint32_t r = s / a.top_k;
         const uint32_t k = s - r * a.top_k;
         const int32_t le = pick[r * a.pick_stride + k] - static_cast<int32_t>(a.expert_lo);

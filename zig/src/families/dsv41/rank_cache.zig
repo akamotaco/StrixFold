@@ -15,12 +15,13 @@ pub const DType = enum {
     i16,
     i32,
     i64,
+    i8,
     u8,
     f8e4m3,
 
     pub fn size(self: DType) usize {
         return switch (self) {
-            .u8, .f8e4m3 => 1,
+            .i8, .u8, .f8e4m3 => 1,
             .bf16, .f16, .i16 => 2,
             .f32, .i32 => 4,
             .i64 => 8,
@@ -28,7 +29,7 @@ pub const DType = enum {
     }
 
     pub fn parse(text: []const u8) ?DType {
-        const names = .{ .{ "bfloat16", .bf16 }, .{ "float16", .f16 }, .{ "float32", .f32 }, .{ "int16", .i16 }, .{ "int32", .i32 }, .{ "int64", .i64 }, .{ "uint8", .u8 }, .{ "float8_e4m3fn", .f8e4m3 } };
+        const names = .{ .{ "bfloat16", .bf16 }, .{ "float16", .f16 }, .{ "float32", .f32 }, .{ "int16", .i16 }, .{ "int32", .i32 }, .{ "int64", .i64 }, .{ "int8", .i8 }, .{ "uint8", .u8 }, .{ "float8_e4m3fn", .f8e4m3 } };
         inline for (names) |n| if (std.mem.eql(u8, text, n[0])) return n[1];
         return null;
     }
@@ -42,6 +43,7 @@ pub const DType = enum {
             .i16 => "int16",
             .i32 => "int32",
             .i64 => "int64",
+            .i8 => "int8",
             .u8 => "uint8",
             .f8e4m3 => "float8_e4m3fn",
         };

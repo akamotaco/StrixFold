@@ -15,12 +15,29 @@ const max_span = 4 << 30;
 /// The size of one direct read within such a stretch.
 const span_piece = 64 << 20;
 
+pub const FitqLinearKind = enum(u8) { t4 = 0, plain8 = 1 };
+
+/// A native FITQ linear projection (`t4` packed attention matrix or `plain8` LM head) run by fitq_linear.hip.
+pub const FitqLinear = struct {
+    kind: FitqLinearKind,
+    streams: u64, // t4 packed u32 tiles or plain8 pre-XORed signed int8 [N, K]
+    s_row: u64, // fp16 [N]
+    out_signs: u64, // u32[(N+31)/32] for t4; 0 for plain8
+    sign_in: u64, // u32[(K+31)/32]
+    rot_in: u32,
+    rot_out: u32,
+    unit: f32,
+    c_shift: f32,
+    stream_bytes: u64, // bytes in `streams` (for paced L2 prefetch)
+};
+
 /// An EXL3 linear in the strips layout: words int32 [N/128, K/16, 8, 8 * bits], fp16 suh [K] and svh [N].
 /// plan_n: the N its decode plan is made for, when not n: a 2D node's column part of a TP2 slice keeps that slice's
 /// plan (linear.py pinned plans), so its columns sum in the slice's K order.
 /// dense: a projection the checkpoint stores as a bf16 weight [N, K] (a fine-tuned pack's wo_b and shared
 /// w2; checkpoint.zig part "dense"): its rows on the device, words / suh / svh / k2 zero; dense.zig runs it.
-pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, dense: u64 = 0 };
+/// fitq: a native FITQ t4 or plain8 projection (checkpoint part "fitq_meta_i32"); fitq_linear.zig runs it.
+pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, dense: u64 = 0, fitq: ?FitqLinear = null };
 
 /// A block's shared expert run alone (its w2 dense, or EXL3 with an edit of its output: not in the grouped experts'
 /// table): gate and up EXL3 by output columns as the table's entries are split, down by input rows.
@@ -400,10 +417,11 @@ const Loader = struct {
         };
     }
 
-    /// linear(prefix, cols, rows): dense bf16 when the cache stores part "dense", else Exl3Linear in strips.
+    /// linear(prefix, cols, rows): dense bf16 when "dense", native FITQ when "fitq_meta_i32", else Exl3Linear in strips.
     fn linear(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
         var kb: [256]u8 = undefined;
         if (L.has(try plan.partKey(&kb, prefix, cols, rows, "dense"))) return L.dense(prefix, cols, rows);
+        if (L.has(try plan.partKey(&kb, prefix, cols, rows, "fitq_meta_i32"))) return L.fitqLinear(prefix, cols, rows);
         var nb: [256]u8 = undefined;
         const tr = try L.entry(try plan.partKey(&kb, prefix, cols, rows, "tr"));
         const t = try L.shape(try plan.partKey(&kb, prefix, cols, rows, "tr"));
@@ -446,6 +464,60 @@ const Loader = struct {
         };
         const ptr = try L.upload(try std.fmt.bufPrint(&nb, "{s}.dense", .{prefix}), try L.entry(key));
         return .{ .words = 0, .suh = 0, .svh = 0, .k = @intCast(nk[1]), .n = @intCast(nk[0]), .k2 = 0, .dense = ptr };
+    }
+
+    /// A native FITQ projection (`t4` packed or `plain8`): `prefix|cols|rows|fitq_*`.
+    fn fitqLinear(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
+        var kb: [256]u8 = undefined;
+        var nb: [256]u8 = undefined;
+        const mi_bytes = try L.entry(try plan.partKey(&kb, prefix, cols, rows, "fitq_meta_i32"));
+        if (mi_bytes.len != 20) return error.UnexpectedTensor;
+        const kind: FitqLinearKind = switch (std.mem.readInt(i32, mi_bytes[0..4], .little)) {
+            0 => .t4,
+            1 => .plain8,
+            else => return error.UnexpectedTensor,
+        };
+        const n: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[4..8], .little));
+        const k: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[8..12], .little));
+        const rot_in: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[12..16], .little));
+        const rot_out: u32 = @bitCast(std.mem.readInt(i32, mi_bytes[16..20], .little));
+        const mf_bytes = try L.entry(try plan.partKey(&kb, prefix, cols, rows, "fitq_meta_f32"));
+        if (mf_bytes.len != 8) return error.UnexpectedTensor;
+        const unit: f32 = @bitCast(std.mem.readInt(u32, mf_bytes[0..4], .little));
+        const c_shift: f32 = @bitCast(std.mem.readInt(u32, mf_bytes[4..8], .little));
+        const st_key = try plan.partKey(&kb, prefix, cols, rows, "fitq_streams");
+        const stream_bytes: u64 = @intCast(try L.src.size(st_key));
+        const streams = if (stream_bytes >= (64 << 20))
+            try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.fitq_streams", .{prefix}), st_key)
+        else
+            try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_streams", .{prefix}), try L.entry(st_key));
+        const s_row = try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_s_row", .{prefix}), try L.entry(try plan.partKey(&kb, prefix, cols, rows, "fitq_s_row")));
+        const sign_in = try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_sign_in", .{prefix}), try L.entry(try plan.partKey(&kb, prefix, cols, rows, "fitq_sign_in")));
+        const out_signs: u64 = if (kind == .t4)
+            try L.upload(try std.fmt.bufPrint(&nb, "{s}.fitq_out_signs", .{prefix}), try L.entry(try plan.partKey(&kb, prefix, cols, rows, "fitq_out_signs")))
+        else
+            0;
+        return .{
+            .words = 0,
+            .suh = 0,
+            .svh = 0,
+            .k = k,
+            .n = n,
+            .k2 = 0,
+            .dense = 0,
+            .fitq = .{
+                .kind = kind,
+                .streams = streams,
+                .s_row = s_row,
+                .out_signs = out_signs,
+                .sign_in = sign_in,
+                .rot_in = rot_in,
+                .rot_out = rot_out,
+                .unit = unit,
+                .c_shift = c_shift,
+                .stream_bytes = stream_bytes,
+            },
+        };
     }
 
     /// A trellis entry's [kt, nt, w16].
@@ -620,7 +692,7 @@ const Loader = struct {
                 try L.linear(wp, s.woBCols(c), s.range(gl * c.o_lora));
             // an edit applies to the EXL3 weights it was made from, never to a dense pack's
             lay.wo_b_edit = if (i < c.layers) try L.edit(i, .wo_b, c.hidden) else null;
-            if (lay.wo_b_edit != null and lay.wo_b.dense != 0) return error.EditOfDenseProjection;
+            if (lay.wo_b_edit != null and (lay.wo_b.dense != 0 or lay.wo_b.fitq != null)) return error.EditOfDenseProjection;
         }
         if (s.pair != null) {
             // the 2D column parts keep their TP2 slices' decode plans

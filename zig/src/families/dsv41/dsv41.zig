@@ -60,6 +60,8 @@ pub const tcp_wire = @import("tcp_wire.zig");
 pub const tcp_coll = @import("tcp_coll.zig");
 pub const blas = @import("blas.zig");
 pub const dense = @import("dense.zig");
+pub const fitq_experts = @import("fitq_experts.zig");
+pub const fitq_linear = @import("fitq_linear.zig");
 /// HIP builds only: the helpers from the AMD kit (a CUDA build never references it).
 pub const hip_load = @import("hip_load.zig");
 
@@ -115,6 +117,9 @@ test {
     refAll(coll);
     refAll(fan);
     refAll(blas);
+    refAll(dense);
+    refAll(fitq_experts);
+    refAll(fitq_linear);
     _ = @import("png_test.zig");
     _ = @import("picture_test.zig");
 }

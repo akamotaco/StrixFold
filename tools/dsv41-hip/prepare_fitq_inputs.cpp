@@ -1,7 +1,8 @@
 // prepare_fitq_inputs.cpp
 // Fast multithreaded offline builder converting a DeepSeek-V4.1 FITQ v1.0
 // container (model.fitq) into StrixFold per-rank cache files ("TFDSRK01")
-// for EP=2 routed FITQ t3 experts + TP2 dense BF16 non-expert weights.
+// for Pure TP=2 routed FITQ t3 experts + native FITQ t4 attention (wq_b, wo_a, wo_b)
+// + native plain8 head.weight + TP2 dense BF16 remaining weights.
 //
 // Usage:
 //   prepare_fitq_inputs --model /path/to/model.fitq --rank 0 --world 2 --out /path/to/rank0of2-fitq1214.bin
@@ -748,6 +749,80 @@ static void SelfTest(const FitqIndex& fx, unsigned threads) {
   std::cout << "SELF-TEST PASSED!\n";
 }
 
+static void WriteNativeFitqT4Slice(
+    const FitqIndex& fx, RankCacheWriter& w, const TensorRec& rec,
+    const std::string& key_prefix,
+    uint32_t r0, uint32_t r1, uint32_t c0, uint32_t c1) {
+  if (rec.kind != "packed" || rec.code != "t4") {
+    throw std::runtime_error("WriteNativeFitqT4Slice: expected packed t4 for " + key_prefix);
+  }
+  const uint32_t N = static_cast<uint32_t>(rec.shape.at(0));
+  const uint32_t K = static_cast<uint32_t>(rec.shape.at(1));
+  const uint32_t rn = r1 - r0;
+  const uint32_t cn = c1 - c0;
+  if (r0 % 128u != 0 || rn % 128u != 0 || c0 % 128u != 0 || cn % 128u != 0 ||
+      r1 > N || c1 > K || rec.rot_out != 128u) {
+    throw std::runtime_error("WriteNativeFitqT4Slice: unaligned slice for " + key_prefix);
+  }
+  const FitqCodeInfo* ci = CodeInfo(FitqCode::kT4);
+  const uint32_t nt_k_full = K / 16u;
+  const uint32_t nt_k_sub = cn / 16u;
+  const uint32_t ti0 = r0 / 16u;
+  const uint32_t ti_cnt = rn / 16u;
+  const uint32_t tj0 = c0 / 16u;
+  const uint64_t tile_bytes = static_cast<uint64_t>(ci->W) * 4ULL;  // 128 B
+  const uint64_t full_row_bytes = static_cast<uint64_t>(nt_k_full) * tile_bytes;
+  const uint64_t sub_row_bytes = static_cast<uint64_t>(nt_k_sub) * tile_bytes;
+
+  int32_t meta_i32[5] = {
+      0,  // kind = t4
+      static_cast<int32_t>(rn),
+      static_cast<int32_t>(cn),
+      static_cast<int32_t>(rec.rot_in),
+      static_cast<int32_t>(rec.rot_out),
+  };
+  float meta_f32[2] = {
+      static_cast<float>(rec.unit),
+      ci->CentreS8(),  // 28.5f
+  };
+  w.WriteEntry(key_prefix + "fitq_meta_i32", "int32", {5}, meta_i32, sizeof(meta_i32));
+  w.WriteEntry(key_prefix + "fitq_meta_f32", "float32", {2}, meta_f32, sizeof(meta_f32));
+
+  // Streams slice [ti0..ti0+ti_cnt) x [tj0..tj0+nt_k_sub)
+  const auto& st_sp = fx.Part(rec, "streams");
+  std::vector<uint8_t> streams(static_cast<size_t>(ti_cnt) * sub_row_bytes);
+  if (c0 == 0 && cn == K) {
+    PreadAll(fx.fd, streams.data(), streams.size(), st_sp.offset + static_cast<uint64_t>(ti0) * full_row_bytes);
+  } else {
+    std::vector<uint8_t> full_rows(static_cast<size_t>(ti_cnt) * full_row_bytes);
+    PreadAll(fx.fd, full_rows.data(), full_rows.size(), st_sp.offset + static_cast<uint64_t>(ti0) * full_row_bytes);
+    for (uint32_t lti = 0; lti < ti_cnt; ++lti) {
+      std::memcpy(streams.data() + static_cast<size_t>(lti) * sub_row_bytes,
+                  full_rows.data() + static_cast<size_t>(lti) * full_row_bytes + static_cast<size_t>(tj0) * tile_bytes,
+                  sub_row_bytes);
+    }
+  }
+  w.WriteEntry(key_prefix + "fitq_streams", "uint8", {streams.size()}, streams.data(), streams.size());
+
+  // s_row [r0..r1) fp16
+  const auto& sr_sp = fx.Part(rec, "s_row");
+  std::vector<uint8_t> s_row(static_cast<size_t>(rn) * 2ULL);
+  PreadAll(fx.fd, s_row.data(), s_row.size(), sr_sp.offset + static_cast<uint64_t>(r0) * 2ULL);
+  w.WriteEntry(key_prefix + "fitq_s_row", "float16", {rn}, s_row.data(), s_row.size());
+
+  // out_signs bits [r0/8 .. r1/8)
+  const auto& os_sp = fx.Part(rec, "out_signs");
+  std::vector<uint8_t> out_signs(rn / 8u);
+  PreadAll(fx.fd, out_signs.data(), out_signs.size(), os_sp.offset + static_cast<uint64_t>(r0 / 8u));
+  w.WriteEntry(key_prefix + "fitq_out_signs", "uint8", {out_signs.size()}, out_signs.data(), out_signs.size());
+
+  // sign_in bits [c0/8 .. c1/8)
+  const auto& si_sp = fx.Part(fx.Get(rec.sign_in), "bits");
+  std::vector<uint8_t> sign_in(cn / 8u);
+  PreadAll(fx.fd, sign_in.data(), sign_in.size(), si_sp.offset + static_cast<uint64_t>(c0 / 8u));
+  w.WriteEntry(key_prefix + "fitq_sign_in", "uint8", {sign_in.size()}, sign_in.data(), sign_in.size());
+}
+
 static bool InList(int v, std::initializer_list<int> xs) {
   for (int x : xs) if (x == v) return true;
   return false;
@@ -783,10 +858,12 @@ static void BuildRankCache(const FitqIndex& fx, uint32_t rank, uint32_t world,
   const uint32_t sh1 = (rank + 1) * (kInter / world);
   const uint32_t eng_k0 = rank * 3072;
   const uint32_t eng_k1 = (rank + 1) * 3072;
-  const uint32_t exp_lo = rank * (kExperts / world);
-  const uint32_t exp_local = kExperts / world;
+  // Pure TP=2 MoE: every rank holds all 384 experts with half intermediate width (1152 = 9 x 128)
+  const uint32_t exp_lo = 0;
+  const uint32_t exp_local = kExperts;
+  const uint32_t inter_local = kInter / world;
 
-  std::cout << "Building rank " << rank << " of " << world << " -> " << out_path
+  std::cout << "Building rank " << rank << " of " << world << " (TP=2 MoE + native t4/plain8) -> " << out_path
             << " (" << threads << " threads)\n" << std::flush;
 
   // 1. embed.weight|None (int8row -> BF16)
@@ -804,13 +881,46 @@ static void BuildRankCache(const FitqIndex& fx, uint32_t rank, uint32_t world,
     w.WriteEntry("norm.weight|None", "bfloat16", {kHidden}, raw.data(), raw.size());
   }
 
-  // 3. head|(vr0, vr1)|None|dense (plain8 -> BF16)
+  // 3. head|(vr0, vr1)|None|fitq_* (native plain8, pre-XORed signed int8, zero A8 error!)
   {
     const auto& rec = fx.Get("head.weight");
-    auto bf = DecodePlain8ToBf16(fx, rec, vr0, vr1, threads);
-    std::string key = "head|" + TupleStr(vr0, vr1) + "|None|dense";
-    w.WriteEntry(key, "bfloat16", {vr1 - vr0, kHidden}, bf.data(), bf.size() * 2ULL);
-    std::cout << "  [head.weight] done\n" << std::flush;
+    if (rec.kind != "plain8" || rec.rot_in != 1024u || rec.rot_out != 1u) {
+      throw std::runtime_error("unexpected head.weight format (expected plain8 rot_in=1024 rot_out=1)");
+    }
+    const uint32_t rn = vr1 - vr0;
+    const std::string kp = "head|" + TupleStr(vr0, vr1) + "|None|";
+    int32_t meta_i32[5] = {1 /* plain8 */, static_cast<int32_t>(rn), static_cast<int32_t>(kHidden), 1024, 1};
+    float meta_f32[2] = {1.0f, 0.0f};
+    w.WriteEntry(kp + "fitq_meta_i32", "int32", {5}, meta_i32, sizeof(meta_i32));
+    w.WriteEntry(kp + "fitq_meta_f32", "float32", {2}, meta_f32, sizeof(meta_f32));
+
+    const auto& sr_sp = fx.Part(rec, "s_row");
+    std::vector<uint8_t> sr(static_cast<size_t>(rn) * 2ULL);
+    PreadAll(fx.fd, sr.data(), sr.size(), sr_sp.offset + static_cast<uint64_t>(vr0) * 2ULL);
+    w.WriteEntry(kp + "fitq_s_row", "float16", {rn}, sr.data(), sr.size());
+
+    const auto& si_sp = fx.Part(fx.Get(rec.sign_in), "bits");
+    std::vector<uint8_t> si(kHidden / 8u);
+    PreadAll(fx.fd, si.data(), si.size(), si_sp.offset);
+    w.WriteEntry(kp + "fitq_sign_in", "uint8", {si.size()}, si.data(), si.size());
+
+    const auto& u8_sp = fx.Part(rec, "u8");
+    const uint64_t total_bytes = static_cast<uint64_t>(rn) * kHidden;
+    w.BeginStreamedEntry(kp + "fitq_streams", "int8", {rn, kHidden}, total_bytes);
+    std::vector<uint8_t> buf(64ULL << 20);
+    uint64_t done = 0;
+    while (done < total_bytes) {
+      const size_t chunk = static_cast<size_t>(std::min<uint64_t>(buf.size(), total_bytes - done));
+      PreadAll(fx.fd, buf.data(), chunk, u8_sp.offset + static_cast<uint64_t>(vr0) * kHidden + done);
+      // Pre-XOR 0x80 so u8 [0..255] - 128 becomes signed int8 [-128..127] directly
+      uint64_t* p64 = reinterpret_cast<uint64_t*>(buf.data());
+      const size_t n64 = chunk / 8;
+      for (size_t k = 0; k < n64; ++k) p64[k] ^= 0x8080808080808080ULL;
+      for (size_t k = n64 * 8; k < chunk; ++k) buf[k] ^= 0x80u;
+      w.AppendStreamed(buf.data(), chunk);
+      done += chunk;
+    }
+    std::cout << "  [head.weight] native plain8 done (" << (total_bytes / (1024.0 * 1024.0)) << " MiB)\n" << std::flush;
   }
 
   // Reusable streaming buffer for raw FITQ expert copy (64 MiB)
@@ -862,12 +972,10 @@ static void BuildRankCache(const FitqIndex& fx, uint32_t rank, uint32_t world,
       w.WriteEntry(p + ".attn.q_norm.weight|None", "bfloat16", rec.shape, raw.data(), raw.size());
     }
 
-    // attn.wq_b (packed t4 -> dense BF16 slice rows [qb0, qb1))
+    // attn.wq_b (native FITQ t4 slice rows [qb0, qb1))
     {
       const auto& rec = fx.Get(p + ".attn.wq_b.weight");
-      auto bf = DecodePackedToBf16(fx, rec, qb0, qb1, 0, kQLora, threads);
-      w.WriteEntry(p + ".attn.wq_b|" + TupleStr(qb0, qb1) + "|None|dense",
-                   "bfloat16", {qb1 - qb0, kQLora}, bf.data(), bf.size() * 2ULL);
+      WriteNativeFitqT4Slice(fx, w, rec, p + ".attn.wq_b|" + TupleStr(qb0, qb1) + "|None|", qb0, qb1, 0, kQLora);
     }
 
     // attn.wkv (exact F32 -> dense BF16)
@@ -891,26 +999,22 @@ static void BuildRankCache(const FitqIndex& fx, uint32_t rank, uint32_t world,
       w.WriteEntry(p + ".attn.attn_sink|torch.float32", "float32", rec.shape, raw.data(), raw.size());
     }
 
-    // attn.wo_a.slice.{g} (packed t4 [8192, 4096] -> 4 slices of [1024, 4096] BF16)
+    // attn.wo_a.slice.{g} (native FITQ t4 [8192, 4096] -> 4 slices of [1024, 4096])
     {
       const auto& rec = fx.Get(p + ".attn.wo_a.weight");
-      const uint32_t r0 = g0 * kOLora;
-      const uint32_t r1 = (g0 + g_cnt) * kOLora;
-      auto bf = DecodePackedToBf16(fx, rec, r0, r1, 0, 4096, threads);
-      const size_t slice_elems = static_cast<size_t>(kOLora) * 4096;
       for (uint32_t g = 0; g < g_cnt; ++g) {
-        std::string key = p + ".attn.wo_a.slice." + std::to_string(g0 + g) + "|None|None|dense";
-        w.WriteEntry(key, "bfloat16", {kOLora, 4096},
-                     bf.data() + static_cast<size_t>(g) * slice_elems, slice_elems * 2ULL);
+        const uint32_t sr0 = (g0 + g) * kOLora;
+        const uint32_t sr1 = sr0 + kOLora;
+        const std::string kp = p + ".attn.wo_a.slice." + std::to_string(g0 + g) + "|None|None|";
+        WriteNativeFitqT4Slice(fx, w, rec, kp, sr0, sr1, 0, 4096);
       }
     }
 
-    // attn.wo_b (packed t4 [5120, 8192] -> dense BF16 cols [wob_k0, wob_k1))
+    // attn.wo_b (native FITQ t4 [5120, 8192] -> cols [wob_k0, wob_k1))
     {
       const auto& rec = fx.Get(p + ".attn.wo_b.weight");
-      auto bf = DecodePackedToBf16(fx, rec, 0, kHidden, wob_k0, wob_k1, threads);
-      w.WriteEntry(p + ".attn.wo_b|None|" + TupleStr(wob_k0, wob_k1) + "|dense",
-                   "bfloat16", {kHidden, wob_k1 - wob_k0}, bf.data(), bf.size() * 2ULL);
+      WriteNativeFitqT4Slice(fx, w, rec, p + ".attn.wo_b|None|" + TupleStr(wob_k0, wob_k1) + "|",
+                             0, kHidden, wob_k0, wob_k1);
     }
 
     // kv_sources: layers 2, 8, 14, 20
@@ -969,19 +1073,19 @@ static void BuildRankCache(const FitqIndex& fx, uint32_t rank, uint32_t world,
       w.WriteEntry(p + ".ffn.gate.bias|torch.float32", "float32", gb.shape, raw.data(), raw.size());
     }
 
-    // FITQ EP=2 local routed experts [exp_lo .. exp_lo + exp_local)
+    // FITQ Pure TP=2 routed experts: all 384 experts, inter_local = 1152 (rank slice [rank*1152..(rank+1)*1152))
     {
-      const auto& gu0 = fx.Get(p + ".ffn.experts." + std::to_string(exp_lo) + ".gate_up");
-      const auto& dn0 = fx.Get(p + ".ffn.experts." + std::to_string(exp_lo) + ".down");
+      const auto& gu0 = fx.Get(p + ".ffn.experts.0.gate_up");
+      const auto& dn0 = fx.Get(p + ".ffn.experts.0.down");
       if (gu0.code != "t3" || dn0.code != "t3") {
         throw std::runtime_error("unexpected non-t3 expert in layer " + std::to_string(i));
       }
       const FitqCodeInfo* ci = CodeInfo(FitqCode::kT3);
       int32_t meta_i32[4] = {
-          static_cast<int32_t>(exp_lo),
-          static_cast<int32_t>(exp_local),
-          static_cast<int32_t>(kHidden),
-          static_cast<int32_t>(kInter),
+          static_cast<int32_t>(exp_lo),       // 0
+          static_cast<int32_t>(exp_local),    // 384
+          static_cast<int32_t>(kHidden),      // 5120
+          static_cast<int32_t>(inter_local),  // 1152
       };
       float meta_f32[3] = {
           static_cast<float>(gu0.unit),
@@ -991,23 +1095,31 @@ static void BuildRankCache(const FitqIndex& fx, uint32_t rank, uint32_t world,
       w.WriteEntry(p + ".ffn.fitq.meta_i32|None", "int32", {4}, meta_i32, sizeof(meta_i32));
       w.WriteEntry(p + ".ffn.fitq.meta_f32|None", "float32", {3}, meta_f32, sizeof(meta_f32));
 
-      // Shared gate_up sign_in
+      // Shared gate_up sign_in (replicated: K = 5120 -> 640 B)
       const auto& gsi_rec = fx.Get("L" + std::to_string(i) + ".in.ffn.experts.gate_up");
       auto gsi = fx.ReadPart(gsi_rec, "bits");
       if (gsi.size() != 640) throw std::runtime_error("bad gu_sign_in size");
       w.WriteEntry(p + ".ffn.fitq.gu_sign_in|None", "uint8", {640}, gsi.data(), gsi.size());
 
-      // Stacked gu_s_row [192, 4608] f16, gu_out_signs [192, 576] u8
-      std::vector<uint8_t> gu_s_row(static_cast<size_t>(exp_local) * 4608 * 2);
-      std::vector<uint8_t> gu_out_signs(static_cast<size_t>(exp_local) * 576);
-      std::vector<uint8_t> dn_sign_in(static_cast<size_t>(exp_local) * 288);
-      std::vector<uint8_t> dn_s_row(static_cast<size_t>(exp_local) * 5120 * 2);
-      std::vector<uint8_t> dn_out_signs(static_cast<size_t>(exp_local) * 640);
+      // Stacked TP=2 metadata across all 384 experts
+      const uint32_t gu_half_rows = inter_local;           // 1152
+      const uint32_t gu_half_sign_b = inter_local / 8u;    // 144
+      std::vector<uint8_t> gu_s_row(static_cast<size_t>(exp_local) * (2u * gu_half_rows) * 2u);
+      std::vector<uint8_t> gu_out_signs(static_cast<size_t>(exp_local) * (2u * gu_half_sign_b));
+      std::vector<uint8_t> dn_sign_in(static_cast<size_t>(exp_local) * gu_half_sign_b);
+      std::vector<uint8_t> dn_s_row(static_cast<size_t>(exp_local) * 5120u * 2u);
+      std::vector<uint8_t> dn_out_signs(static_cast<size_t>(exp_local) * 640u);
       std::vector<PartSpan> gu_st_spans(exp_local);
       std::vector<PartSpan> dn_st_spans(exp_local);
 
-      constexpr uint64_t kGuStreamBytes = 8847360ULL;
-      constexpr uint64_t kDnStreamBytes = 4423680ULL;
+      constexpr uint64_t kGuFullBytes = 8847360ULL;    // 288 tile-rows * 320 * 96
+      constexpr uint64_t kGuHalfPartBytes = 2211840ULL;  // 72 tile-rows * 320 * 96 (either gate half or up half)
+      constexpr uint64_t kGuLocalBytes = 4423680ULL;   // gate half + up half = 144 tile-rows * 320 * 96
+      constexpr uint64_t kDnFullBytes = 4423680ULL;    // 320 tile-rows * 144 * 96
+      constexpr uint64_t kDnLocalBytes = 2211840ULL;   // 320 tile-rows * 72 * 96
+
+      const uint64_t gu_gate_off = static_cast<uint64_t>(rank) * kGuHalfPartBytes;
+      const uint64_t gu_up_off = 2ULL * kGuHalfPartBytes + static_cast<uint64_t>(rank) * kGuHalfPartBytes;
 
       for (uint32_t le = 0; le < exp_local; ++le) {
         const uint32_t e = exp_lo + le;
@@ -1019,38 +1131,67 @@ static void BuildRankCache(const FitqIndex& fx, uint32_t rank, uint32_t world,
         const auto& gsr = fx.Part(gu, "s_row");
         const auto& gos = fx.Part(gu, "out_signs");
         const auto& gst = fx.Part(gu, "streams");
-        if (gsr.nbytes != 4608 * 2 || gos.nbytes != 576 || gst.nbytes != kGuStreamBytes) {
+        if (gsr.nbytes != 4608 * 2 || gos.nbytes != 576 || gst.nbytes != kGuFullBytes) {
           throw std::runtime_error("unexpected gu part size");
         }
-        PreadAll(fx.fd, gu_s_row.data() + static_cast<size_t>(le) * 4608 * 2, gsr.nbytes, gsr.offset);
-        PreadAll(fx.fd, gu_out_signs.data() + static_cast<size_t>(le) * 576, gos.nbytes, gos.offset);
+        // gate_up s_row: [rank*1152..(rank+1)*1152) then [2304+rank*1152..2304+(rank+1)*1152)
+        uint8_t* gsr_dst = gu_s_row.data() + static_cast<size_t>(le) * (2u * gu_half_rows) * 2u;
+        PreadAll(fx.fd, gsr_dst, gu_half_rows * 2u, gsr.offset + static_cast<uint64_t>(rank) * gu_half_rows * 2u);
+        PreadAll(fx.fd, gsr_dst + gu_half_rows * 2u, gu_half_rows * 2u,
+                 gsr.offset + (2304ULL + static_cast<uint64_t>(rank) * gu_half_rows) * 2u);
+
+        // gate_up out_signs: [rank*144..(rank+1)*144) then [288+rank*144..288+(rank+1)*144)
+        uint8_t* gos_dst = gu_out_signs.data() + static_cast<size_t>(le) * (2u * gu_half_sign_b);
+        PreadAll(fx.fd, gos_dst, gu_half_sign_b, gos.offset + static_cast<uint64_t>(rank) * gu_half_sign_b);
+        PreadAll(fx.fd, gos_dst + gu_half_sign_b, gu_half_sign_b,
+                 gos.offset + 288ULL + static_cast<uint64_t>(rank) * gu_half_sign_b);
         gu_st_spans[le] = gst;
 
         const auto& dsi = fx.Part(fx.Get("L" + std::to_string(i) + ".in.ffn.experts." + std::to_string(e) + ".down"), "bits");
         const auto& dsr = fx.Part(dn, "s_row");
         const auto& dos = fx.Part(dn, "out_signs");
         const auto& dst = fx.Part(dn, "streams");
-        if (dsi.nbytes != 288 || dsr.nbytes != 5120 * 2 || dos.nbytes != 640 || dst.nbytes != kDnStreamBytes) {
+        if (dsi.nbytes != 288 || dsr.nbytes != 5120 * 2 || dos.nbytes != 640 || dst.nbytes != kDnFullBytes) {
           throw std::runtime_error("unexpected down part size");
         }
-        PreadAll(fx.fd, dn_sign_in.data() + static_cast<size_t>(le) * 288, dsi.nbytes, dsi.offset);
-        PreadAll(fx.fd, dn_s_row.data() + static_cast<size_t>(le) * 5120 * 2, dsr.nbytes, dsr.offset);
-        PreadAll(fx.fd, dn_out_signs.data() + static_cast<size_t>(le) * 640, dos.nbytes, dos.offset);
+        // down sign_in: [rank*144..(rank+1)*144)
+        PreadAll(fx.fd, dn_sign_in.data() + static_cast<size_t>(le) * gu_half_sign_b,
+                 gu_half_sign_b, dsi.offset + static_cast<uint64_t>(rank) * gu_half_sign_b);
+        // down s_row & out_signs: replicated (output dim 5120)
+        PreadAll(fx.fd, dn_s_row.data() + static_cast<size_t>(le) * 5120u * 2u, dsr.nbytes, dsr.offset);
+        PreadAll(fx.fd, dn_out_signs.data() + static_cast<size_t>(le) * 640u, dos.nbytes, dos.offset);
         dn_st_spans[le] = dst;
       }
 
-      w.WriteEntry(p + ".ffn.fitq.gu_s_row|None", "float16", {exp_local, 4608}, gu_s_row.data(), gu_s_row.size());
-      w.WriteEntry(p + ".ffn.fitq.gu_out_signs|None", "uint8", {exp_local, 576}, gu_out_signs.data(), gu_out_signs.size());
-      w.BeginStreamedEntry(p + ".ffn.fitq.gu_streams|None", "uint8", {exp_local, kGuStreamBytes},
-                           static_cast<uint64_t>(exp_local) * kGuStreamBytes);
-      for (uint32_t le = 0; le < exp_local; ++le) stream_copy(gu_st_spans[le].offset, gu_st_spans[le].nbytes);
+      w.WriteEntry(p + ".ffn.fitq.gu_s_row|None", "float16", {exp_local, 2u * gu_half_rows}, gu_s_row.data(), gu_s_row.size());
+      w.WriteEntry(p + ".ffn.fitq.gu_out_signs|None", "uint8", {exp_local, 2u * gu_half_sign_b}, gu_out_signs.data(), gu_out_signs.size());
+      w.BeginStreamedEntry(p + ".ffn.fitq.gu_streams|None", "uint8", {exp_local, kGuLocalBytes},
+                           static_cast<uint64_t>(exp_local) * kGuLocalBytes);
+      for (uint32_t le = 0; le < exp_local; ++le) {
+        stream_copy(gu_st_spans[le].offset + gu_gate_off, kGuHalfPartBytes);
+        stream_copy(gu_st_spans[le].offset + gu_up_off, kGuHalfPartBytes);
+      }
 
-      w.WriteEntry(p + ".ffn.fitq.down_sign_in|None", "uint8", {exp_local, 288}, dn_sign_in.data(), dn_sign_in.size());
+      w.WriteEntry(p + ".ffn.fitq.down_sign_in|None", "uint8", {exp_local, gu_half_sign_b}, dn_sign_in.data(), dn_sign_in.size());
       w.WriteEntry(p + ".ffn.fitq.down_s_row|None", "float16", {exp_local, 5120}, dn_s_row.data(), dn_s_row.size());
       w.WriteEntry(p + ".ffn.fitq.down_out_signs|None", "uint8", {exp_local, 640}, dn_out_signs.data(), dn_out_signs.size());
-      w.BeginStreamedEntry(p + ".ffn.fitq.down_streams|None", "uint8", {exp_local, kDnStreamBytes},
-                           static_cast<uint64_t>(exp_local) * kDnStreamBytes);
-      for (uint32_t le = 0; le < exp_local; ++le) stream_copy(dn_st_spans[le].offset, dn_st_spans[le].nbytes);
+      w.BeginStreamedEntry(p + ".ffn.fitq.down_streams|None", "uint8", {exp_local, kDnLocalBytes},
+                           static_cast<uint64_t>(exp_local) * kDnLocalBytes);
+      // Extract down K-slice [rank*72..(rank+1)*72) for each tile-row ti=0..319
+      std::vector<uint8_t> dn_full(kDnFullBytes);
+      std::vector<uint8_t> dn_slice(kDnLocalBytes);
+      constexpr uint64_t kDnRowFull = 144ULL * 96ULL;  // 13824 B
+      constexpr uint64_t kDnRowHalf = 72ULL * 96ULL;   // 6912 B
+      const uint64_t dn_col_off = static_cast<uint64_t>(rank) * kDnRowHalf;
+      for (uint32_t le = 0; le < exp_local; ++le) {
+        PreadAll(fx.fd, dn_full.data(), kDnFullBytes, dn_st_spans[le].offset);
+        for (uint32_t ti = 0; ti < 320u; ++ti) {
+          std::memcpy(dn_slice.data() + static_cast<size_t>(ti) * kDnRowHalf,
+                      dn_full.data() + static_cast<size_t>(ti) * kDnRowFull + dn_col_off,
+                      kDnRowHalf);
+        }
+        w.AppendStreamed(dn_slice.data(), kDnLocalBytes);
+      }
     }
 
     // Shared expert (exact F32 -> dense BF16 TP2 split)

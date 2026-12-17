@@ -24,6 +24,7 @@ const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const dense = @import("dense.zig");
 const fitq_experts = @import("fitq_experts.zig");
+const fitq_linear = @import("fitq_linear.zig");
 const round2d = @import("round2d.zig");
 const exl3_experts2d = @import("exl3_experts2d.zig");
 const engram = @import("engram.zig");
@@ -379,7 +380,7 @@ pub const Round = struct {
         // wo_a_rot's suh: the slices' suh one after another (torch.cat's bytes); unused when wo_a is dense
         rd.wo_suh = try gpa.alloc(u64, w.layers.len);
         for (w.layers, 0..) |lay, li| {
-            if (lay.wo_a[0].dense != 0) {
+            if (lay.wo_a[0].dense != 0 or lay.wo_a[0].fitq != null) {
                 rd.wo_suh[li] = 0;
                 continue;
             }
@@ -630,17 +631,30 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const nb: usize = if (ratio != 0) rd.bucket / ratio else 0;
     const idx_all = has_idx and li != c.candidate_source and nb <= c.index_topk;
     const need_iq = has_idx and !idx_all;
-    // q_proj with kv (rot_q): when wq_b is dense, run plain rmsnorm + kv_norm_rope + dense GEMV + ropeHeads;
+    // q_proj with kv (rot_q): when wq_b is dense or FITQ t4, run plain rmsnorm + kv_norm_rope + linear + ropeHeads;
     // when EXL3, qKvNorm writes wq_b's rotated rows and the window KV in one launch and wq_b's epilogue applies RoPE.
-    if (lay.wq_b.dense != 0) {
-        const dk = e.dk orelse return error.NoDenseKernels;
+    if (lay.wq_b.dense != 0 or lay.wq_b.fitq != null) {
         try tri_basic.rmsnorm(t, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
         try tri_norm.kvNormRope(t, rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), c.eps, true, rd_dim, rd.kout, R, hd);
-        try dense.gemvBf16(dk, e.s, lay.wq_b, rd.qr, lay.wq_a.n, rd.q, lay.wq_b.n, R);
+        if (lay.wq_b.fitq != null) {
+            const fql = e.fql orelse return error.NoFitqLinearKernels;
+            const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+            try fitq_linear.linear(fql, e.s, lay.wq_b, fsc, rd.qr, lay.wq_a.n, rd.q, lay.wq_b.n, R, true, false);
+        } else {
+            const dk = e.dk orelse return error.NoDenseKernels;
+            try dense.gemvBf16(dk, e.s, lay.wq_b, rd.qr, lay.wq_a.n, rd.q, lay.wq_b.n, R);
+        }
         try tri_norm.ropeHeads(t, rd.q, rope.cos, rope.sin, pos, rd_dim, false, R, hl, hd);
         if (need_iq) {
             const iqb = lay.idx_wq_b.?;
-            try dense.gemvBf16(dk, e.s, iqb, rd.qr, lay.wq_a.n, rd.iq, iqb.n, R);
+            if (iqb.fitq != null) {
+                const fql = e.fql orelse return error.NoFitqLinearKernels;
+                const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+                try fitq_linear.linear(fql, e.s, iqb, fsc, rd.qr, lay.wq_a.n, rd.iq, iqb.n, R, true, false);
+            } else {
+                const dk = e.dk orelse return error.NoDenseKernels;
+                try dense.gemvBf16(dk, e.s, iqb, rd.qr, lay.wq_a.n, rd.iq, iqb.n, R);
+            }
         }
     } else {
         var rot: [2]tri_norm.Rot = undefined;
@@ -769,9 +783,11 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
     }
     try rd.mark(e, .a_idx);
-    // rot_attn: EXL3 wo_a folds inverse RoPE + input rotation into the merge; dense wo_a merges directly then applies ropeHeads.
+    // rot_attn: EXL3 wo_a folds inverse RoPE + input rotation into the merge; dense/FITQ wo_a merges directly then applies ropeHeads.
     const gk = lay.wo_a[0].k;
+    const fitq_wo_a = lay.wo_a[0].fitq != null;
     const dense_wo_a = lay.wo_a[0].dense != 0;
+    const plain_wo_a = dense_wo_a or fitq_wo_a;
     try tri_attn.sparseAttn(t, .{
         .q = rd.q,
         .out = rd.o,
@@ -792,15 +808,21 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         .wbase = rd.g(.wbase),
         .cbase = cbase,
         .ring_rows = ring_rows,
-        .rot = if (dense_wo_a) null else .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
+        .rot = if (plain_wo_a) null else .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
         .parts = .{ .pm = rd.pm_, .pl = rd.pl_, .po = rd.po_ },
     });
-    if (dense_wo_a) try tri_norm.ropeHeads(t, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
+    if (plain_wo_a) try tri_norm.ropeHeads(t, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
     try rd.mark(e, .a_core);
     const uw = lay.groups * lay.wo_a[0].n;
+    const fitq_wo_b = lay.wo_b.fitq != null;
     const dense_wo_b = lay.wo_b.dense != 0;
-    if ((dense_wo_b or dense_wo_a or lay.wo_b_edit != null) and two2d(e) != null) return error.NotPortedYet;
-    if (dense_wo_a) {
+    const plain_wo_b = dense_wo_b or fitq_wo_b;
+    if ((plain_wo_b or plain_wo_a or lay.wo_b_edit != null) and two2d(e) != null) return error.NotPortedYet;
+    if (fitq_wo_a) {
+        const fql = e.fql orelse return error.NoFitqLinearKernels;
+        const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+        try fitq_linear.woa(fql, e.s, lay.wo_a[0..lay.groups], fsc, rd.o, hl * hd, rd.u, uw, R);
+    } else if (dense_wo_a) {
         const dk = e.dk orelse return error.NoDenseKernels;
         if (lay.groups <= 4 and dk.woa_bf16 != null) {
             try dense.woaBf16(dk, e.s, lay.wo_a[0..lay.groups], rd.o, hl * hd, rd.u, uw, R);
@@ -815,9 +837,9 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         var calls: [exl3_linear.gmax]exl3_linear.Call = undefined;
         var col: usize = 0;
         var off: usize = 0;
-        // a dense wo_b (weights.Linear.dense) reads u as it is: wo_a's epilogue rotates no rows for it
+        // a dense/FITQ wo_b reads u as it is: wo_a's epilogue rotates no rows for it
         for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-            const rot: ?exl3_linear.RotOut = if (two2d(e)) |tw| round2d.woRot(tw, lay, col) else if (dense_wo_b) null else .{ .suh = lay.wo_b.suh, .xh = rd.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) };
+            const rot: ?exl3_linear.RotOut = if (two2d(e)) |tw| round2d.woRot(tw, lay, col) else if (plain_wo_b) null else .{ .suh = lay.wo_b.suh, .xh = rd.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) };
             calls[gi] = .{ .layer = wo, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xhwo + off * 2, .y = rd.u + col * 2, .ldy = @intCast(uw), .y_dtype = .bf16, .counters = 0, .rot = rot };
             col += wo.n;
             off += R * wo.k;
@@ -827,7 +849,11 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     try rd.mark(e, .a_woa);
     if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
     try rd.mark(e, .a_x);
-    if (dense_wo_b) {
+    if (fitq_wo_b) {
+        const fql = e.fql orelse return error.NoFitqLinearKernels;
+        const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+        try fitq_linear.linear(fql, e.s, lay.wo_b, fsc, rd.u, uw, rd.attnOut(e), c.hidden, R, false, false);
+    } else if (dense_wo_b) {
         try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
     } else {
         var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.attnOut(e), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
@@ -887,8 +913,9 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget);
 }
 
-/// An EXL3 linear's words: their first byte and length (k * n values of k2 / 2 bits); a dense one's bf16 weight.
+/// An EXL3 linear's words, a dense BF16 weight, or a FITQ native stream buffer (first byte and length).
 fn linearBytes(l: weights.Linear) [2]u64 {
+    if (l.fitq) |fl| return .{ fl.streams, fl.stream_bytes };
     if (l.dense != 0) return .{ l.dense, @as(u64, l.k) * l.n * 2 };
     return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };
 }
