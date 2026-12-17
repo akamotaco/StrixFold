@@ -363,7 +363,22 @@ pub const Model = struct {
             try edits.?.check(c.layers, c.hidden);
             m.edit_id = try a.dupe(u8, edits.?.sha256[0..16]);
         };
-        m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, if (edits) |*x| x else null);
+        // TF_DS_WEIGHT_OVERRIDE: sidecar TFDSRK01 file overriding individual tensors or sparse expert slices in-place on GPU
+        var ov_file: ?std.Io.File = null;
+        defer if (ov_file) |*f| f.close(io);
+        var ov_ix: ?rank_cache.Index = null;
+        defer if (ov_ix) |*ix| ix.deinit();
+        if (std.c.getenv("TF_DS_WEIGHT_OVERRIDE")) |v| if (std.mem.span(v).len > 0) {
+            const ov_path = std.mem.span(v);
+            ov_file = try std.Io.Dir.cwd().openFile(io, ov_path, .{});
+            ov_ix = try rank_cache.openFile(gpa, io, ov_file.?);
+            std.log.info("dsv41: rank {d} opened weight override {s} ({d} entries)", .{ o.rank, ov_path, ov_ix.?.entries.count() });
+        };
+        const ov_cache: ?weights.OverrideCache = if (ov_file != null and ov_ix != null)
+            .{ .file = ov_file.?, .index = &ov_ix.?, .io = io }
+        else
+            null;
+        m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io, .override = ov_cache } }, c.*, sp, o.drafts, if (edits) |*x| x else null);
         errdefer m.w.deinit();
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
         if (gpu.backend == .hip) {

@@ -30,6 +30,8 @@ serve_load() {
   [ -n "$VISION_DIR" ] && eval "VISION_DIR=\"$VISION_DIR\""
   EDIT=${EDIT:-} EDIT_SHA256=${EDIT_SHA256:-}
   [ -n "$EDIT" ] && eval "EDIT=\"$EDIT\""
+  WEIGHT_OVERRIDE=${WEIGHT_OVERRIDE:-}
+  [ -n "$WEIGHT_OVERRIDE" ] && eval "WEIGHT_OVERRIDE=\"$WEIGHT_OVERRIDE\""
   case $MODALITIES in text|text_image) ;; *) die "MODALITIES must be text or text_image, not $MODALITIES";; esac
   BIN=$DEPLOY_DIR/native-hip/bin
   KIT=$DEPLOY_DIR/$KIT_SUBDIR
@@ -148,6 +150,9 @@ dc = json.load(open(sys.argv[2])).get("declared_checkpoint") or {}
 repo, _, rev = str(meta.get("base", "")).partition("@")
 sys.exit(0 if (repo, rev) == (dc.get("repository"), dc.get("revision")) else 1)
 PY
+  fi
+  if [ -n "$WEIGHT_OVERRIDE" ]; then
+    [ -f "$WEIGHT_OVERRIDE" ] || die "rank $RANK: missing weight override $WEIGHT_OVERRIDE"
   fi
   sum=$(sha256sum "$BUNDLE/inputs_manifest.json" | cut -d' ' -f1)
   [ "$sum" = "$BUNDLE_SHA256" ] || die "rank $RANK: inputs_manifest.json is $sum, the config pins $BUNDLE_SHA256"
@@ -269,6 +274,7 @@ serve_env() {
   [ "$MODALITIES" = text_image ] && [ "$RANK" = 0 ] && [ -n "$MAX_IMAGE_TOKENS" ] && SERVE_ENV+=(TF_DS_IMAGE_TOKENS="$MAX_IMAGE_TOKENS")
   [ -n "$TEST_FAULT" ] && SERVE_ENV+=(TF_DS_TEST_FAULT="$TEST_FAULT")
   [ -n "$EDIT" ] && SERVE_ENV+=(TF_DS_EDIT="$EDIT")
+  [ -n "$WEIGHT_OVERRIDE" ] && SERVE_ENV+=(TF_DS_WEIGHT_OVERRIDE="$WEIGHT_OVERRIDE")
   # the launch's identity in the peers' handshake (U46): the deployed commit, the bundle's and serve.conf's hashes
   local commit
   commit=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["commit"])' "$DEPLOY_DIR/DEPLOY.json")

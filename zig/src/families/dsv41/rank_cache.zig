@@ -125,10 +125,8 @@ pub fn parseIndex(gpa: std.mem.Allocator, json: []const u8, data_end: u64) !Inde
     return .{ .arena = arena, .entries = out, .data_end = data_end };
 }
 
-/// The index of the file `name` in `dir`: its footer names where the JSON starts.
-pub fn open(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8) !Index {
-    var file = try dir.openFile(io, name, .{});
-    defer file.close(io);
+/// Parses the TFDSRK01 footer and index from an already-open file handle.
+pub fn openFile(gpa: std.mem.Allocator, io: Io, file: Io.File) !Index {
     const len = try file.length(io);
     if (len < 16) return error.BadRankCache;
     var tail: [16]u8 = undefined;
@@ -140,6 +138,13 @@ pub fn open(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8) !Inde
     defer gpa.free(json);
     if (try file.readPositionalAll(io, json, at) != json.len) return error.BadRankCache;
     return parseIndex(gpa, json, at);
+}
+
+/// The index of the file `name` in `dir`: its footer names where the JSON starts.
+pub fn open(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8) !Index {
+    var file = try dir.openFile(io, name, .{});
+    defer file.close(io);
+    return openFile(gpa, io, file);
 }
 
 /// The file in `dir` for rank `rank` of `world` (rank{r}of{w}-<key>.bin, the Python loader keeps one a split);

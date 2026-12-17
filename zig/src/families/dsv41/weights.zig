@@ -139,9 +139,17 @@ pub const Weights = struct {
     }
 };
 
+/// Optional sidecar rank-cache file (TF_DS_WEIGHT_OVERRIDE) that replaces individual tensors
+/// or sparse slices (`<key>|patch_ids` + `<key>|patch_data`) in-place on GPU with zero extra VRAM.
+pub const OverrideCache = struct {
+    file: std.Io.File,
+    index: *const rank_cache.Index,
+    io: std.Io,
+};
+
 /// Where entries come from: the lane's rank cache file, or the checkpoint read by the split.
 pub const Source = union(enum) {
-    cache: struct { file: std.Io.File, index: *const rank_cache.Index, io: std.Io },
+    cache: struct { file: std.Io.File, index: *const rank_cache.Index, io: std.Io, override: ?OverrideCache = null },
     shards: *const checkpoint.Shards,
 
     pub fn size(s: Source, key: []const u8) !usize {
@@ -188,6 +196,17 @@ const Loader = struct {
     direct: ?dio.File = null, // the cache reopened for direct reads (no page cache to fill and then reclaim)
     span_bytes: u64 = 0, // bytes read as spans and the time they took, for the load's log line
     span_ns: u64 = 0,
+    override_entries: usize = 0,
+    override_patches: usize = 0,
+    override_keys_used: usize = 0,
+    override_bytes: u64 = 0,
+
+    fn overrideCache(L: *const Loader) ?OverrideCache {
+        return switch (L.src) {
+            .cache => |c| c.override,
+            .shards => null,
+        };
+    }
 
     fn deinit(L: *Loader) void {
         L.host.deinit(L.gpa);
@@ -217,7 +236,20 @@ const Loader = struct {
     }
 
     /// The entry's bytes, valid until the next entry() (a view into the span until endSpan).
+    /// When a sidecar override holds `key`, its bytes replace the base cache entry transparently.
     fn entry(L: *Loader, key: []const u8) ![]u8 {
+        if (L.overrideCache()) |ov| {
+            if (ov.index.get(key)) |oe| {
+                const want = try L.src.size(key);
+                if (oe.bytes != want) return error.BadSize;
+                try L.host.resize(L.gpa, @intCast(oe.bytes));
+                if (try ov.file.readPositionalAll(ov.io, L.host.items, oe.offset) != oe.bytes) return error.ShortRead;
+                L.override_entries += 1;
+                L.override_keys_used += 1;
+                L.override_bytes += oe.bytes;
+                return L.host.items;
+            }
+        }
         if (L.spanned(key)) |bytes| return bytes;
         try L.host.resize(L.gpa, try L.src.size(key));
         try L.src.read(key, L.host.items);
@@ -294,38 +326,85 @@ const Loader = struct {
         const e = c.index.get(key) orelse return error.MissingEntry;
         var b = try gpu.DeviceBuffer.alloc(L.d, @intCast(e.bytes));
         errdefer b.free();
-        if (L.direct == null) {
-            var path: [64]u8 = undefined;
-            L.direct = dio.File.open(try std.fmt.bufPrintSentinel(&path, "/proc/self/fd/{d}", .{c.file.handle}, 0)) catch null;
-        }
-        const chunk_max: usize = span_piece; // 64 MiB
-        const buf_need = chunk_max + 2 * dio.alignment;
-        if (L.span_buf == null or L.span_buf.?.len < buf_need) {
-            if (L.span_buf) |old| std.heap.page_allocator.free(old);
-            L.span_buf = null;
-            L.span_buf = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(dio.alignment), buf_need);
-        }
-        const buf = L.span_buf.?;
-        const t0 = std.Io.Timestamp.now(c.io, .awake);
-        var done: u64 = 0;
-        while (done < e.bytes) {
-            const want: usize = @intCast(@min(@as(u64, chunk_max), e.bytes - done));
-            const file_off = e.offset + done;
-            if (L.direct) |df| {
-                const base = std.mem.alignBackward(u64, file_off, dio.alignment);
-                const need = dio.span(file_off, want);
-                _ = try df.read(@alignCast(buf[0..need]), base, need);
-                const slice = buf[@intCast(file_off - base)..][0..want];
-                try b.upload(@intCast(done), slice);
-            } else {
-                const slice = buf[0..want];
-                if (try c.file.readPositionalAll(c.io, slice, file_off) != want) return error.ShortRead;
-                try b.upload(@intCast(done), slice);
+        const whole_ov: ?rank_cache.Entry = if (c.override) |ov| ov.index.get(key) else null;
+        if (whole_ov) |oe| {
+            if (oe.bytes != e.bytes) return error.BadSize;
+            const ov = c.override.?;
+            const chunk_max: usize = span_piece;
+            try L.host.resize(L.gpa, @intCast(@min(@as(u64, chunk_max), oe.bytes)));
+            var done_ov: u64 = 0;
+            while (done_ov < oe.bytes) {
+                const want: usize = @intCast(@min(@as(u64, chunk_max), oe.bytes - done_ov));
+                if (try ov.file.readPositionalAll(ov.io, L.host.items[0..want], oe.offset + done_ov) != want) return error.ShortRead;
+                try b.upload(@intCast(done_ov), L.host.items[0..want]);
+                done_ov += want;
             }
-            done += want;
+            L.override_entries += 1;
+            L.override_keys_used += 1;
+            L.override_bytes += oe.bytes;
+        } else {
+            if (L.direct == null) {
+                var path: [64]u8 = undefined;
+                L.direct = dio.File.open(try std.fmt.bufPrintSentinel(&path, "/proc/self/fd/{d}", .{c.file.handle}, 0)) catch null;
+            }
+            const chunk_max: usize = span_piece; // 64 MiB
+            const buf_need = chunk_max + 2 * dio.alignment;
+            if (L.span_buf == null or L.span_buf.?.len < buf_need) {
+                if (L.span_buf) |old| std.heap.page_allocator.free(old);
+                L.span_buf = null;
+                L.span_buf = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(dio.alignment), buf_need);
+            }
+            const buf = L.span_buf.?;
+            const t0 = std.Io.Timestamp.now(c.io, .awake);
+            var done: u64 = 0;
+            while (done < e.bytes) {
+                const want: usize = @intCast(@min(@as(u64, chunk_max), e.bytes - done));
+                const file_off = e.offset + done;
+                if (L.direct) |df| {
+                    const base = std.mem.alignBackward(u64, file_off, dio.alignment);
+                    const need = dio.span(file_off, want);
+                    _ = try df.read(@alignCast(buf[0..need]), base, need);
+                    const slice = buf[@intCast(file_off - base)..][0..want];
+                    try b.upload(@intCast(done), slice);
+                } else {
+                    const slice = buf[0..want];
+                    if (try c.file.readPositionalAll(c.io, slice, file_off) != want) return error.ShortRead;
+                    try b.upload(@intCast(done), slice);
+                }
+                done += want;
+            }
+            L.span_ns += @intCast(t0.durationTo(std.Io.Timestamp.now(c.io, .awake)).nanoseconds);
+            L.span_bytes += e.bytes;
+
+            // Optional sparse slice patch: `<key>|patch_ids` (i32 [M]) + `<key>|patch_data` (u8 [M, stride])
+            if (c.override) |ov| {
+                var ikb: [320]u8 = undefined;
+                var dkb: [320]u8 = undefined;
+                const ik = std.fmt.bufPrint(&ikb, "{s}|patch_ids", .{key}) catch return error.NameTooLong;
+                const dk = std.fmt.bufPrint(&dkb, "{s}|patch_data", .{key}) catch return error.NameTooLong;
+                if (ov.index.get(ik)) |ie| {
+                    const de = ov.index.get(dk) orelse return error.BadRankCache;
+                    if (ie.dtype != .i32 or de.dtype != .u8 or de.rank != 2) return error.UnexpectedTensor;
+                    const count = ie.numel();
+                    if (de.shape[0] != count) return error.BadSize;
+                    const stride: u64 = de.shape[1];
+                    try L.aux.resize(L.gpa, @intCast(ie.bytes));
+                    if (try ov.file.readPositionalAll(ov.io, L.aux.items, ie.offset) != ie.bytes) return error.ShortRead;
+                    try L.host.resize(L.gpa, @intCast(stride));
+                    for (0..count) |m| {
+                        const id_i32 = std.mem.readInt(i32, L.aux.items[4 * m ..][0..4], .little);
+                        if (id_i32 < 0) return error.BadRankCache;
+                        const dst_off: u64 = @as(u64, @intCast(id_i32)) * stride;
+                        if (dst_off + stride > e.bytes) return error.BadSize;
+                        if (try ov.file.readPositionalAll(ov.io, L.host.items, de.offset + @as(u64, m) * stride) != stride) return error.ShortRead;
+                        try b.upload(@intCast(dst_off), L.host.items);
+                    }
+                    L.override_patches += count;
+                    L.override_keys_used += 2;
+                    L.override_bytes += de.bytes;
+                }
+            }
         }
-        L.span_ns += @intCast(t0.durationTo(std.Io.Timestamp.now(c.io, .awake)).nanoseconds);
-        L.span_bytes += e.bytes;
         try L.w.buffers.append(L.gpa, b);
         try L.w.named.append(L.gpa, .{ .name = try L.gpa.dupe(u8, name), .ptr = b.ptr, .len = @intCast(e.bytes) });
         L.w.bytes += e.bytes;
@@ -666,6 +745,20 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
         };
     }
     if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read whole in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });
+    if (L.overrideCache()) |ov| {
+        const total_keys = ov.index.entries.count();
+        if (L.override_keys_used != total_keys) {
+            std.log.err("weight override: key mismatch (used {d} of {d} entries — wrong rank or incompatible bundle?)", .{ L.override_keys_used, total_keys });
+            return error.BadRankCache;
+        }
+        std.log.info("weight override: applied {d} whole tensors + {d} sparse slices ({d:.2} GiB, {d}/{d} entries)", .{
+            L.override_entries,
+            L.override_patches,
+            @as(f64, @floatFromInt(L.override_bytes)) / (1 << 30),
+            L.override_keys_used,
+            total_keys,
+        });
+    }
     return w;
 }
 
