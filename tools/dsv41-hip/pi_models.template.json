@@ -1,0 +1,102 @@
+{
+  "providers": {
+    "strixfold": {
+      "baseUrl": "https://192.168.1.157:8443/v1",
+      "api": "openai-completions",
+      "apiKey": "YOUR_STRIXFOLD_API_KEY",
+      "models": [
+        {
+          "id": "dsv41-fitq-unbound",
+          "name": "DeepSeek-V4.1-Flash 1214 Unbound (524K, Vision)",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 524288,
+          "maxTokens": 32768,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "compat": {
+            "supportsStore": false,
+            "supportsDeveloperRole": true,
+            "supportsReasoningEffort": true,
+            "supportsUsageInStreaming": true,
+            "maxTokensField": "max_tokens",
+            "thinkingFormat": "openai"
+          }
+        },
+        {
+          "id": "dsv41-fitq",
+          "name": "DeepSeek-V4.1-Flash 1214 Stock (524K, Vision)",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 524288,
+          "maxTokens": 32768,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "compat": {
+            "supportsStore": false,
+            "supportsDeveloperRole": true,
+            "supportsReasoningEffort": true,
+            "supportsUsageInStreaming": true,
+            "maxTokensField": "max_tokens",
+            "thinkingFormat": "openai"
+          }
+        }
+      ]
+    },
+    "strixfold-anthropic": {
+      "baseUrl": "https://192.168.1.157:8443",
+      "api": "anthropic-messages",
+      "apiKey": "YOUR_STRIXFOLD_API_KEY",
+      "models": [
+        {
+          "id": "dsv41-fitq-unbound",
+          "name": "DeepSeek-V4.1-Flash 1214 Unbound [Anthropic API]",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 524288,
+          "maxTokens": 32768,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
+        },
+        {
+          "id": "dsv41-fitq",
+          "name": "DeepSeek-V4.1-Flash 1214 Stock [Anthropic API]",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 524288,
+          "maxTokens": 32768,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
+        }
+      ]
+    }
+  }
+}
