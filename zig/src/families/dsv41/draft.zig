@@ -264,6 +264,12 @@ pub const Drafter = struct {
         return initMax(e, a, sp, max_streams);
     }
 
+    /// Row capacity for `stream_cap` concurrent streams and `block` rows/stream (explicit `usize` to avoid `@min` narrowing).
+    pub fn rowCapacity(stream_cap: usize, block: usize) usize {
+        const s_cap: usize = @max(@as(usize, 1), @min(@as(usize, max_streams), stream_cap));
+        return @min(@as(usize, max_rows), s_cap * block);
+    }
+
     /// Same as init, sizing pass buffers to at most `stream_cap` concurrent streams (saves ~195 MiB GTT at streams=4).
     pub fn initMax(e: *const Engine, a: *prompt.Arena, sp: plan.Split, stream_cap: usize) !Drafter {
         const c = e.c;
@@ -272,8 +278,7 @@ pub const Drafter = struct {
         const d = c.hidden;
         const hc = c.hc;
         const hd = c.head_dim;
-        const s_cap = @max(@as(usize, 1), @min(max_streams, stream_cap));
-        const R = @min(max_rows, s_cap * c.dspark_block);
+        const R: usize = rowCapacity(stream_cap, c.dspark_block);
         const b0 = ds.blocks[0];
         const hl = b0.wq_b.n / hd; // the blocks' heads (TP2's on a 2D node too: TP2 inside the pair)
         var dr: Drafter = undefined;
@@ -840,6 +845,17 @@ test "draft depths and pass steps as multi.py takes them" {
     try std.testing.expectEqual(@as(usize, 5), passSteps(2, 4, 5, 16, 5));
     try std.testing.expectEqual(@as(usize, 3), passSteps(3, 4, 5, 16, 5));
     try std.testing.expectEqual(@as(usize, 3), passSteps(4, 4, 5, 16, 5));
+}
+
+test "Drafter.rowCapacity returns usize without integer narrowing" {
+    const R = Drafter.rowCapacity(4, 5);
+    try std.testing.expectEqual(usize, @TypeOf(R));
+    try std.testing.expectEqual(@as(usize, 20), R);
+    try std.testing.expectEqual(@as(usize, 960), 6 * R * 8);
+    try std.testing.expectEqual(@as(usize, 2560), R * pick_pad * 8);
+    try std.testing.expectEqual(@as(usize, 102400), R * tri_basic.hc_blocks * 32 * 4);
+    try std.testing.expectEqual(@as(usize, 80), Drafter.rowCapacity(16, 5));
+    try std.testing.expectEqual(@as(usize, 5), Drafter.rowCapacity(0, 5));
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
