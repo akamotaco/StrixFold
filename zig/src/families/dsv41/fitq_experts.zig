@@ -55,7 +55,6 @@ pub const Kernels = struct {
     rot_quant_mid: gpu.Function,
     decode_route: gpu.Function,
     prefill_route: gpu.Function,
-    gateup_dec: gpu.Function,
     gateup_dec_ks4: gpu.Function,
     down_dec: gpu.Function,
     gateup_pre: gpu.Function,
@@ -116,18 +115,6 @@ pub const Scratch = struct {
     }
 };
 
-fn useKs4Env() bool {
-    const S = struct {
-        var cached: ?bool = null;
-    };
-    if (S.cached == null) {
-        // Default on: KS=4 (tf_ds_fitq_gateup_dec_ks4_t3) improves cold-LPDDR5X bandwidth on both R=1 (+5%) and R=4 (+4%)
-        // with 0 register spills and identical math. Set TF_DS_FITQ_DEC_KS4=0 to force the legacy KS=2 kernel.
-        S.cached = if (std.c.getenv("TF_DS_FITQ_DEC_KS4")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
-    }
-    return S.cached.?;
-}
-
 fn launchOne(f: gpu.Function, s: gpu.Stream, gx: u32, gy: u32, bx: u32, args: Args) !void {
     var a: gpu.Args = .{};
     a.add(args);
@@ -182,10 +169,9 @@ pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.FitqExperts, sc: Scr
     if (rows > sc.cap or top_k > sc.top_k or ex.d != 5120 or (ex.inter != 1152 and ex.inter != 2304) or ex.e_local > 512) return error.UnsupportedShape;
     const args = makeArgs(ex, sc, x, ldx, pick, wts, pick_stride, out, ldo, rows, top_k, 4, limit);
     const slots: u32 = @intCast(rows * top_k);
-    const gu_fn = if (useKs4Env()) k.gateup_dec_ks4 else k.gateup_dec;
     try launchOne(k.rot_quant_in, s, @intCast(rows), 1, 640, args);
     try launchOne(k.decode_route, s, 1, 1, 512, args);
-    try launchOne(gu_fn, s, ex.inter / 128, slots, 512, args);
+    try launchOne(k.gateup_dec_ks4, s, ex.inter / 128, slots, 512, args);
     try launchOne(k.rot_quant_mid, s, slots, 1, 288, args);
     try launchOne(k.down_dec, s, ex.d / 128, slots, 256, args);
     try launchOne(k.combine, s, (ex.d + 255) / 256, @intCast(rows), 256, args);
@@ -225,9 +211,9 @@ pub fn decodeFp8(
     limit: f32,
 ) !void {
     if (rows == 0) return;
-    if (rows > sc.cap or top_k > sc.top_k or ex.d % 128 != 0 or ex.inter % 128 != 0 or ex.e_local > 512) return error.UnsupportedShape;
-    const gu_fn = (if (ex.is_q4) dk.fp8_moe_q4_gateup else dk.fp8_moe_gateup) orelse return error.MissingKernel;
-    const dn_fn = (if (ex.is_q4) dk.fp8_moe_q4_down else dk.fp8_moe_down) orelse return error.MissingKernel;
+    if (!ex.is_q4 or rows > sc.cap or top_k > sc.top_k or ex.d % 128 != 0 or ex.inter % 128 != 0 or ex.e_local > 512) return error.UnsupportedShape;
+    const gu_fn = dk.fp8_moe_q4_gateup orelse return error.MissingKernel;
+    const dn_fn = dk.fp8_moe_q4_down orelse return error.MissingKernel;
     const args: Args = .{
         .gu_streams = ex.gu_data,
         .gu_s_row = ex.gu_scales,

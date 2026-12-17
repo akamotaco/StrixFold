@@ -16,81 +16,12 @@
 #include <hip/hip_bf16.h>
 #include <stdint.h>
 #include "abi.h"
-
-#if defined(__HIP_DEVICE_COMPILE__)
-#if (defined(__AMDGCN_WAVEFRONT_SIZE__) && (__AMDGCN_WAVEFRONT_SIZE__ != 32)) || \
-    (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE != 32))
-#error "fitq_linear.hip requires wave32 execution (AMD gfx11)."
-#endif
-#endif
-
-using fql_i32x4_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
-using fql_i32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+#include "fitq_common.cuh"
 
 __device__ __constant__ uint32_t kFqlK0[4] = {
     0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
 __device__ __constant__ uint32_t kFqlK1[4] = {
     0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
-
-static __device__ __forceinline__ fql_i32x8_t FqlWmmaI8(fql_i32x4_t a, fql_i32x4_t b, fql_i32x8_t c) {
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
-}
-
-static __device__ __forceinline__ int32_t FqlSdot4(uint32_t q_s8, uint32_t a_s8, int32_t acc) {
-    return __builtin_amdgcn_sudot4(true, static_cast<int32_t>(q_s8), true, static_cast<int32_t>(a_s8), acc, false);
-}
-
-template <int M>
-static __device__ __forceinline__ float FqlXorLane(float v) {
-    const int x = __float_as_int(v);
-    if constexpr (M == 16) {
-        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xFEDCBA98u, false, false));
-    } else {
-        return __int_as_float(__builtin_amdgcn_update_dpp(0, x, 0x160 + M, 0xF, 0xF, false));
-    }
-}
-
-template <int M>
-static __device__ __forceinline__ void FqlWhtStage(float v[4], int lane) {
-    const float sign = (lane & M) ? -1.0f : 1.0f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-        v[i] = fmaf(v[i], sign, FqlXorLane<M>(v[i]));
-}
-
-static __device__ __forceinline__ void FqlWht128(float v[4]) {
-    const int lane = threadIdx.x & 31;
-    const float a0 = v[0] + v[1];
-    const float a1 = v[0] - v[1];
-    const float a2 = v[2] + v[3];
-    const float a3 = v[2] - v[3];
-    v[0] = a0 + a2;
-    v[1] = a1 + a3;
-    v[2] = a0 - a2;
-    v[3] = a1 - a3;
-    FqlWhtStage<1>(v, lane);
-    FqlWhtStage<2>(v, lane);
-    FqlWhtStage<4>(v, lane);
-    FqlWhtStage<8>(v, lane);
-    FqlWhtStage<16>(v, lane);
-}
-
-static __device__ __forceinline__ void FqlUnrotateOut128Wave(
-    float* __restrict__ y, const uint32_t* __restrict__ out_signs, uint32_t row_base, int lane) {
-    constexpr float kInvSqrt128 = 0.08838834764831844f;
-    float v[4];
-    const float4 fv = reinterpret_cast<const float4*>(y)[lane];
-    v[0] = fv.x; v[1] = fv.y; v[2] = fv.z; v[3] = fv.w;
-    FqlWht128(v);
-    const uint32_t idx0 = row_base + static_cast<uint32_t>(lane) * 4u;
-    const uint32_t sw = out_signs[idx0 >> 5];
-    const uint32_t sb = idx0 & 31u;
-    v[0] *= ((sw >> (sb + 0u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
-    v[1] *= ((sw >> (sb + 1u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
-    v[2] *= ((sw >> (sb + 2u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
-    v[3] *= ((sw >> (sb + 3u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
-    reinterpret_cast<float4*>(y)[lane] = make_float4(v[0], v[1], v[2], v[3]);
-}
 
 /* Branchless t4 (Code=4) 16x16 tile decoder (32 u32 words/tile, 16 lanes = 1 half-wave).
  * Output q_out[0..3]: 4 packed u32s = 16 values in [0..57] (already positive signed int8, xor80=false). */
@@ -114,14 +45,6 @@ static __device__ __forceinline__ void FqlDecodeTileT4(
         const uint32_t fv = (w1 >> (2 * s)) & 0x03030303u;
         q_out[s] = cv + (fv << 2);
     }
-}
-
-static __device__ __forceinline__ void FqlLoadBf16x4(const uint16_t* p, float out[4]) {
-    const uint2 raw = *reinterpret_cast<const uint2*>(p);
-    out[0] = __uint_as_float(raw.x << 16);
-    out[1] = __uint_as_float(raw.x & 0xFFFF0000u);
-    out[2] = __uint_as_float(raw.y << 16);
-    out[3] = __uint_as_float(raw.y & 0xFFFF0000u);
 }
 
 /* ============================================================================
@@ -151,14 +74,14 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_rot_q_128_bf16(
         if (b < n_blocks) {
             const uint32_t col0 = b * 128u + static_cast<uint32_t>(lane) * 4u;
             float v[4];
-            FqlLoadBf16x4(x_row + col0, v);
+            tf_ds_load_bf16x4(x_row + col0, v);
             const uint32_t sw = sign_in[col0 >> 5];
             const uint32_t sb = col0 & 31u;
             v[0] = ((sw >> (sb + 0u)) & 1u) ? -v[0] : v[0];
             v[1] = ((sw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
             v[2] = ((sw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
             v[3] = ((sw >> (sb + 3u)) & 1u) ? -v[3] : v[3];
-            FqlWht128(v);
+            tf_ds_wht128(v);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const float r = v[i] * kInvSqrt128;
@@ -240,8 +163,8 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_rot_q_256_bf16(
             const uint32_t col_lo = b * 256u + static_cast<uint32_t>(lane) * 4u;
             const uint32_t col_hi = col_lo + 128u;
             float a[4], bv[4];
-            FqlLoadBf16x4(x_row + col_lo, a);
-            FqlLoadBf16x4(x_row + col_hi, bv);
+            tf_ds_load_bf16x4(x_row + col_lo, a);
+            tf_ds_load_bf16x4(x_row + col_hi, bv);
             const uint32_t sw0 = sign_in[col_lo >> 5], sb0 = col_lo & 31u;
             const uint32_t sw1 = sign_in[col_hi >> 5], sb1 = col_hi & 31u;
             a[0] = ((sw0 >> (sb0 + 0u)) & 1u) ? -a[0] : a[0];
@@ -252,8 +175,8 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_rot_q_256_bf16(
             bv[1] = ((sw1 >> (sb1 + 1u)) & 1u) ? -bv[1] : bv[1];
             bv[2] = ((sw1 >> (sb1 + 2u)) & 1u) ? -bv[2] : bv[2];
             bv[3] = ((sw1 >> (sb1 + 3u)) & 1u) ? -bv[3] : bv[3];
-            FqlWht128(a);
-            FqlWht128(bv);
+            tf_ds_wht128(a);
+            tf_ds_wht128(bv);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const float o0 = (a[i] + bv[i]) * kInvSqrt256;
@@ -343,14 +266,14 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_rot_q_1024_bf16(
         const uint32_t s = static_cast<uint32_t>(it * 4 + sub_wave);
         const uint32_t col0 = b1024 + s * 128u + static_cast<uint32_t>(lane) * 4u;
         float v[4];
-        FqlLoadBf16x4(x_row + col0, v);
+        tf_ds_load_bf16x4(x_row + col0, v);
         const uint32_t sw = sign_in[col0 >> 5];
         const uint32_t sb = col0 & 31u;
         v[0] = ((sw >> (sb + 0u)) & 1u) ? -v[0] : v[0];
         v[1] = ((sw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
         v[2] = ((sw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
         v[3] = ((sw >> (sb + 3u)) & 1u) ? -v[3] : v[3];
-        FqlWht128(v);
+        tf_ds_wht128(v);
         reinterpret_cast<float4*>(s_x)[col0 >> 2] = make_float4(v[0], v[1], v[2], v[3]);
     }
     __syncthreads();
@@ -437,14 +360,14 @@ extern "C" __global__ void __launch_bounds__(640) tf_ds_fitq_rot_f32_1024_bf16(
         const uint32_t s = static_cast<uint32_t>(it * 4 + sub_wave);
         const uint32_t col0 = b1024 + s * 128u + static_cast<uint32_t>(lane) * 4u;
         float v[4];
-        FqlLoadBf16x4(x_row + col0, v);
+        tf_ds_load_bf16x4(x_row + col0, v);
         const uint32_t sw = sign_in[col0 >> 5];
         const uint32_t sb = col0 & 31u;
         v[0] = ((sw >> (sb + 0u)) & 1u) ? -v[0] : v[0];
         v[1] = ((sw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
         v[2] = ((sw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
         v[3] = ((sw >> (sb + 3u)) & 1u) ? -v[3] : v[3];
-        FqlWht128(v);
+        tf_ds_wht128(v);
         reinterpret_cast<float4*>(s_x)[col0 >> 2] = make_float4(v[0], v[1], v[2], v[3]);
     }
     __syncthreads();
@@ -527,31 +450,31 @@ static __device__ void tf_ds_fitq_lin_dec_t4_body(
             FqlDecodeTileT4(w0, w1, r_in_tile, half_base, q);
             {
                 const uint4 a = reinterpret_cast<const uint4*>(sh.s_a[0])[tj];
-                acc0 = FqlSdot4(q[0], a.x, acc0);
-                acc0 = FqlSdot4(q[1], a.y, acc0);
-                acc0 = FqlSdot4(q[2], a.z, acc0);
-                acc0 = FqlSdot4(q[3], a.w, acc0);
+                acc0 = tf_ds_sdot4(q[0], a.x, acc0);
+                acc0 = tf_ds_sdot4(q[1], a.y, acc0);
+                acc0 = tf_ds_sdot4(q[2], a.z, acc0);
+                acc0 = tf_ds_sdot4(q[3], a.w, acc0);
             }
             if (rr > 1) {
                 const uint4 a = reinterpret_cast<const uint4*>(sh.s_a[1])[tj];
-                acc1 = FqlSdot4(q[0], a.x, acc1);
-                acc1 = FqlSdot4(q[1], a.y, acc1);
-                acc1 = FqlSdot4(q[2], a.z, acc1);
-                acc1 = FqlSdot4(q[3], a.w, acc1);
+                acc1 = tf_ds_sdot4(q[0], a.x, acc1);
+                acc1 = tf_ds_sdot4(q[1], a.y, acc1);
+                acc1 = tf_ds_sdot4(q[2], a.z, acc1);
+                acc1 = tf_ds_sdot4(q[3], a.w, acc1);
             }
             if (rr > 2) {
                 const uint4 a = reinterpret_cast<const uint4*>(sh.s_a[2])[tj];
-                acc2 = FqlSdot4(q[0], a.x, acc2);
-                acc2 = FqlSdot4(q[1], a.y, acc2);
-                acc2 = FqlSdot4(q[2], a.z, acc2);
-                acc2 = FqlSdot4(q[3], a.w, acc2);
+                acc2 = tf_ds_sdot4(q[0], a.x, acc2);
+                acc2 = tf_ds_sdot4(q[1], a.y, acc2);
+                acc2 = tf_ds_sdot4(q[2], a.z, acc2);
+                acc2 = tf_ds_sdot4(q[3], a.w, acc2);
             }
             if (rr > 3) {
                 const uint4 a = reinterpret_cast<const uint4*>(sh.s_a[3])[tj];
-                acc3 = FqlSdot4(q[0], a.x, acc3);
-                acc3 = FqlSdot4(q[1], a.y, acc3);
-                acc3 = FqlSdot4(q[2], a.z, acc3);
-                acc3 = FqlSdot4(q[3], a.w, acc3);
+                acc3 = tf_ds_sdot4(q[0], a.x, acc3);
+                acc3 = tf_ds_sdot4(q[1], a.y, acc3);
+                acc3 = tf_ds_sdot4(q[2], a.z, acc3);
+                acc3 = tf_ds_sdot4(q[3], a.w, acc3);
             }
         }
         __syncthreads();
@@ -573,7 +496,7 @@ static __device__ void tf_ds_fitq_lin_dec_t4_body(
         __syncthreads();
 
         if (wave < rr) {
-            FqlUnrotateOut128Wave(sh.ep.y[wave], out_signs, blk_id * 128u, lane);
+            tf_ds_unrotate_out128_wave(sh.ep.y[wave], out_signs, blk_id * 128u, lane);
         }
         __syncthreads();
 
@@ -677,7 +600,7 @@ static __device__ void tf_ds_fitq_lin_pre_t4_body(
     const uint32_t nt_k = static_cast<uint32_t>(k) >> 4;
 
     union SharedPre {
-        fql_i32x4_t b[kFqlPreBkTiles][4][16];  // 8 * 4 * 16 * 16 B = 8192 B
+        tf_ds_i32x4_t b[kFqlPreBkTiles][4][16];  // 8 * 4 * 16 * 16 B = 8192 B
         float epi[8][128];                      // 4096 B
     };
     __shared__ SharedPre sh;
@@ -702,11 +625,11 @@ static __device__ void tf_ds_fitq_lin_pre_t4_body(
     const uint32_t ti = static_cast<uint32_t>(tile_n) * 8u + static_cast<uint32_t>(wave);
     const uint32_t* row_tiles = streams + static_cast<uint64_t>(ti) * nt_k * 32ULL;
 
-    fql_i32x8_t acc[4];
+    tf_ds_i32x8_t acc[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) acc[j] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-    const fql_i32x4_t* act_v4 = reinterpret_cast<const fql_i32x4_t*>(act_i8);
+    const tf_ds_i32x4_t* act_v4 = reinterpret_cast<const tf_ds_i32x4_t*>(act_i8);
     const uint32_t live_m_pad = static_cast<uint32_t>(live_tok_tiles) * 16u;
     const uint32_t n_chunks = (nt_k + kFqlPreBkTiles - 1u) / kFqlPreBkTiles;
     const uint32_t chunk_start = (static_cast<uint32_t>(bid) * 5u) % n_chunks;
@@ -726,7 +649,7 @@ static __device__ void tf_ds_fitq_lin_pre_t4_body(
                 sh.b[dt][rm >> 4][rm & 15u] =
                     (static_cast<int>(rm) < m_rows)
                         ? act_v4[static_cast<uint64_t>(row0 + static_cast<int>(rm)) * nt_k + tj0 + dt]
-                        : fql_i32x4_t{0, 0, 0, 0};
+                        : tf_ds_i32x4_t{0, 0, 0, 0};
             }
         }
         __syncthreads();
@@ -737,13 +660,13 @@ static __device__ void tf_ds_fitq_lin_pre_t4_body(
             const uint32_t w1 = wptr[16 + sub_lane];
             uint32_t q[4];
             FqlDecodeTileT4(w0, w1, sub_lane, half_base, q);
-            fql_i32x4_t a_frag = {
+            tf_ds_i32x4_t a_frag = {
                 static_cast<int>(q[0]), static_cast<int>(q[1]),
                 static_cast<int>(q[2]), static_cast<int>(q[3])};
-            if (live_tok_tiles >= 1) acc[0] = FqlWmmaI8(a_frag, sh.b[dt][0][sub_lane], acc[0]);
-            if (live_tok_tiles >= 2) acc[1] = FqlWmmaI8(a_frag, sh.b[dt][1][sub_lane], acc[1]);
-            if (live_tok_tiles >= 3) acc[2] = FqlWmmaI8(a_frag, sh.b[dt][2][sub_lane], acc[2]);
-            if (live_tok_tiles >= 4) acc[3] = FqlWmmaI8(a_frag, sh.b[dt][3][sub_lane], acc[3]);
+            if (live_tok_tiles >= 1) acc[0] = tf_ds_wmma_i8(a_frag, sh.b[dt][0][sub_lane], acc[0]);
+            if (live_tok_tiles >= 2) acc[1] = tf_ds_wmma_i8(a_frag, sh.b[dt][1][sub_lane], acc[1]);
+            if (live_tok_tiles >= 3) acc[2] = tf_ds_wmma_i8(a_frag, sh.b[dt][2][sub_lane], acc[2]);
+            if (live_tok_tiles >= 4) acc[3] = tf_ds_wmma_i8(a_frag, sh.b[dt][3][sub_lane], acc[3]);
         }
         __syncthreads();
     }
@@ -768,7 +691,7 @@ static __device__ void tf_ds_fitq_lin_pre_t4_body(
             }
             __syncthreads();
             if (wave < n_grp) {
-                FqlUnrotateOut128Wave(sh.epi[wave], out_signs, static_cast<uint32_t>(tile_n) * 128u, lane);
+                tf_ds_unrotate_out128_wave(sh.epi[wave], out_signs, static_cast<uint32_t>(tile_n) * 128u, lane);
             }
             __syncthreads();
             const int total_out = n_grp * 128;

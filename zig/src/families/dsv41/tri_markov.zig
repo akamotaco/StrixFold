@@ -1,5 +1,4 @@
-//! markov.py's Markov loop of the DSpark drafter (_bias, _score, _finish, _pick) and exl3/prefill.py's prompt GEMM
-//! (_gemm), each launched as its Python wrapper launches it.
+//! markov.py's Markov loop of the DSpark drafter (_bias, _score, _finish, _pick), each launched as its Python wrapper launches it.
 const std = @import("std");
 const gpu = @import("gpu");
 const tri = @import("tri.zig");
@@ -208,29 +207,8 @@ pub const Markov = struct {
     }
 };
 
-/// prefill.HAD_SCALE: 1 / sqrt(128).
-pub const had_scale: f32 = 0.08838834764831845;
-/// prefill.BN: a GEMM program's columns, one Hadamard block.
-pub const gemm_bn = 128;
-
-/// The prompt GEMM's output dtype: the caller's out tensor's.
+/// Output dtype for prompt matmul helpers.
 pub const OutType = enum { bf16, fp32 };
-
-/// prefill.matmul's _gemm after the extension's rot_in (xh fp16 [M, K]) and unpack (wq fp16 [K, N]): out [M, N] (row stride os) = (xh wq) H SCALE svh + bias.
-pub fn matmul(t: Tri, xh: u64, wq: u64, h: u64, svh: u64, bias: ?u64, out: u64, out_type: OutType, os: usize, m: usize, k: usize, n: usize) !void {
-    // TF_EXL3_PREFILL_TILES unset in the served lane: tiles() is 128 rows, a 32-wide K step, 8 warps, 4 stages and groups of 8 for every shape
-    const bm = 128;
-    const bk = 32;
-    const group = 8;
-    const ty: []const u8 = switch (out_type) {
-        .bf16 => "*bf16",
-        .fp32 => "*fp32",
-    };
-    try t.run("_gemm", .{ tri.cdiv(m, bm) * u(n / gemm_bn), 1, 1 }, &.{
-        p("X", "*fp16", xh),                 p("W", "*fp16", wq), p("H", "*bf16", h), p("SVH", "*fp16", svh),
-        p("BIAS", "*fp16", bias orelse svh), p("OUT", ty, out),   int("M", m),        int("o_stride", os),
-    }, &.{ ci("K", k), ci("N", n), ci("BM", bm), ci("BK", bk), ci("GROUP", group), ci("HAS_BIAS", @intFromBool(bias != null)), aot.cf("SCALE", had_scale) });
-}
 
 // -- conformance with the recorded launches ----------------------------------------------------------------------
 
@@ -250,10 +228,6 @@ fn modelConfig() !Config {
 /// The Markov of the case's rank.
 fn markovOf(cfg: Config, c: Case, head: u64, emb: u64, none: u64) !Markov {
     return Markov.init(cfg, .{ .rank = @intCast(c.v.get("rank").?.integer), .world = tp }, head, emb, none);
-}
-
-fn dtype(c: Case, tensor: []const u8) []const u8 {
-    return c.v.get("tensors").?.object.get(tensor).?.array.items[0].string;
 }
 
 test "Markov bias rows (fill at load, each step's staging rows) launch as recorded" {
@@ -306,16 +280,6 @@ test "Markov pick launches as recorded" {
             const m = try markovOf(try modelConfig(), c, elsewhere, elsewhere, elsewhere);
             // out[:, i + 1] is OUT: step 0 of out = OUT less a column
             try m.pick(t, c.ptr("G"), c.dim("G", 0), c.ptr("OUT") - 8, c.stride("OUT", 0), c.dim("OUT", 0), 0);
-        }
-    }.call);
-}
-
-test "the EXL3 prompt GEMM launches as recorded" {
-    try tri.conform("_gemm", struct {
-        fn call(t: Tri, c: Case) !void {
-            const out_type: OutType = if (std.mem.eql(u8, dtype(c, "OUT"), "float32")) .fp32 else .bf16;
-            // the model's EXL3 linears carry no bias (weights.Linear): matmul passes svh as BIAS
-            try matmul(t, c.ptr("X"), c.ptr("W"), c.ptr("H"), c.ptr("SVH"), null, c.ptr("OUT"), out_type, c.stride("OUT", 0), c.dim("OUT", 0), c.dim("X", 1), c.dim("OUT", 1));
         }
     }.call);
 }

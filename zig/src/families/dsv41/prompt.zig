@@ -20,9 +20,6 @@ const tri_hc = @import("tri_hc.zig");
 const tri_norm = @import("tri_norm.zig");
 const tri_attn = @import("tri_attn.zig");
 const tri_markov = @import("tri_markov.zig");
-const exl3_prefill = @import("exl3_prefill.zig");
-const exl3_experts = @import("exl3_experts.zig");
-const exl3_experts2d = @import("exl3_experts2d.zig");
 const ops = @import("ops.zig");
 const blas = @import("blas.zig");
 const coll = @import("coll.zig");
@@ -31,23 +28,16 @@ const engram_io = @import("engram_io.zig");
 const engram_aio = @import("engram_aio.zig");
 const exact = @import("exact.zig");
 const tri_index = @import("tri_index.zig");
-const exl3_linear = @import("exl3_linear.zig");
 const dense = @import("dense.zig");
 const fitq_experts = @import("fitq_experts.zig");
 const fitq_linear = @import("fitq_linear.zig");
-const prompt2d = @import("prompt2d.zig");
 const rdma = @import("rdma.zig");
 
-/// The four-node 2D split (prompt2d.zig) and the verbs RDMA ring (rdma.zig) exist in CUDA builds only
-/// (gpu.features): on HIP their types are empty and two2d() is null at compile time, so none of their code is built.
-pub const Two = if (gpu.features.world4) prompt2d.Two else opaque {};
-pub const Ring = if (gpu.features.verbs_rdma) rdma.Ring else opaque {};
+/// Output dtype for grouped linear calls.
+pub const DType = enum { bf16, f32 };
 
-/// The engine's 2D node, null at compile time in a build without the split (its branches are then not compiled).
-pub inline fn two2d(e: *const Engine) ?*const Two {
-    if (!gpu.features.world4) return null;
-    return e.two;
-}
+/// The verbs RDMA ring (rdma.zig) exists in CUDA builds only (gpu.features).
+pub const Ring = if (gpu.features.verbs_rdma) rdma.Ring else opaque {};
 
 /// The indexer's [rows, n_comp] keys a row block holds at most (model.py: rb * n_comp <= 2^26 / 4 past 16 rows).
 const key_elems: usize = 1 << 24;
@@ -126,9 +116,6 @@ pub const Engine = struct {
     t: tri.Tri,
     blas: *const blas.Blas,
     comm: *const coll.Coll, // the TP collectives: NCCL on CUDA, the host-staged transport on HIP (coll.zig)
-    pf: *const exl3_prefill.Kernels,
-    lin: *const exl3_linear.Kernels,
-    ex: *const exl3_experts.Kernels,
     ops: *const ops.Ops,
     exact: *const exact.Exact,
     c: *const Config,
@@ -137,14 +124,13 @@ pub const Engine = struct {
     plain: Rope,
     compressed: Rope,
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
-    two: ?*const Two = null, // a node of the four-node 2D split (prompt2d.zig, CUDA only); `world` stays TP2's
-    ring: ?*Ring = null, // TP2 on CUDA: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
+    ring: ?*Ring = null, // TP2 on CUDA: the decode-size all-gathers over the RDMA ring, else NCCL
     staging: ?*gpu.Staging = null, // host bytes to the device (upload); required on HIP, where pageable copies are not staged
-    dk: ?*const dense.Kernels = null, // dense.hip's GEMV and swiglu (weights with a dense projection need them)
+    dk: ?*const dense.Kernels = null, // dense.hip & fp8.hip kernels
     fk: ?*const fitq_experts.Kernels = null, // fitq_moe.hip's kernels (FITQ t3 routed experts)
     fql: ?*const fitq_linear.Kernels = null, // fitq_linear.hip's kernels (FITQ t4 attention & plain8 head)
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
-    // half (colHalf of its linear: its strips' words and svh, and its suh); null: the fp32 projections exchange
+    // half (colHalf of its linear); null: the fp32 projections exchange
     engram_peer: [2]?weights.Linear = .{ null, null },
 
     /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank, at `site`: the RDMA ring when the
@@ -156,14 +142,13 @@ pub const Engine = struct {
 
     /// Where this rank's part of an all-gather of `bytes` a rank into `recv` is written: on HIP the rank's own block of
     /// `recv` (send = recv + rank * bytes, an in-place gather: tcp_host and tcp_proxy skip the copy of the own block),
-    /// else `buf` (CUDA's NCCL and RDMA ring, and the four-node split, keep their send buffers).
+    /// else `buf`.
     pub fn sendOf(e: *const Engine, buf: u64, recv: u64, bytes: usize) u64 {
-        if (gpu.backend != .hip or two2d(e) != null) return buf;
+        if (gpu.backend != .hip) return buf;
         return recv + @as(u64, e.comm.rank) * bytes;
     }
 
     pub fn heads(e: *const Engine) usize {
-        if (two2d(e)) |t| return t.heads;
         return e.c.heads / e.world;
     }
 
@@ -266,27 +251,20 @@ pub const Chunk = struct {
     every: u64 = 0,
     pbufs: tri_index.PrunedBufs = .{ .tpos = 0, .cand = 0, .every = 0 },
     // MoE
-    xf: u64, // fp32 [cap, D]
-    gate_f: u64, // fp32 [experts, D]
+    xf: u64 = 0, // fp32 [cap, D] (allocated only when aux.gate / aux.gate32 fallback is needed)
+    gate_f: u64 = 0, // fp32 [experts, D] (allocated only when aux.gate fallback is needed)
     logits: u64, // fp32 [cap, experts]
     pick: u64, // int32 [cap, slots]
     wts: u64, // fp32 [cap, slots]
-    // a block whose shared expert runs alone (weights.Layer.shared; zero when none does): the routed slots' picks and
-    // weights (int32 / fp32 [cap, slots - 1]), its gate and up (fp32 [cap, I]) and their activation (bf16 [cap, I])
-    pick_r: u64 = 0,
-    wts_r: u64 = 0,
+    // shared expert scratch (weights.Layer.shared): gate and up (fp32 [cap, I]) and their activation (bf16 [cap, I])
     sh_g: u64 = 0,
     sh_u: u64 = 0,
     sh_h: u64 = 0,
     sh_y: u64 = 0, // an edited shared down's rows before their edit (fp32 [cap, D]; zero when no block is edited)
     pm: u64, // fp32 [cap, D]: the MoE partial
     gm: u64, // fp32 [world, cap, D]: its gather (the pending post)
-    xs: exl3_experts.Scratch,
-    // Model._moe_scratch's decode scratch: windows under 64 rows (a prompt's small chunk, every decode round), one for
-    // every layer of the same slots and experts, its epoch carried from call to call
-    xsd: exl3_experts.DecodeScratch,
-    fitq: ?fitq_experts.Scratch = null, // FITQ routed MoE scratch (when layers have fitq_experts)
-    fql: ?fitq_linear.Scratch = null, // FITQ t4 linear & plain8 head scratch (when any linear/head has fitq)
+    fitq: ?fitq_experts.Scratch = null, // FITQ routed MoE scratch
+    fql: ?fitq_linear.Scratch = null, // FITQ t4 linear & plain8 head scratch
     gl: u64, // fp32 [16, D / 256, experts]: rowmm_gate's chunk sums (chunks of up to 16 rows)
     cidxp: u64 = 0, // int64 [cap, index_topk + 16]: the selection padded with -1 to whole 16-column tiles
     // Engram (zero when no layer has it)
@@ -294,13 +272,7 @@ pub const Chunk = struct {
     ek: u64 = 0, // fp32 [cap, hc * D + D]: their projection, this rank's columns
     ekg: u64 = 0, // fp32 [world, cap, hc * D + D]: its gather
     kv: u64 = 0, // bf16 [cap, hc * D + D]: the ranks' sum
-    ws: exl3_prefill.Workspace,
-    blas_ws: u64, // cuBLAS workspace
-    // the grouped EXL3 linears of decode-sized rows (1..128): rotated rows, split-K partials, each layer's counters
-    gxh: u64 = 0, // fp16 [128, the largest group's sum of K]
-    gz: u64 = 0, // fp32 [the largest group's split-K partials at 128 rows]
-    counters: [640]Counter = undefined,
-    n_counters: usize = 0,
+    blas_ws: u64, // hipBLAS / cuBLAS workspace
     ktop: u64 = 0, // int64 [cap, index_topk]: torch's top-k values for _topk_finish
     // the DSpark taps and the head
     taps: u64 = 0, // bf16 [taps, cap, D]: each tap layer's mean of the streams (Model.forward's taps)
@@ -340,7 +312,6 @@ pub const Chunk = struct {
         const hd = c.head_dim;
         const groups = l0.groups;
         const o_lora = l0.wo_a[0].n;
-        const ex = l0.experts;
         const sl = e.slots();
         var ch: Chunk = undefined;
         ch.spans = &.{};
@@ -378,21 +349,18 @@ pub const Chunk = struct {
         ch.pl_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
         ch.po_ = try a.take(ring_extra * hl * tri_attn.attn_splits * hd * 4);
         ch.invalid = try a.take(4);
-        ch.xf = try a.take(cap * d * 4);
-        ch.gate_f = try a.take(c.experts * d * 4);
+        const need_gate_fallback = e.t.aux == null or e.t.aux.?.gate == null or e.t.aux.?.gate32 == null;
+        ch.xf = if (need_gate_fallback) try a.take(cap * d * 4) else 0;
+        ch.gate_f = if (need_gate_fallback) try a.take(c.experts * d * 4) else 0;
         ch.logits = try a.take(cap * c.experts * 4);
         ch.pick = try a.take(cap * sl * 4);
         ch.wts = try a.take(cap * sl * 4);
-        ch.pick_r = 0;
-        ch.wts_r = 0;
         ch.sh_g = 0;
         ch.sh_u = 0;
         ch.sh_h = 0;
         ch.sh_y = 0;
         for (e.w.layers) |lay| {
             const sh = lay.shared orelse continue;
-            ch.pick_r = try a.take(cap * (sl - 1) * 4);
-            ch.wts_r = try a.take(cap * (sl - 1) * 4);
             ch.sh_g = try a.take(cap * sh.w1.n * 4);
             ch.sh_u = try a.take(cap * sh.w3.n * 4);
             ch.sh_h = try a.take(cap * sh.w1.n * 2);
@@ -458,7 +426,7 @@ pub const Chunk = struct {
         }
         for (e.w.layers) |lay| {
             const ew = lay.engram_wkv orelse continue;
-            const en = if (two2d(e)) |t| t.engramWidth() else ew.n; // the summed projection's width (2D: both pairs')
+            const en = ew.n;
             ch.eb = try a.take(cap * ew.k * 2);
             ch.ek = try a.take(cap * ew.n * 4);
             ch.ekg = try a.take(e.world * cap * en * 4);
@@ -466,14 +434,11 @@ pub const Chunk = struct {
             break;
         }
         var has_fitq = false;
-        var has_exl3_exp = false;
         var fex_proto: weights.FitqExperts = undefined;
         for (e.w.layers) |lay| {
             if (lay.fitq_experts) |fex| {
                 if (!has_fitq) fex_proto = fex;
                 has_fitq = true;
-            } else {
-                has_exl3_exp = true;
             }
         }
         ch.fitq = null;
@@ -522,179 +487,19 @@ pub const Chunk = struct {
                 .x_rot = try a.take(lsz[3]),
             };
         }
-        var sz: [14]usize = @splat(0);
-        if (has_exl3_exp) {
-            sz = exl3_experts.Scratch.sizes(cap, sl, ex.dims, ex.width, ex.count);
-            var xs: exl3_experts.Scratch = undefined;
-            xs.rows = cap;
-            xs.slots = sl;
-            inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d", "order", "jobs", "meta" }, 0..) |f, j| {
-                @field(xs, f) = try a.take(sz[j]);
-            }
-            ch.xs = xs;
-            ch.xsd = try decodeScratch(e, a, ex, sl);
-        } else {
-            ch.xs = std.mem.zeroes(exl3_experts.Scratch);
-            ch.xsd = std.mem.zeroes(exl3_experts.DecodeScratch);
-        }
         ch.gl = try a.take(16 * (d / 256) * c.experts * 4);
-        // prefill.Workspace: the largest prompt GEMM's rotated input and W_q (fp16) over every layer, and the Hadamard
-        var max_xk: usize = 0;
-        var max_kn: usize = 0;
-        for (e.w.layers) |lay| {
-            var ls: [16]?weights.Linear = @splat(null);
-            ls[0] = lay.wq_a;
-            ls[1] = lay.wkv;
-            ls[2] = lay.wq_b;
-            ls[3] = lay.wo_b;
-            for (lay.wo_a[0..lay.groups], 0..) |wo, g| ls[4 + g] = wo;
-            ls[8] = lay.comp_wkv;
-            ls[9] = lay.comp_wgate;
-            ls[10] = lay.idx_wq_b;
-            ls[11] = lay.idx_wk;
-            ls[12] = lay.engram_wkv;
-            if (lay.shared) |sh| {
-                ls[13] = sh.w1;
-                ls[14] = sh.w3;
-                ls[15] = sh.w2; // an edited block's EXL3 down (a dense one is skipped below)
-            }
-            for (ls) |ol| {
-                const l = ol orelse continue;
-                if (l.dense != 0 or l.fitq != null) continue; // (dense.zig / fitq_linear.zig run it directly)
-                max_xk = @max(max_xk, l.k);
-                max_kn = @max(max_kn, @as(usize, l.k) * l.n);
-            }
-        }
-        ch.ws = if (max_xk > 0 and max_kn > 0)
-            .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) }
-        else
-            .{ .xh = 0, .w = 0, .h = 0 };
         ch.blas_ws = try a.take(blas.Blas.workspace_bytes);
-        // grouped linears: every layer's counters (int32 [8 N / 128], zeros, left zero by each launch), the largest
-        // group's rotated rows and partials at 128 rows
-        var max_gk: usize = 0;
-        var max_gz: usize = 0;
-        ch.n_counters = 0;
-        for (e.w.layers) |lay| try layerLinears(e, &ch, a, lay, &max_gk, &max_gz);
         {
-            // the head: one row through its own group
             const l = e.w.head;
-            try addLinear(e, &ch, a, l, &max_gk, &max_gz);
             ch.head_x = try a.take(d * 2);
             ch.head_l = try a.take(l.n * 4);
-            const hn = if (two2d(e)) |t| t.hw[0] + t.hw[1] else l.n; // a rank's vocabulary half (2D: both pairs' parts)
-            ch.head_g = try a.take(e.world * hn * 4);
-        }
-        if (e.w.dspark) |ds| {
-            // the drafter (draft.zig): its stages' linears as a layer's, main_proj, and the stages' wkv as one group
-            // (Drafter.stage_kv)
-            var kv_k: usize = 0;
-            var kv_n: usize = 0;
-            var kv: [8]weights.Linear = undefined;
-            if (ds.blocks.len > kv.len) return error.TooManyStages;
-            for (ds.blocks) |lay| {
-                try layerLinears(e, &ch, a, lay, &max_gk, &max_gz);
-                if (lay.wkv.dense == 0 and lay.wkv.fitq == null) {
-                    kv[kv_n] = lay.wkv;
-                    kv_k += lay.wkv.k;
-                    kv_n += 1;
-                }
-            }
-            if (kv_n > 0) {
-                max_gk = @max(max_gk, kv_k);
-                max_gz = @max(max_gz, exl3_linear.zFloats(kv[0..kv_n], 128));
-            }
-            try addLinear(e, &ch, a, ds.main_proj, &max_gk, &max_gz);
+            ch.head_g = try a.take(e.world * l.n * 4);
         }
         ch.taps = try a.take(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
-        ch.gxh = if (max_gk > 0) try a.take(128 * max_gk * 2) else 0;
-        ch.gz = if (max_gz > 0) try a.take(max_gz * 4) else 0;
-        // the scratch as experts.py makes it: zeros, the member lists -1
-        if (has_exl3_exp) {
-            const xs = ch.xs;
-            for ([_]u64{ xs.xg, xs.xu, xs.xd, xs.z, xs.no_y, xs.ids, xs.count, xs.counts }, [_]usize{ sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7] }) |p, n| try fill(e, p, 0, n);
-            try fill32(e, xs.members, 0xffffffff, sz[8] / 4);
-        }
         try fill(e, ch.neg, 0xff, cap * 8);
-        if (ch.ws.h != 0) {
-            var had: [128 * 128]u16 = undefined;
-            exl3_prefill.hadamard(&had);
-            try upload(e, ch.ws.h, &had, had.len * 2);
-        }
         return ch;
     }
 };
-
-/// A layer's linears in the chunk's grouped-linear sizes (its attention input group, its wo_a group, each alone at 128
-/// rows) and each one's split-K counters (Chunk.init).
-fn layerLinears(e: *const Engine, ch: *Chunk, a: *Arena, lay: weights.Layer, max_gk: *usize, max_gz: *usize) !void {
-    if (lay.wq_a.dense == 0 and lay.wq_a.fitq == null and lay.wkv.dense == 0 and lay.wkv.fitq == null) {
-        const in_group = [_]weights.Linear{ lay.wq_a, lay.wkv };
-        max_gk.* = @max(max_gk.*, lay.wq_a.k + lay.wkv.k);
-        max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&in_group, 128));
-    }
-    if (lay.wo_a[0].dense == 0 and lay.wo_a[0].fitq == null) {
-        var wo_k: usize = 0;
-        for (lay.wo_a[0..lay.groups]) |wo| wo_k += wo.k;
-        max_gk.* = @max(max_gk.*, wo_k);
-        max_gz.* = @max(max_gz.*, exl3_linear.zFloats(lay.wo_a[0..lay.groups], 128));
-    }
-    var ls: [16]?weights.Linear = @splat(null);
-    ls[0] = lay.wq_a;
-    ls[1] = lay.wkv;
-    ls[2] = lay.wq_b;
-    ls[3] = lay.wo_b;
-    for (lay.wo_a[0..lay.groups], 0..) |wo, g| ls[4 + g] = wo;
-    ls[8] = lay.comp_wkv;
-    ls[9] = lay.comp_wgate;
-    ls[10] = lay.idx_wq_b;
-    ls[11] = lay.idx_wk;
-    ls[12] = lay.engram_wkv;
-    if (lay.shared) |sh| {
-        if (sh.w1.dense == 0 and sh.w1.fitq == null and sh.w3.dense == 0 and sh.w3.fitq == null) {
-            const g = [_]weights.Linear{ sh.w1, sh.w3 };
-            max_gk.* = @max(max_gk.*, sh.w1.k + sh.w3.k);
-            max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&g, 128));
-        }
-        ls[13] = sh.w1;
-        ls[14] = sh.w3;
-        ls[15] = sh.w2; // an edited block's EXL3 down (addLinear skips a dense one)
-    }
-    for (ls) |ol| {
-        const l = ol orelse continue;
-        try addLinear(e, ch, a, l, max_gk, max_gz);
-    }
-}
-
-/// One linear alone at 128 rows in the chunk's grouped-linear sizes, and its split-K counters (int32 [8 N / 128], zeros,
-/// left zero by each launch).
-fn addLinear(e: *const Engine, ch: *Chunk, a: *Arena, l: weights.Linear, max_gk: *usize, max_gz: *usize) !void {
-    if (l.dense != 0 or l.fitq != null) return; // dense.zig / fitq_linear.zig: no EXL3 rotated rows or split-K counters
-    max_gk.* = @max(max_gk.*, l.k);
-    max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&[_]weights.Linear{l}, 128));
-    if (ch.n_counters == ch.counters.len) return error.TooManyLinears;
-    const bytes = 8 * (l.n / 128) * 4;
-    const ptr = try a.take(bytes);
-    try fill(e, ptr, 0, bytes);
-    ch.counters[ch.n_counters] = .{ .words = l.words, .ptr = ptr };
-    ch.n_counters += 1;
-}
-
-/// Model._moe_scratch's decode scratch: experts.py Scratch(rows=max(n, 64), prompt=False), zeros but its member lists'
-/// -1 (made at the first window under 64 rows and never replaced).
-pub fn decodeScratch(e: *const Engine, a: *Arena, ex: weights.Experts, slots: usize) !exl3_experts.DecodeScratch {
-    const rows = exl3_experts.exact_rows;
-    const sz = if (two2d(e) != null) try exl3_experts2d.decodeSizes(rows, slots, ex) else try exl3_experts.DecodeScratch.sizes(rows, slots, ex.dims, ex.width, ex.count); // 2D: this node's widths
-    var sc: exl3_experts.DecodeScratch = undefined;
-    sc.rows = rows;
-    sc.slots = slots;
-    inline for (.{ "xg", "xu", "xd", "z", "y", "cnt_gu", "cnt_d", "epoch", "ready", "ready_cnt", "ids", "count", "members" }, 0..) |f, j| {
-        const ptr = try a.take(sz[j]);
-        @field(sc, f) = ptr;
-        if (j == 12) try fill32(e, ptr, 0xffffffff, sz[j] / 4) else try fill(e, ptr, 0, sz[j]);
-    }
-    return sc;
-}
 
 /// Host bytes to the device in the stream's order (the stream is non-blocking: the legacy stream's synchronous copies
 /// would not wait for its kernels). Pageable host memory is staged before the call returns: by CUDA itself, or on HIP
@@ -711,28 +516,9 @@ pub fn fill(e: *const Engine, dst: u64, value: u8, bytes: usize) !void {
     try gpu.fill8Async(e.d, e.s.handle, dst, value, bytes);
 }
 
-/// cuMemsetD32 in the stream's order.
-fn fill32(e: *const Engine, dst: u64, value: u32, words: usize) !void {
-    try gpu.fill32Async(e.d, e.s.handle, dst, value, words);
-}
-
-/// A layer's split-K counters (Exl3Linear.counters) by its trellis words.
-pub const Counter = struct { words: u64, ptr: u64 };
-
-pub fn counterOf(ch: *const Chunk, l: weights.Linear) !u64 {
-    for (ch.counters[0..ch.n_counters]) |c| if (c.words == l.words) return c.ptr;
-    return error.NoCounters;
-}
-
-/// Exl3Group(ls) on m (1..128) rows (linear.py): one rot_many launch rotating every layer's input rows xs[i] (bf16,
-/// row stride ldxs[i]) into the group's buffer, then a glinear launch for each (bits, warps) set, outputs into outs[i]
-/// (row stride ldos[i], dtype types[i]); programmatic dependent launches, split-K partials dropped from L2 (the served
-/// TF_EXL3_PDL and TF_EXL3_L2_DISCARD).
-pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const exl3_linear.DType) !void {
+/// Dispatches a list of linear projections (FITQ t4/plain8, FP8, or BF16 dense) on m (1..128) rows.
+pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const DType) !void {
     if (m == 0 or m > 128 or ls.len > 8) return error.NotADecodeWindow;
-    var calls: [8]exl3_linear.Call = undefined;
-    var n_exl3: usize = 0;
-    var off: usize = 0;
     for (ls, 0..) |l, i| {
         if (l.fitq != null) {
             const fql = e.fql orelse return error.NoFitqLinearKernels;
@@ -754,22 +540,8 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
             }
             continue;
         }
-        calls[n_exl3] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
-        off += m * l.k;
-        n_exl3 += 1;
+        return error.UnsupportedProjection;
     }
-    if (n_exl3 > 0) {
-        try exl3_linear.rotMany(e.lin, e.s, calls[0..n_exl3], m, true);
-        try exl3_linear.glinear(e.lin, e.s, calls[0..n_exl3], m, ch.gz, true, true);
-    }
-}
-
-/// Exl3Group.rotated on m rows already rotated into each call's xh (a kernel that folds the rotation in wrote them):
-/// the glinear launches alone, each call's counters and folds as given.
-pub fn groupedRotated(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl3_linear.Call) !void {
-    if (m == 0 or m > 128 or calls.len > exl3_linear.gmax) return error.NotADecodeWindow;
-    for (calls) |*c| c.counters = try counterOf(ch, c.layer);
-    try exl3_linear.glinear(e.lin, e.s, calls, m, ch.gz, true, true);
 }
 
 /// The pool's compressed-attention caches (model.py PoolCache: comp, index_k, comp_raw), by kv-source layer: the
@@ -909,7 +681,7 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     }
 }
 
-/// mm(layer, x, out_dtype) of m rows: the prompt GEMM beyond 128 rows, the layer's own group (GROUPED) up to 128.
+/// mm(layer, x, out_dtype) of m rows: FITQ t4/plain8, FP8, or BF16 dense.
 fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize) !void {
     if (l.fitq != null) {
         const fql = e.fql orelse return error.NoFitqLinearKernels;
@@ -932,12 +704,7 @@ fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u6
         }
         return dense.gemmOut(e.dk, e.s, e.blas, l, x, ldx, out, os, m, false, out_bf16);
     }
-    if (m > 128) return exl3_prefill.matmul(e.pf, e.t, ch.ws, l, x, .bf16, ldx, out, out_type, os, m);
-    const dt: exl3_linear.DType = switch (out_type) {
-        .bf16 => .bf16,
-        .fp32 => .f32,
-    };
-    try grouped(e, ch, m, &.{l}, &.{x}, &.{ldx}, &.{out}, &.{os}, &.{dt});
+    return error.UnsupportedProjection;
 }
 
 /// mm of the chunk's rows.
@@ -1065,8 +832,6 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         const fql = e.fql orelse return error.NoFitqLinearKernels;
         const fsc = ch.fql orelse return error.NoFitqLinearScratch;
         try fitq_linear.woa(fql, e.s, lay.wo_a[0..groups], fsc, ch.o, hl * hd, ch.u, uw, n);
-    } else if (n <= 16 and lay.wo_a[0].dense != 0 and groups <= 4 and (if (e.dk) |dk| dk.woa_bf16 != null else false)) {
-        try dense.woaBf16(e.dk.?, e.s, lay.wo_a[0..groups], ch.o, hl * hd, ch.u, uw, n);
     } else if (n > 128) {
         for (lay.wo_a[0..groups], 0..) |wo, g| {
             try mm(e, ch, wo, ch.o + g * gk * 2, hl * hd, ch.u + col * 2, .bf16, uw);
@@ -1083,10 +848,9 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         }
         const lds = [_]usize{ hl * hd, hl * hd, hl * hd, hl * hd };
         const oss = [_]usize{ uw, uw, uw, uw };
-        const dts = [_]exl3_linear.DType{ .bf16, .bf16, .bf16, .bf16 };
+        const dts = [_]DType{ .bf16, .bf16, .bf16, .bf16 };
         try grouped(e, ch, n, lay.wo_a[0..groups], xs[0..groups], lds[0..groups], outs[0..groups], oss[0..groups], dts[0..groups]);
     }
-    if (two2d(e)) |t| return t.woB(e, ch, lay); // 2D: the column partner's groups first, then this pair's columns
     try mm(e, ch, lay.wo_b, ch.u, uw, ch.attnOut(e), .fp32, c.hidden);
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, ch.attnOut(e), c.hidden, ch.attnOut(e), c.hidden, c.hidden, ch.n, false);
@@ -1250,7 +1014,6 @@ pub fn scale(hd: usize) f32 {
 
 /// Comm.gather: [world, n, D] fp32 of every rank's partial, in rank order (`site`: .prompt_attn or .prompt_moe).
 pub fn gather(e: *const Engine, ch: *const Chunk, src: u64, dst: u64, site: coll.Site) !void {
-    if (two2d(e)) |t| return t.quarters(e, src, dst, ch.n, t.ow, 4); // 2D: the same [2, n, D] from the four quarters
     try e.comm.allGather(site, src, dst, ch.n * e.c.hidden, .f32, e.s);
 }
 
@@ -1272,8 +1035,8 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     const n = ch.n;
     const d = c.hidden;
     const sl = e.slots();
-    // the shared expert's id, in every row's last slot: the table's last entry, or past it when it runs alone
-    const shared_id = lay.experts.count - @intFromBool(lay.shared == null);
+    // the shared expert's id, in every row's last slot
+    const shared_id: usize = lay.n_experts;
     var kc: usize = 0;
     if (n <= tri.decode_rows) {
         // a decode-sized chunk: the row-invariant gate (rowmm_gate's chunk sums) and its routing
@@ -1290,83 +1053,27 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     ch.route_in = if (n <= tri.decode_rows) ch.gl else ch.logits;
     ch.route_kc = kc;
     try routeSpans(e, ch, lay, shared_id, sl, kc);
-    if (two2d(e)) |t| {
-        if (lay.shared != null or lay.fitq_experts != null) return error.NotPortedYet; // (a dense shared expert or FITQ on the 2D split)
-        return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
-    }
-    if (lay.fitq_experts) |fex| {
-        const fk = e.fk orelse return error.NoFitqKernels;
-        const fsc = ch.fitq orelse return error.NoFitqScratch;
-        if (n < fitq_experts.prefill_min_rows) {
-            try fitq_experts.decode(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
-        } else {
-            try fitq_experts.prompt(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
-        }
-        if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), n <= 16);
-        return;
-    }
-    var pick = ch.pick;
-    var wts = ch.wts;
-    var xsd = ch.xsd;
-    var xs = ch.xs;
-    if (lay.shared != null) {
-        // the routed slots alone through the table; the shared expert (the last slot, weight 1) after them below
-        try compactSlots(e, ch.pick, ch.wts, ch.pick_r, ch.wts_r, sl, n);
-        pick = ch.pick_r;
-        wts = ch.wts_r;
-        xsd.slots = sl - 1;
-        xs.slots = sl - 1;
-    }
-    // routed(): a chunk of fewer than EXACT_ROWS rows takes the decode window's fused path and scratch
-    if (n < exl3_experts.exact_rows) {
-        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
+    const fex = lay.fitq_experts orelse return error.MissingExperts;
+    const fk = e.fk orelse return error.NoFitqKernels;
+    const fsc = ch.fitq orelse return error.NoFitqScratch;
+    if (n < fitq_experts.prefill_min_rows) {
+        try fitq_experts.decode(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
     } else {
-        try exl3_experts.prompt(e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
-        if (pfHistOn()) try pfHist(e, ch, li, lay.experts.count);
+        try fitq_experts.prompt(fk, e.s, fex, fsc, ch.x, d, ch.pick, ch.wts, sl, ch.moeOut(e), d, n, c.top_k, c.swiglu_limit);
     }
-    if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), false);
-}
-
-/// TF_DS_PF_HIST=1 (debug: synchronizes after every prompt MoE, so never in a timed run): each prompt chunk's routed
-/// rows per expert (the prompt experts' count, meta's offsets) on stderr, one JSON line a layer and chunk.
-fn pfHistOn() bool {
-    const S = struct {
-        var v: ?bool = null;
-    };
-    if (S.v == null) S.v = if (std.c.getenv("TF_DS_PF_HIST")) |x| std.mem.eql(u8, std.mem.span(x), "1") else false;
-    return S.v.?;
-}
-
-fn pfHist(e: *const Engine, ch: *const Chunk, li: usize, ne: usize) !void {
-    if (ne > 1024) return;
-    try e.s.synchronize();
-    var meta: [1025]i32 = undefined;
-    try gpu.copyD2H(e.d, std.mem.sliceAsBytes(meta[0 .. ne + 1]), ch.xs.meta);
-    var buf: [12288]u8 = undefined;
-    var at = (try std.fmt.bufPrint(&buf, "{{\"pf_hist\": {d}, \"start\": {d}, \"rows\": {d}, \"counts\": [", .{ li, ch.start, ch.n })).len;
-    for (0..ne) |i| at += (try std.fmt.bufPrint(buf[at..], "{s}{d}", .{ if (i == 0) "" else ",", meta[i + 1] - meta[i] })).len;
-    at += (try std.fmt.bufPrint(buf[at..], "]}}\n", .{})).len;
-    std.debug.print("{s}", .{buf[0..at]});
-}
-
-/// The routed slots of every row (its first slots - 1: the shared expert is the last) into rows of their own.
-pub fn compactSlots(e: *const Engine, pick: u64, wts: u64, pick_r: u64, wts_r: u64, slots: usize, rows: usize) !void {
-    try e.ops.copyRows(e.s, pick, slots * 4, pick_r, (slots - 1) * 4, (slots - 1) * 4, rows);
-    try e.ops.copyRows(e.s, wts, slots * 4, wts_r, (slots - 1) * 4, (slots - 1) * 4, rows);
+    if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), n <= 16);
 }
 
 /// A shared expert's scratch: gate and up (fp32 [rows, I]) and their activation (bf16 [rows, I]).
 pub const SharedBufs = struct { g: u64, u: u64, h: u64, y: u64 = 0 }; // y: an edited down's rows, fp32 [rows, D]
 
-/// A block's shared expert run alone (weights.Layer.shared: its down dense, or EXL3 and edited) on n rows of x (bf16
-/// [n, D]), added to out (fp32 [n, D], the routed slots' sum: the served sum adds the shared slot, weight 1, last):
-/// gate and up through the EXL3 group (1..128 rows) or the prompt GEMM, the activation in fp32 then bf16 (swiglu), a
-/// dense down by the row-invariant GEMV in a window, else hipBLAS; an EXL3 down as gate / up, then its edit (edit.zig).
+/// A block's shared expert run on n rows of x (bf16 [n, D]), added to out (fp32 [n, D], the routed slots' sum):
+/// FP8 decode windows fuse gate + up + SwiGLU; wider chunks / dense projections run grouped or GEMM + swiglu, then w2.
 pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x: u64, n: usize, b: SharedBufs, out: u64, window: bool) !void {
     const d = e.c.hidden;
     const iw: usize = sh.w1.n;
     const dk = e.dk orelse return error.NoDenseKernels;
-    const has_fused_sh = if (sh.w1.fp8_scales != 0) (sh.w3.fp8_scales != 0 and dk.fp8_shared_swiglu != null) else (sh.w3.fp8_scales == 0 and dk.shared_swiglu != null);
+    const has_fused_sh = sh.w1.fp8_scales != 0 and sh.w3.fp8_scales != 0 and dk.fp8_shared_swiglu != null;
     if (n <= 16 and sh.w1.dense != 0 and sh.w3.dense != 0 and has_fused_sh) {
         try dense.sharedSwiglu(dk, e.s, sh.w1, sh.w3, x, d, b.h, iw, n, e.c.swiglu_limit);
     } else {
@@ -1533,15 +1240,9 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
     const prof = eh.io != null;
     var tq = try engramRows(e, ch, eh, li, seq, false, true);
     const ek = ch.engramOut(e, ew.n); // where engramRows wrote the projection (TP2 on HIP: in place)
-    // 2D chunks past the rings: the pair's sum then the pairs' bf16 halves (Two.engramSum), the same bits
-    const psum = if (two2d(e)) |two| two.rings == null or n >= 64 else false;
-    if (psum) {
-        try two2d(e).?.engramSum(e, ek, ch.ekg, ch.kv, n);
-    } else {
-        if (two2d(e)) |two| try two.quarters(e, ek, ch.ekg, n, two.ew, 4) else try e.comm.allGather(.at(.prompt_engram, li), ek, ch.ekg, n * ew.n, .f32, e.s);
-    }
+    try e.comm.allGather(.at(.prompt_engram, li), ek, ch.ekg, n * ew.n, .f32, e.s);
     if (prof) eh.p_x += lap(e, eh, &tq);
-    try engramGate(e, ch, eh, li, if (psum) .summed else .whole, &tq);
+    try engramGate(e, ch, eh, li, .whole, &tq);
 }
 
 /// engramApply up to its gather: the pending MoE post, the rows (read ahead when fillChunk's thread has them: a
@@ -1620,8 +1321,7 @@ pub fn engramGate(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, gath
     const n = ch.n;
     if (gathered != .summed) {
         if (e.world != 2) return notPorted(@src()); // Comm.sum of more ranks: acc += g[r]
-        // 2D (model.py esum): this node's columns of its rank's projection; the quarters give both ranks' whole ones
-        const en = if (two2d(e)) |two| two.engramWidth() else (lay.engram_wkv orelse return error.NotAnEngramLayer).n;
+        const en = (lay.engram_wkv orelse return error.NotAnEngramLayer).n;
         if (gathered == .halves) {
             const hb = (en / 2) * 2;
             for (0..2) |q| try e.ops.copyRows(e.s, halvesSums(ch, en) + q * n * hb, hb, ch.kv + q * hb, en * 2, hb, n);
@@ -1649,7 +1349,7 @@ pub fn engramGate(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, gath
 /// n x en fp32 the phase-0 gather, the bf16 phase-1 gather after it. engramApply (fillWhole, the layer gate) keeps the
 /// whole exchange.
 pub fn engramHalves(e: *const Engine) bool {
-    return gpu.backend == .hip and two2d(e) == null and e.world == 2;
+    return gpu.backend == .hip and e.world == 2;
 }
 
 pub const EngramXchg = struct { send: u64, recv: u64, count: usize, dtype: coll.DType };
@@ -1706,37 +1406,30 @@ fn engramPeer(e: *const Engine, li: usize) ?weights.Linear {
 }
 
 /// engramHalves' rows exchange (model.zig, TF_DS_ENGRAM_ROWS): each rank keeps the peer's projection of its own column
-/// half, gathered once here: either the peer's BF16 dense column half (ew.dense != 0, chunked to avoid inflating
-/// TcpColl staging buffers) or EXL3 strips + svh + suh, so phase 0 moves n x K bf16 rows instead of n x en / 2 fp32
-/// projections (-88% phase-0 wire traffic, bit-identical math). Both ranks reach the same choice: a layer whose linears
-/// differ in K/K2/dense, is FITQ, or whose rows and projection do not fit phase 0's space keeps the projections exchange.
+/// half, gathered once here (FP8 or BF16 dense column half, chunked to avoid inflating TcpColl staging buffers), so
+/// phase 0 moves n x K bf16 rows instead of n x en / 2 fp32 projections (-88% phase-0 wire traffic, bit-identical math).
 pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
     const r: usize = e.comm.rank;
     const ne = @min(2, e.c.engram_layers.slice().len);
     for (e.c.engram_layers.slice()[0..ne], 0..) |li16, j| {
         const li: usize = li16;
         const ew = e.w.layers[li].engram_wkv orelse continue;
-        if (ew.fitq != null) continue; // FITQ engram_wkv keeps the projections exchange
-        const is_dense = ew.dense != 0;
-        const is_fp8 = is_dense and ew.fp8_scales != 0;
+        if (ew.fitq != null or ew.dense == 0) continue; // only FP8/BF16 dense engram_wkv uses rows exchange
+        const is_fp8 = ew.fp8_scales != 0;
         const mine = colHalf(ew, 1 - r); // the peer's columns, as the peer projects this rank's rows with them
         const raw_wb: usize = if (is_fp8)
             @as(usize, mine.n) * @as(usize, ew.k)
-        else if (is_dense)
-            @as(usize, mine.n) * @as(usize, ew.k) * 2
         else
-            (mine.n / 128) * @as(usize, @intCast(exl3_linear.strides(ew)[1])) * 4;
+            @as(usize, mine.n) * @as(usize, ew.k) * 2;
         const raw_sb: usize = if (is_fp8) @as(usize, mine.n) * (@as(usize, ew.k) / 32) else 0;
         const wb = std.mem.alignForward(usize, raw_wb, 256);
         const sb = std.mem.alignForward(usize, raw_sb, 256);
-        const vb: usize = if (is_dense) 0 else std.mem.alignForward(usize, @as(usize, mine.n) * 2, 256);
-        const ub: usize = if (is_dense) 0 else std.mem.alignForward(usize, @as(usize, ew.k) * 2, 256);
-        // the headers first: k, n, k2, plan_n, dense (0=exl3, 1=bf16, 2=fp8), the block's bytes
-        const Hdr = extern struct { k: u32, n: u32, k2: u32, plan_n: u32, dense: u32, bytes: u32, pad: [58]u32 = @splat(0) };
+        // headers: k, n, dense (1=bf16, 2=fp8), total bytes
+        const Hdr = extern struct { k: u32, n: u32, dense: u32, bytes: u32, pad: [60]u32 = @splat(0) };
         const hb = @sizeOf(Hdr);
-        const dense_tag: u32 = if (is_fp8) 2 else if (is_dense) 1 else 0;
-        const bytes: usize = if (is_fp8) raw_wb + raw_sb else if (is_dense) raw_wb else hb + wb + vb + ub;
-        const hdr: Hdr = .{ .k = ew.k, .n = mine.n, .k2 = ew.k2, .plan_n = mine.plan_n, .dense = dense_tag, .bytes = @intCast(bytes) };
+        const dense_tag: u32 = if (is_fp8) 2 else 1;
+        const bytes: usize = if (is_fp8) raw_wb + raw_sb else raw_wb;
+        const hdr: Hdr = .{ .k = ew.k, .n = mine.n, .dense = dense_tag, .bytes = @intCast(bytes) };
         const hbuf = try a.take(2 * hb);
         try upload(e, hbuf + r * hb, &hdr, hb);
         try e.comm.allGather(.at(.prompt_engram, li), hbuf + r * hb, hbuf, hb / 4, .u32, e.s);
@@ -1744,82 +1437,58 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
         var hs: [2]Hdr = undefined;
         try gpu.copyD2H(e.d, std.mem.asBytes(&hs), hbuf);
         const ph = hs[1 - r];
-        if (ph.k != hdr.k or ph.k2 != hdr.k2 or ph.n != hdr.n or ph.bytes != hdr.bytes or ph.dense != hdr.dense) continue;
-        // a row's rows (world x K bf16) and peer projection (en / 2 fp32) within phase 0's en fp32, the alignment's 256
-        // bytes spare
+        if (ph.k != hdr.k or ph.n != hdr.n or ph.bytes != hdr.bytes or ph.dense != hdr.dense) continue;
         if (2 * @as(usize, ew.k) * 2 + @as(usize, ew.n) / 2 * 4 + 256 > @as(usize, ew.n) * 4) continue;
-        if (is_dense) {
-            if (raw_wb % 4 != 0 or mine.dense % 16 != 0) continue;
-            if (is_fp8 and (raw_sb % 4 != 0 or mine.fp8_scales == 0)) continue;
-            const peer_dst = try a.take(wb);
-            const peer_sc: u64 = if (is_fp8) try a.take(sb) else 0;
-            // Exchange in <=4 MiB chunks (fits tcp_proxy slots: dual-cable GPU-direct, 0 MiB tcp_host pinned growth)
-            // with send == own inside a temporary 8 MiB staging buffer so only the peer half stays in the arena.
-            const chunk_cap: usize = 4 * 1024 * 1024;
-            var stage = try gpu.DeviceBuffer.alloc(e.d, 2 * chunk_cap);
-            defer {
-                e.s.synchronize() catch {};
-                stage.free();
-            }
-            var off: usize = 0;
-            while (off < raw_wb) {
-                const len: usize = @min(chunk_cap, raw_wb - off);
-                const own = stage.ptr + r * len;
-                try gpu.copyD2DAsync(e.d, e.s.handle, own, mine.dense + off, len);
-                try e.comm.allGather(.at(.prompt_engram, li), own, stage.ptr, len / 4, .u32, e.s);
-                try gpu.copyD2DAsync(e.d, e.s.handle, peer_dst + off, stage.ptr + (1 - r) * len, len);
-                try e.s.synchronize();
-                off += len;
-            }
-            if (is_fp8) {
-                var soff: usize = 0;
-                while (soff < raw_sb) {
-                    const len: usize = @min(chunk_cap, raw_sb - soff);
-                    const own = stage.ptr + r * len;
-                    try gpu.copyD2DAsync(e.d, e.s.handle, own, mine.fp8_scales + soff, len);
-                    try e.comm.allGather(.at(.prompt_engram, li), own, stage.ptr, len / 4, .u32, e.s);
-                    try gpu.copyD2DAsync(e.d, e.s.handle, peer_sc + soff, stage.ptr + (1 - r) * len, len);
-                    try e.s.synchronize();
-                    soff += len;
-                }
-            }
-            e.engram_peer[j] = .{ .words = 0, .suh = 0, .svh = 0, .k = ph.k, .n = ph.n, .k2 = 0, .dense = peer_dst, .fp8_scales = peer_sc };
-            std.log.info("dsv41: engramPeerLoad layer {d}: {s} peer half ({d}x{d}, {d} MiB)", .{ li, if (is_fp8) "fp8" else "dense", ph.n, ph.k, (wb + sb) / (1024 * 1024) });
-            continue;
+        if (raw_wb % 4 != 0 or mine.dense % 16 != 0) continue;
+        if (is_fp8 and (raw_sb % 4 != 0 or mine.fp8_scales == 0)) continue;
+        const peer_dst = try a.take(wb);
+        const peer_sc: u64 = if (is_fp8) try a.take(sb) else 0;
+        // Exchange in <=4 MiB chunks (fits tcp_proxy slots: dual-cable GPU-direct, 0 MiB tcp_host pinned growth)
+        // with send == own inside a temporary 8 MiB staging buffer so only the peer half stays in the arena.
+        const chunk_cap: usize = 4 * 1024 * 1024;
+        var stage = try gpu.DeviceBuffer.alloc(e.d, 2 * chunk_cap);
+        defer {
+            e.s.synchronize() catch {};
+            stage.free();
         }
-        const buf = try a.take(2 * bytes);
-        const own = buf + r * bytes;
-        try gpu.copyD2DAsync(e.d, e.s.handle, own, hbuf + r * hb, hb);
-        try gpu.copyD2DAsync(e.d, e.s.handle, own + hb, mine.words, raw_wb);
-        try gpu.copyD2DAsync(e.d, e.s.handle, own + hb + wb, mine.svh, @as(usize, mine.n) * 2);
-        try gpu.copyD2DAsync(e.d, e.s.handle, own + hb + wb + vb, ew.suh, @as(usize, ew.k) * 2);
-        try e.comm.allGather(.at(.prompt_engram, li), own, buf, bytes / 4, .u32, e.s);
-        try e.s.synchronize();
-        const peer = buf + (1 - r) * bytes;
-        e.engram_peer[j] = .{ .words = peer + hb, .svh = peer + hb + wb, .suh = peer + hb + wb + vb, .k = ph.k, .n = ph.n, .k2 = ph.k2, .plan_n = ph.plan_n };
+        var off: usize = 0;
+        while (off < raw_wb) {
+            const len: usize = @min(chunk_cap, raw_wb - off);
+            const own = stage.ptr + r * len;
+            try gpu.copyD2DAsync(e.d, e.s.handle, own, mine.dense + off, len);
+            try e.comm.allGather(.at(.prompt_engram, li), own, stage.ptr, len / 4, .u32, e.s);
+            try gpu.copyD2DAsync(e.d, e.s.handle, peer_dst + off, stage.ptr + (1 - r) * len, len);
+            try e.s.synchronize();
+            off += len;
+        }
+        if (is_fp8) {
+            var soff: usize = 0;
+            while (soff < raw_sb) {
+                const len: usize = @min(chunk_cap, raw_sb - soff);
+                const own = stage.ptr + r * len;
+                try gpu.copyD2DAsync(e.d, e.s.handle, own, mine.fp8_scales + soff, len);
+                try e.comm.allGather(.at(.prompt_engram, li), own, stage.ptr, len / 4, .u32, e.s);
+                try gpu.copyD2DAsync(e.d, e.s.handle, peer_sc + soff, stage.ptr + (1 - r) * len, len);
+                try e.s.synchronize();
+                soff += len;
+            }
+        }
+        e.engram_peer[j] = .{ .k = ph.k, .n = ph.n, .dense = peer_dst, .fp8_scales = peer_sc };
+        std.log.info("dsv41: engramPeerLoad layer {d}: {s} peer half ({d}x{d}, {d} MiB)", .{ li, if (is_fp8) "fp8" else "dense", ph.n, ph.k, (wb + sb) / (1024 * 1024) });
     }
 }
 
-/// Column half `half` of a linear (N a multiple of 256): its 128-column strips' words and its svh, with the whole
-/// linear's decode plan (plan_n), so each column is computed exactly as by the whole.
+/// Column half `half` of a dense/FP8 linear (N a multiple of 256).
 fn colHalf(l: weights.Linear, half: usize) weights.Linear {
     const hn = l.n / 2;
     var p = l;
-    if (l.dense != 0) {
-        if (l.fp8_scales != 0) {
-            p.dense = l.dense + half * hn * @as(u64, l.k);
-            p.fp8_scales = l.fp8_scales + half * hn * @as(u64, l.k / 32);
-        } else {
-            p.dense = l.dense + half * hn * @as(u64, l.k) * 2;
-        }
-        p.n = hn;
-        return p;
+    if (l.fp8_scales != 0) {
+        p.dense = l.dense + half * hn * @as(u64, l.k);
+        p.fp8_scales = l.fp8_scales + half * hn * @as(u64, l.k / 32);
+    } else {
+        p.dense = l.dense + half * hn * @as(u64, l.k) * 2;
     }
-    const s = exl3_linear.strides(l);
-    p.words = l.words + half * (hn / 128) * @as(u64, @intCast(s[1])) * 4;
-    p.svh = l.svh + half * hn * 2;
     p.n = hn;
-    p.plan_n = if (l.plan_n != 0) l.plan_n else l.n;
     return p;
 }
 
@@ -1936,7 +1605,6 @@ pub fn head(e: *const Engine, ch: *Chunk) !void {
     try tri_basic.collapseNorm(e.t, last_h, last_pre, e.w.norm, ch.head_x, c.eps, 1, c.hidden);
     const hl = e.w.head;
     try mmRows(e, ch, 1, hl, ch.head_x, c.hidden, ch.headOut(e), .fp32, hl.n);
-    if (two2d(e)) |t| return t.quarters(e, ch.head_l, ch.head_g, 1, t.hw, 4); // 2D: the vocabulary quarters, TP2's layout
     try e.comm.allGather(.at(.prompt_head, e.w.layers.len), ch.headOut(e), ch.head_g, hl.n, .f32, e.s);
 }
 

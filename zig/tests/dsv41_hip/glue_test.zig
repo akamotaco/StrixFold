@@ -1013,37 +1013,32 @@ fn crossCheck(r: *Receipt, x: *const Cross) !void {
     try r.expect(bad == 0, "{d} operations disagree with glue.* outside NaN payloads", .{bad});
 }
 
-/// w-exl3's EXL3 kernels bound as the model binds them (hip_load.exl3Prefill / exl3Linear / exl3Experts: every kit entry
-/// of those ids with the family's parameter list, AbiMismatch otherwise), and every specialization the TP2 checkpoint
-/// reaches present (ADAPTER section 10: unpack and glinear k2 {8, 10, 12, 16}, glinear at 4 and 8 warps; grouped_mma,
-/// grouped_rows and grouped_cp epilogues 1 and 2 for the K2 ranges (8, 8) and (2, 10)). The kernels' arithmetic is
-/// graded on real tensors by w-exl3's harness (contract per numerics.json); this checks the binding.
-fn exl3Bindings(r: *Receipt, e: *const Env) !void {
-    const cb = 2;
-    var pf = try hip_load.exl3Prefill(e.kit);
-    defer pf.unload();
-    var lg = try hip_load.exl3Linear(e.kit);
-    defer lg.unload();
-    var xk = try hip_load.exl3Experts(e.kit);
-    defer xk.unload();
-    var missing: usize = 0;
-    for ([_]usize{ 8, 10, 12, 16 }) |k2| {
-        if (pf.unpack[k2][cb] == null) missing += 1;
-        for (lg.glinear[k2][cb]) |g| if (g == null) {
-            missing += 1;
-        };
-    }
-    for ([_]usize{ 0, 1 }) |rg| {
-        if (xk.mma[rg] == null) missing += 1;
-        if (xk.rows[rg] == null) missing += 1;
-        for (xk.cp[rg]) |c| if (c == null) {
-            missing += 1;
-        };
-    }
+/// FITQ/dense/FP8 kernels bound as the model binds them (hip_load.dense / fitqExperts / fitqLinear) and
+/// glue.l2_prefetch exercised on a small device buffer so every glue.* entry runs under strict mode.
+fn fitqBindings(r: *Receipt, e: *const Env) !void {
+    const dk = try hip_load.dense(e.kit);
+    const fk = try hip_load.fitqExperts(e.kit);
+    const fql = try hip_load.fitqLinear(e.kit);
+    try r.expect(dk != null, "dense/fp8 kit kernels bound", .{});
+    try r.expect(fk != null, "fitq.moe.* kit kernels bound", .{});
+    try r.expect(fql != null, "fitq.lin.* kit kernels bound", .{});
+    try r.expect(e.o.l2_prefetch != null, "glue.l2_prefetch bound", .{});
+    var buf = try gpu.DeviceBuffer.alloc(e.d, 4096);
+    defer buf.free();
+    try buf.fill8(0x5a, null);
+    var pf: dsv41.ops.Prefetch = .{};
+    pf.ptr[0] = buf.ptr;
+    pf.bytes[0] = 4096;
+    pf.n = 1;
+    try e.o.l2Prefetch(e.s, pf);
+    try e.s.synchronize();
     var n_entries: usize = 0;
-    for (e.kit.entries) |entry| n_entries += @intFromBool(std.mem.startsWith(u8, entry.k.id, "exl3."));
-    r.note("{d} exl3 kit entries bound with the family's parameter lists; {d} of the 29 TP2 specializations missing", .{ n_entries, missing });
-    try r.expect(missing == 0, "exl3 specializations missing: {d}", .{missing});
+    for (e.kit.entries) |entry| {
+        if (std.mem.startsWith(u8, entry.k.id, "dense.") or std.mem.startsWith(u8, entry.k.id, "fp8.") or std.mem.startsWith(u8, entry.k.id, "fitq.")) {
+            n_entries += 1;
+        }
+    }
+    r.note("{d} dense/fp8/fitq kit entries bound with the family's parameter lists; glue.l2_prefetch launched on 4096 B", .{n_entries});
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -1090,7 +1085,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("markov_race", markovRace, &env);
     try r.run("clock", clock, &env);
     try r.run("hipblas_fp64", hipblas, &env);
-    try r.run("exl3_bindings", exl3Bindings, &env);
+    try r.run("fitq_bindings", fitqBindings, &env);
     for (crosses.items) |spec| {
         const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return error.BadCross; // --cross LABEL=DIR
         const cx: Cross = .{ .e = &env, .io = io, .label = spec[0..eq], .dir = spec[eq + 1 ..] };

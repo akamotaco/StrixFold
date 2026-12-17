@@ -98,7 +98,7 @@ pub fn buildKit(b: *std.Build, o: Options, tool: *std.Build.Step.Compile, kit: [
     run.addArg("--hipcc-version-file");
     run.addFileArg(version);
     for (hip_flags) |f| run.addArgs(&.{ "--flag", f });
-    for ([_][]const u8{ "registry.json", "abi.h" }) |name| {
+    for ([_][]const u8{ "registry.json", "abi.h", "fitq_common.cuh" }) |name| {
         run.addArg("--input");
         run.addPrefixedFileArg(b.fmt("{s}=", .{name}), b.path(b.fmt("zig/kernels/hip/dsv41/{s}", .{name})));
     }
@@ -129,6 +129,7 @@ pub fn codeObject(b: *std.Build, o: Options, src: []const u8, name: []const u8, 
     const run = b.addSystemCommand(&.{ o.hipcc, b.fmt("--offload-arch={s}", .{o.arch}) });
     run.addFileInput(version);
     run.addFileInput(b.path("zig/kernels/hip/dsv41/abi.h"));
+    run.addFileInput(b.path("zig/kernels/hip/dsv41/fitq_common.cuh"));
     run.addArgs(&hip_flags);
     run.addArg(b.fmt("--rocm-path={s}", .{o.rocm}));
     run.addArg(b.fmt("--rocm-device-lib-path={s}", .{o.device_lib}));
@@ -213,7 +214,7 @@ fn readelfNotes(b: *std.Build, o: Options, object: std.Build.LazyPath) std.Build
 }
 
 /// The dsv41 kit's HIP sources (registry.json, kit "dsv41") and their code objects' names.
-const native_sources = [_][2][]const u8{ .{ "glue.hip", "glue.hsaco" }, .{ "aux.hip", "aux.hsaco" }, .{ "aux_attn.hip", "aux_attn.hsaco" }, .{ "aux_index.hip", "aux_index.hsaco" }, .{ "aux_hc.hip", "aux_hc.hsaco" }, .{ "exl3.hip", "exl3.hsaco" }, .{ "exl3_pf.hip", "exl3_pf.hsaco" }, .{ "coll.hip", "coll.hsaco" }, .{ "aux_gate.hip", "aux_gate.hsaco" }, .{ "aux_rope.hip", "aux_rope.hsaco" }, .{ "dense.hip", "dense.hsaco" }, .{ "fp8.hip", "fp8.hsaco" }, .{ "fitq_moe.hip", "fitq_moe.hsaco" }, .{ "fitq_linear.hip", "fitq_linear.hsaco" }, .{ "aux_markov.hip", "aux_markov.hsaco" }, .{ "vision.hip", "vision.hsaco" } };
+const native_sources = [_][2][]const u8{ .{ "glue.hip", "glue.hsaco" }, .{ "aux.hip", "aux.hsaco" }, .{ "aux_attn.hip", "aux_attn.hsaco" }, .{ "aux_index.hip", "aux_index.hsaco" }, .{ "aux_hc.hip", "aux_hc.hsaco" }, .{ "coll.hip", "coll.hsaco" }, .{ "aux_gate.hip", "aux_gate.hsaco" }, .{ "aux_rope.hip", "aux_rope.hsaco" }, .{ "dense.hip", "dense.hsaco" }, .{ "fp8.hip", "fp8.hsaco" }, .{ "fitq_moe.hip", "fitq_moe.hsaco" }, .{ "fitq_linear.hip", "fitq_linear.hsaco" }, .{ "aux_markov.hip", "aux_markov.hsaco" }, .{ "vision.hip", "vision.hsaco" } };
 
 /// The engine graph of a HIP server or its host tests: the shared tokenizer, core, lanes and engine API, the HIP `gpu`
 /// module, the dsv41 family over them, and native/hip.zig (the engine host) as `native_engines`.
@@ -390,7 +391,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     gpu_test.dependOn(&b.addInstallArtifact(vision_check, .{ .dest_dir = .{ .override = install_test } }).step);
     gpu_test.dependOn(noNvidia(b, vision_check));
 
-    // the serve kit: glue.hip and aux.hip (and w-exl3's sources as they land), w-tri's Triton kit with -Dhip-triton-kit,
+    // the serve kit: FITQ/FP8/dense/glue/aux HIP sources plus w-tri's Triton kit with -Dhip-triton-kit,
     // every kernel the registry requires for dsv41 checked when a model opens it
     const serve_kit = buildKit(b, o, tool, "dsv41", &native_sources, .{ .triton = triton_kit });
     const kit_dir = b.fmt("native-hip/share/tensorfold/hip/{s}/dsv41", .{o.arch});

@@ -180,12 +180,11 @@ pub const Ops = struct {
         try gpu.launch.launch(o.cand_fast, .{ .grid = .{ .x = blocks(nb, 256), .y = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
     }
 
-    /// Every 128-byte line of `pf`'s ranges touched into L2 (CUDA: one block of 128 threads; HIP: the kit's
-    /// exl3.l2_prefetch, 40 blocks of 256, 16-byte loads that allocate in the memory-side cache); writes nothing.
+    /// Every 128-byte line of `pf`'s ranges touched into L2 (HIP: the kit's
+    /// glue.l2_prefetch, 40 blocks of 256, 16-byte loads that allocate in the memory-side cache); writes nothing.
     pub fn l2Prefetch(o: *const Ops, s: gpu.Stream, pf: Prefetch) !void {
         if (pf.n == 0) return;
-        // the served decode settings (exl3/prefetch.py): 3 us before the first wave, waves of 128 chunks of 8 KiB
-        // at 230 GB/s (TF_EXL3_L2_DELAY_NS, TF_EXL3_L2_RATE_GBPS), one block
+        // 3 us before the first wave, waves of 128 chunks of 8 KiB at 230 GB/s
         const delay_ns: c_longlong = 3000;
         const wave_ns: c_longlong = @intFromFloat(128.0 * 8192.0 / 230.0);
         var a: gpu.Args = .{};

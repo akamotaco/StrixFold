@@ -45,7 +45,7 @@ const vision_mod = if (gpu.features.vision) @import("vision.zig") else struct {
 };
 
 pub const model_type = "deepseek_v41";
-pub const formats: []const []const u8 = &.{"exl3-mul1"};
+pub const formats: []const []const u8 = &.{"fitq"};
 /// The Python lane's default window; the server's --context moves it up to the model's 1,048,576.
 pub const default_context: i64 = 262144;
 pub const max_segments: u32 = 1;
@@ -350,9 +350,9 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.VisionUnsupported => "image input is not implemented on this backend: serve text only (TF_DS_MODALITIES=text)",
         error.BadModalities => "TF_DS_MODALITIES: text or text_image",
         error.NoCollective => "this build has no collectives transport for the ranks yet (HIP: w-link's TCP transport, model.Options.open_coll)",
-        error.MissingKernel => "the kernel kit lacks a kernel this configuration reaches (the log names its id; EXL3's are w-exl3's exl3.* entries)",
+        error.MissingKernel => "the kernel kit lacks a kernel this configuration reaches (the log names its id)",
         error.NoVerbsRdma => "TF_RDMA_DEVICES: the verbs RDMA ring is CUDA's; this build exchanges over its collectives transport",
-        error.NoL2Prefetch => "TF_DS_L2_PREFETCH needs the kit's L2 prefetch kernel (CUDA: tf_ds_l2_prefetch_kernel; HIP: exl3.l2_prefetch), and this kit has none",
+        error.NoL2Prefetch => "TF_DS_L2_PREFETCH needs the kit's L2 prefetch kernel (HIP: glue.l2_prefetch), and this kit has none",
         error.GraphsNeedCapturableCollective => "TF_DS_GRAPHS=1 needs a collectives transport that runs inside graphs; this one does not: unset it",
         error.NoStructures => "structured output needs the checkpoint's tokenizer.json as a byte-level BPE vocabulary (the engine's log says why it was not read)",
         error.BadStructure => "the request's structure does not compile (the engine's log has the compiler's words)",

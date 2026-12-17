@@ -1,25 +1,20 @@
-//! Dense bf16 projections (weights.Linear.dense): decode / verify windows through dense.hip's row-invariant K-staggered
-//! GEMVs (WCols=2 for K >= 5120 && N >= 1024 or K >= 2048 && N >= 8192 [e.g. engram.wkv 25600x3072], else WCols=1;
-//! fused shared_swiglu and woa_bf16), prompt chunks through native gfx1151 WMMA BF16->FP32 GEMMs (replacing rocBLAS's
-//! scalar BSS fallback) or hipBLAS GemmEx (for BF16 outputs where rocBLAS already uses MI16x16x16 WMMA).
+//! Dense BF16 and native FP8 E4M3fn + UE8M0 projections (weights.Linear.dense / fp8_scales): decode / verify windows
+//! through row-invariant K-staggered GEMVs (WCols=1; fused fp8_shared_swiglu), prompt chunks through native gfx1151
+//! WMMA GEMMs (replacing rocBLAS's scalar BSS fallback) or hipBLAS GemmEx.
 const std = @import("std");
 const gpu = @import("gpu");
 const weights = @import("weights.zig");
 const blas = @import("blas.zig");
 
-/// dense.hip's kernels (hip_load.zig binds them; absent from a kit without the dense group).
+/// dense.hip / fp8.hip's kernels (hip_load.zig binds them; absent from a kit without the dense group).
 pub const Kernels = struct {
     gemv: gpu.Function,
     swiglu: gpu.Function,
     edit: ?gpu.Function = null,
     gemv_bf16: ?gpu.Function = null,
-    gemv_w2: ?gpu.Function = null,
-    gemv_bf16_w2: ?gpu.Function = null,
-    shared_swiglu: ?gpu.Function = null,
-    woa_bf16: ?gpu.Function = null,
     gemm_wmma_128_f32: ?gpu.Function = null,
     gemm_wmma_64_f32: ?gpu.Function = null,
-    // fp8.hip's native FP8 E4M3fn + UE8M0 (block-32) kernels (dispatched when Linear.fp8_scales != 0).
+    // fp8.hip's native FP8 E4M3fn + UE8M0 (block-32) and Q4_0 MoE kernels (dispatched when Linear.fp8_scales != 0).
     fp8_gemv: ?gpu.Function = null,
     fp8_gemv_bf16: ?gpu.Function = null,
     fp8_shared_swiglu: ?gpu.Function = null,
@@ -27,19 +22,12 @@ pub const Kernels = struct {
     fp8_gemm_wmma_128_bf16: ?gpu.Function = null,
     fp8_gemm_wmma_64_f32: ?gpu.Function = null,
     fp8_gemm_wmma_64_bf16: ?gpu.Function = null,
-    fp8_moe_gateup: ?gpu.Function = null,
-    fp8_moe_down: ?gpu.Function = null,
     fp8_moe_q4_gateup: ?gpu.Function = null,
     fp8_moe_q4_down: ?gpu.Function = null,
 };
 
-/// Output columns a WCols=1 / WCols=2 GEMV block owns (8 waves of 1 or 2).
+/// Output columns a WCols=1 GEMV block owns (8 waves of 1).
 pub const block_cols_w1 = 8;
-pub const block_cols_w2 = 16;
-
-fn useW2(l: weights.Linear) bool {
-    return (l.k >= 5120 and l.n >= 1024) or (l.k >= 2048 and l.n >= 8192);
-}
 
 /// y [rows, l.n] fp32 (rows ldy floats apart) = x [rows, l.k] bf16 (rows ldx elements apart) . l^T, or y + that when
 /// `accumulate` (one fp32 add a value).
@@ -73,9 +61,6 @@ pub fn gemv(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx: us
     a.add(@as(i64, @intCast(ldx)));
     a.add(@as(i64, @intCast(ldy)));
     a.add(@as(i32, @intFromBool(accumulate)));
-    if (useW2(l)) if (k.gemv_w2) |f2| {
-        return gpu.launch.launch(f2, .{ .grid = .{ .x = @intCast((l.n + block_cols_w2 - 1) / block_cols_w2) }, .block = .{ .x = 256 } }, s, &a);
-    };
     try gpu.launch.launch(k.gemv, .{ .grid = .{ .x = @intCast((l.n + block_cols_w1 - 1) / block_cols_w1) }, .block = .{ .x = 256 } }, s, &a);
 }
 
@@ -108,40 +93,21 @@ pub fn gemvBf16(k: *const Kernels, s: gpu.Stream, l: weights.Linear, x: u64, ldx
     a.add(@as(i32, @intCast(rows)));
     a.add(@as(i64, @intCast(ldx)));
     a.add(@as(i64, @intCast(ldy)));
-    if (useW2(l)) if (k.gemv_bf16_w2) |f2| {
-        return gpu.launch.launch(f2, .{ .grid = .{ .x = @intCast((l.n + block_cols_w2 - 1) / block_cols_w2) }, .block = .{ .x = 256 } }, s, &a);
-    };
     const f = k.gemv_bf16 orelse return error.MissingKernel;
     try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast((l.n + block_cols_w1 - 1) / block_cols_w1) }, .block = .{ .x = 256 } }, s, &a);
 }
 
-/// Fused shared-expert gate (w1) + up (w3) + SwiGLU -> h [rows, w1.n] bf16 for decode windows.
+/// Fused FP8 shared-expert gate (w1) + up (w3) + SwiGLU -> h [rows, w1.n] bf16 for decode windows.
 pub fn sharedSwiglu(k: *const Kernels, s: gpu.Stream, w1: weights.Linear, w3: weights.Linear, x: u64, ldx: usize, h: u64, ldh: usize, rows: usize, limit: f32) !void {
-    if (w1.dense == 0 or w3.dense == 0) return error.NotDense;
+    if (w1.dense == 0 or w3.dense == 0 or w1.fp8_scales == 0 or w3.fp8_scales == 0) return error.NotDense;
     if (rows == 0) return;
-    if (w1.k != w3.k or w1.n != w3.n or w1.k % 128 != 0 or w1.dense % 16 != 0 or w3.dense % 16 != 0 or ldx < w1.k or ldh < w1.n) return error.UnsupportedShape;
-    if (w1.fp8_scales != 0 or w3.fp8_scales != 0) {
-        if (w1.fp8_scales == 0 or w3.fp8_scales == 0 or ldx % 8 != 0) return error.UnsupportedShape;
-        const f = k.fp8_shared_swiglu orelse return error.MissingKernel;
-        var a: gpu.Args = .{};
-        a.add(w1.dense);
-        a.add(w1.fp8_scales);
-        a.add(w3.dense);
-        a.add(w3.fp8_scales);
-        a.add(x);
-        a.add(h);
-        a.add(@as(i32, @intCast(w1.k)));
-        a.add(@as(i32, @intCast(w1.n)));
-        a.add(@as(i32, @intCast(rows)));
-        a.add(@as(i64, @intCast(ldx)));
-        a.add(@as(i64, @intCast(ldh)));
-        a.add(limit);
-        return gpu.launch.launch(f, .{ .grid = .{ .x = @intCast((w1.n + block_cols_w1 - 1) / block_cols_w1) }, .block = .{ .x = 256 } }, s, &a);
-    }
-    const f = k.shared_swiglu orelse return error.MissingKernel;
+    if (w1.k != w3.k or w1.n != w3.n or w1.k % 128 != 0 or w1.dense % 16 != 0 or w3.dense % 16 != 0 or ldx < w1.k or ldh < w1.n or ldx % 8 != 0) return error.UnsupportedShape;
+    const f = k.fp8_shared_swiglu orelse return error.MissingKernel;
     var a: gpu.Args = .{};
     a.add(w1.dense);
+    a.add(w1.fp8_scales);
     a.add(w3.dense);
+    a.add(w3.fp8_scales);
     a.add(x);
     a.add(h);
     a.add(@as(i32, @intCast(w1.k)));
@@ -151,37 +117,6 @@ pub fn sharedSwiglu(k: *const Kernels, s: gpu.Stream, w1: weights.Linear, w3: we
     a.add(@as(i64, @intCast(ldh)));
     a.add(limit);
     try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast((w1.n + block_cols_w1 - 1) / block_cols_w1) }, .block = .{ .x = 256 } }, s, &a);
-}
-
-/// Fused multi-group (1..4) wo_a BF16->BF16 GEMV for decode windows.
-pub fn woaBf16(k: *const Kernels, s: gpu.Stream, ws: []const weights.Linear, x: u64, ldx: usize, y: u64, ldy: usize, rows: usize) !void {
-    const f = k.woa_bf16 orelse return error.MissingKernel;
-    if (rows == 0 or ws.len == 0) return;
-    if (ws.len > 4) return error.UnsupportedShape;
-    const lk = ws[0].k;
-    const ln = ws[0].n;
-    if (lk % 128 != 0 or ldx < ws.len * lk or ldy < ws.len * ln) return error.UnsupportedShape;
-    var ptrs: [4]u64 = .{ ws[0].dense, ws[0].dense, ws[0].dense, ws[0].dense };
-    for (ws, 0..) |w, i| {
-        if (w.dense == 0) return error.NotDense;
-        if (w.k != lk or w.n != ln or w.dense % 16 != 0) return error.UnsupportedShape;
-        ptrs[i] = w.dense;
-    }
-    var a: gpu.Args = .{};
-    a.add(ptrs[0]);
-    a.add(ptrs[1]);
-    a.add(ptrs[2]);
-    a.add(ptrs[3]);
-    a.add(x);
-    a.add(y);
-    a.add(@as(i32, @intCast(lk)));
-    a.add(@as(i32, @intCast(ln)));
-    a.add(@as(i32, @intCast(ws.len)));
-    a.add(@as(i32, @intCast(rows)));
-    a.add(@as(i64, @intCast(ldx)));
-    a.add(@as(i64, @intCast(ldy)));
-    const total_n = ws.len * ln;
-    try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast((total_n + block_cols_w1 - 1) / block_cols_w1) }, .block = .{ .x = 256 } }, s, &a);
 }
 
 /// Prompt-chunk dense GEMM: native gfx1151 WMMA BF16->FP32 when out_bf16 is false and aligned, else hipBLAS GemmEx.

@@ -1,6 +1,5 @@
-//! One rank's weights on the GPU in the served engine's layouts (weights.py, exl3/linear.py, exl3/experts.py): EXL3
-//! linears in strips, each layer's experts in one trellis buffer with pointer, width and scale tables, the rest as the
-//! loader keeps it. Every device tensor is listed by the Python engine's name for digests against its weights.
+//! One rank's weights on the GPU in the served FITQ/FP8/BF16 layouts: native FITQ t4/plain8 linears, FITQ t3 EP=2
+//! routed experts, Q4_0 DSpark routed experts, and FP8/BF16 dense projections. Every device tensor is listed by name.
 const std = @import("std");
 const gpu = @import("gpu");
 const Config = @import("config.zig").Config;
@@ -31,53 +30,17 @@ pub const FitqLinear = struct {
     stream_bytes: u64, // bytes in `streams` (for paced L2 prefetch)
 };
 
-/// An EXL3 linear in the strips layout: words int32 [N/128, K/16, 8, 8 * bits], fp16 suh [K] and svh [N].
-/// plan_n: the N its decode plan is made for, when not n: a 2D node's column part of a TP2 slice keeps that slice's
-/// plan (linear.py pinned plans), so its columns sum in the slice's K order.
-/// dense: a projection the checkpoint stores as a bf16 weight [N, K] (a fine-tuned pack's wo_b and shared
-/// w2; checkpoint.zig part "dense") or, when fp8_scales != 0, an exact FP8 E4M3fn [N, K] weight with UE8M0
-/// block-32 scales [N, K/32] (parts "fp8_data" and "fp8_scales"): words / suh / svh / k2 zero; dense.zig runs it.
-/// fitq: a native FITQ t4 or plain8 projection (checkpoint part "fitq_meta_i32"); fitq_linear.zig runs it.
-pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, dense: u64 = 0, fp8_scales: u64 = 0, fitq: ?FitqLinear = null };
+/// A linear projection:
+/// - `fitq`: native FITQ `t4` or `plain8` projection (checkpoint part "fitq_meta_i32"); fitq_linear.zig runs it.
+/// - `dense != 0` with `fp8_scales != 0`: FP8 E4M3fn [N, K] + UE8M0 block-32 scales [N, K/32]; dense.zig (fp8.hip) runs it.
+/// - `dense != 0` with `fp8_scales == 0`: BF16 dense weight [N, K]; dense.zig (dense.hip) runs it.
+pub const Linear = struct { k: u32, n: u32, dense: u64 = 0, fp8_scales: u64 = 0, fitq: ?FitqLinear = null };
 
-/// A block's shared expert run alone (its w2 dense, or EXL3 with an edit of its output: not in the grouped experts'
-/// table): gate and up EXL3 by output columns as the table's entries are split, down by input rows.
+/// A block's shared expert (run standalone beside the routed experts).
 pub const SharedFfn = struct { w1: Linear, w3: Linear, w2: Linear, edit: ?Edit = null };
 
 /// edit.zig's edit of one projection's output rows, on the device: r and g fp32 [D] (dense.zig's edit).
 pub const Edit = struct { r: u64, g: u64, alpha: f32 };
-
-/// A layer's routed experts and its shared expert (the last entry), as exl3_experts.prepare lays them out. On a 2D node
-/// (exl3/experts2d.py prepare) gate / up hold its intermediate blocks (width of the half's down_k) and down its
-/// output columns (down_n of dims) over the half's whole intermediate.
-pub const Experts = struct {
-    trellis: u64, // gate trellises of every expert, then up, then down (pack_trellises)
-    gate_ptr: u64, // int64 [E]
-    up_ptr: u64,
-    down_ptr: u64,
-    gate_k2: u64, // int32 [E]: half-bits a value
-    up_k2: u64,
-    down_k2: u64,
-    suh_g: u64, // fp16 [E, D]
-    suh_u: u64,
-    svh_g: u64, // fp16 [E, I]
-    svh_u: u64,
-    suh_d: u64, // fp16 [E, I]: down's input signs on the gate / up blocks here
-    svh_d: u64, // fp16 [E, down_n]
-    count: u32,
-    dims: u32,
-    width: u32,
-    k2_gu: [2]u32,
-    k2_d: [2]u32,
-    /// The K2 values the experts' gate / up (bit K2 of [0]) and down ([1]) hold, when every expert's gate and up share
-    /// one (the AMD kit's prompt experts launch gu and down once a K2: exl3_experts.pfPlan); else null.
-    k2_masks: ?[2]u32 = null,
-    down_k: u32, // down's K: the rank's whole intermediate (width but on a 2D node)
-    down_n: u32, // down's output columns here (dims but on a 2D node)
-    shared_gate: [2]u64 = .{ 0, 0 }, // the shared expert's gate trellis: its first byte and length (the paced L2 prefetch)
-    shared_up: [2]u64 = .{ 0, 0 }, // its up and down trellises the same way (the served "moe" fork reads all three)
-    shared_down: [2]u64 = .{ 0, 0 },
-};
 
 /// A layer's EP=2 FITQ t3 (3.0 bpw) local routed experts (fitq_moe.hip / fitq_experts.zig).
 pub const FitqExperts = struct {
@@ -139,10 +102,10 @@ pub const Layer = struct {
     gate_w: u64 = 0, // [E, d] f16
     gate_b: u64 = 0, // [E] f32
     gate_b_vl: u64 = 0, // [E] f32: the routing bias of image-span tokens (the checkpoint's extra gate_bias_vl)
-    experts: Experts = undefined, // the routed experts and, unless `shared` is set, the shared one last
-    fitq_experts: ?FitqExperts = null, // EP=2 FITQ t3 routed experts (replaces EXL3 `experts` when set)
-    fp8_experts: ?Fp8Experts = null, // TP=2 native FP8 E4M3fn + UE8M0 routed experts (DSpark / FP8 MoE)
-    shared: ?SharedFfn = null, // the shared expert alone (w2 dense or edited): experts.count is the routed experts'
+    n_experts: u32 = 0, // total routed expert count (e.g. 384 main, 128 DSpark)
+    fitq_experts: ?FitqExperts = null, // EP=2 FITQ t3 routed experts
+    fp8_experts: ?Fp8Experts = null, // TP=2 native FP8 / Q4_0 routed experts (DSpark)
+    shared: ?SharedFfn = null, // the shared expert run standalone
     engram_wkv: ?Linear = null, // this rank's hash columns' input rows
     engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
 };
@@ -199,16 +162,6 @@ pub const Source = union(enum) {
         }
     }
 };
-
-/// Trellis int16 [kt, nt, w16] as int32 words [nt / 8, kt, 8, w16 / 2] (linear.py strips): each 128-column block's
-/// tiles in k order. `tile` is one tile's bytes (w16 * 2).
-pub fn strips(src: []const u8, out: []u8, kt: usize, nt: usize, tile: usize) void {
-    for (0..nt / 8) |j| for (0..kt) |i| {
-        const from = (i * nt + j * 8) * tile;
-        const to = (j * kt + i) * 8 * tile;
-        @memcpy(out[to..][0 .. 8 * tile], src[from..][0 .. 8 * tile]);
-    };
-}
 
 /// Fills `buf` from `f` at the aligned offset `base`, in direct reads of at most `piece` (aligned) bytes.
 fn readWhole(f: dio.File, buf: dio.Buffer, base: u64, piece: usize) !void {
@@ -281,23 +234,6 @@ const Loader = struct {
         const e = c.index.get(key) orelse return null;
         if (e.offset < L.span_lo or e.offset + e.bytes > L.span_lo + L.span.len) return null;
         return L.span[@intCast(e.offset - L.span_lo)..][0..@intCast(e.bytes)];
-    }
-
-    /// The cache bytes [lo, hi) holding every part experts() reads of a layer; null without a cache or an entry.
-    fn expertSpan(L: *const Loader, prefixes: []const [3][]u8, pq: anytype) !?[2]u64 {
-        const c = switch (L.src) {
-            .cache => |c| c,
-            .shards => return null,
-        };
-        var kb: [256]u8 = undefined;
-        var lo: u64 = std.math.maxInt(u64);
-        var hi: u64 = 0;
-        for (prefixes) |pp| for (0..3) |j| for ([_][]const u8{ "tr", "suh", "svh" }) |part| {
-            const e = c.index.get(try plan.partKey(&kb, pp[j], pq.cols(j), pq.rows(j), part)) orelse return null;
-            lo = @min(lo, e.offset);
-            hi = @max(hi, e.offset + e.bytes);
-        };
-        return if (hi > lo) .{ lo, hi } else null;
     }
 
     /// Serves the entries in the cache bytes [lo, hi) from one whole read until endSpan; on failure each is read alone.
@@ -465,25 +401,13 @@ const Loader = struct {
         };
     }
 
-    /// linear(prefix, cols, rows): native FP8 E4M3+UE8M0 when "fp8_data", dense bf16 when "dense", native FITQ when "fitq_meta_i32", else Exl3Linear in strips.
+    /// linear(prefix, cols, rows): native FP8 E4M3+UE8M0 when "fp8_data", dense bf16 when "dense", native FITQ when "fitq_meta_i32".
     fn linear(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
         var kb: [256]u8 = undefined;
         if (L.has(try plan.partKey(&kb, prefix, cols, rows, "fp8_data"))) return L.fp8(prefix, cols, rows);
         if (L.has(try plan.partKey(&kb, prefix, cols, rows, "dense"))) return L.dense(prefix, cols, rows);
         if (L.has(try plan.partKey(&kb, prefix, cols, rows, "fitq_meta_i32"))) return L.fitqLinear(prefix, cols, rows);
-        var nb: [256]u8 = undefined;
-        const tr = try L.entry(try plan.partKey(&kb, prefix, cols, rows, "tr"));
-        const t = try L.shape(try plan.partKey(&kb, prefix, cols, rows, "tr"));
-        const kt = t[0];
-        const nt = t[1];
-        const w16 = t[2];
-        if (w16 % 8 != 0 or nt % 8 != 0) return error.UnexpectedTensor;
-        try L.aux.resize(L.gpa, tr.len);
-        strips(tr, L.aux.items, kt, nt, w16 * 2);
-        const words = try L.upload(try std.fmt.bufPrint(&nb, "{s}.words", .{prefix}), L.aux.items);
-        const suh = try L.upload(try std.fmt.bufPrint(&nb, "{s}.suh", .{prefix}), try L.entry(try plan.partKey(&kb, prefix, cols, rows, "suh")));
-        const svh = try L.upload(try std.fmt.bufPrint(&nb, "{s}.svh", .{prefix}), try L.entry(try plan.partKey(&kb, prefix, cols, rows, "svh")));
-        return .{ .words = words, .suh = suh, .svh = svh, .k = @intCast(kt * 16), .n = @intCast(nt * 16), .k2 = @intCast(w16 / 8) };
+        return error.MissingEntry;
     }
 
     /// Whether the source holds `key`.
@@ -512,7 +436,7 @@ const Loader = struct {
             },
         };
         const ptr = try L.upload(try std.fmt.bufPrint(&nb, "{s}.dense", .{prefix}), try L.entry(key));
-        return .{ .words = 0, .suh = 0, .svh = 0, .k = @intCast(nk[1]), .n = @intCast(nk[0]), .k2 = 0, .dense = ptr };
+        return .{ .k = @intCast(nk[1]), .n = @intCast(nk[0]), .dense = ptr };
     }
 
     /// A native FP8 E4M3fn + UE8M0 (block-32) projection: `prefix|cols|rows|fp8_data` (f8e4m3/u8 [N, K]) and `fp8_scales` (u8 [N, K/32]).
@@ -546,7 +470,7 @@ const Loader = struct {
         else
             try L.upload(try std.fmt.bufPrint(&nb, "{s}.fp8_data", .{prefix}), try L.entry(dk));
         const sc_ptr = try L.upload(try std.fmt.bufPrint(&nb, "{s}.fp8_scales", .{prefix}), try L.entry(sk));
-        return .{ .words = 0, .suh = 0, .svh = 0, .k = @intCast(nk[1]), .n = @intCast(nk[0]), .k2 = 0, .dense = data_ptr, .fp8_scales = sc_ptr };
+        return .{ .k = @intCast(nk[1]), .n = @intCast(nk[0]), .dense = data_ptr, .fp8_scales = sc_ptr };
     }
 
     /// A native FITQ projection (`t4` packed or `plain8`): `prefix|cols|rows|fitq_*`.
@@ -581,12 +505,8 @@ const Loader = struct {
         else
             0;
         return .{
-            .words = 0,
-            .suh = 0,
-            .svh = 0,
             .k = k,
             .n = n,
-            .k2 = 0,
             .dense = 0,
             .fitq = .{
                 .kind = kind,
@@ -601,144 +521,6 @@ const Loader = struct {
                 .stream_bytes = stream_bytes,
             },
         };
-    }
-
-    /// A trellis entry's [kt, nt, w16].
-    fn shape(L: *Loader, key: []const u8) ![3]usize {
-        return switch (L.src) {
-            .cache => |c| blk: {
-                const e = c.index.get(key) orelse return error.MissingEntry;
-                if (e.rank != 3) return error.UnexpectedTensor;
-                break :blk .{ e.shape[0], e.shape[1], e.shape[2] };
-            },
-            .shards => |sh| blk: {
-                const s = try checkpoint.describe(sh, key);
-                if (s.rank != 3) return error.UnexpectedTensor;
-                break :blk .{ s.shape[0], s.shape[1], s.shape[2] };
-            },
-        };
-    }
-
-    /// load_block's experts: exl3_parts of w1 / w3 by output columns and w2 by input rows for every expert and the
-    /// shared one, packed as pack_trellises packs them, with prepare's tables. `half`: the rank's intermediate; `gu`:
-    /// gate / up's columns of it here (the half, or a 2D node's blocks); `dcols`: down's output columns (null: all).
-    /// `shared_alone`: the shared expert is loaded apart (Layer.shared), the table holds the routed experts only.
-    fn experts(L: *Loader, p: []const u8, n: usize, half: [2]usize, gu: [2]usize, dcols: ?[2]usize, d: usize, shared_alone: bool) !Experts {
-        const e_count = if (shared_alone) n else n + 1;
-        const width = gu[1] - gu[0];
-        const down_k = half[1] - half[0];
-        const down_n = if (dcols) |dc| dc[1] - dc[0] else d;
-        var kb: [256]u8 = undefined;
-        var nb: [256]u8 = undefined;
-        const prefixes = try L.gpa.alloc([3][]u8, e_count);
-        defer {
-            for (prefixes) |pp| for (pp) |x| L.gpa.free(x);
-            L.gpa.free(prefixes);
-        }
-        for (0..e_count) |e| {
-            const ep = if (e < n) try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{d}", .{ p, e }) else try std.fmt.bufPrint(&nb, "{s}.ffn.shared_experts", .{p});
-            for ([_][]const u8{ "w1", "w3", "w2" }, 0..) |proj, j| prefixes[e][j] = try std.fmt.allocPrint(L.gpa, "{s}.{s}", .{ ep, proj });
-        }
-        // exl3_parts' (cols, rows) of projection j: gate / up by output columns, down by input rows (and on a 2D
-        // node by its output columns too)
-        const Parts = struct {
-            gu: [2]usize,
-            half: [2]usize,
-            dcols: ?[2]usize,
-            fn cols(q: @This(), j: usize) ?[2]usize {
-                return if (j < 2) q.gu else q.dcols;
-            }
-            fn rows(q: @This(), j: usize) ?[2]usize {
-                return if (j == 2) q.half else null;
-            }
-        };
-        const pq: Parts = .{ .gu = gu, .half = half, .dcols = dcols };
-        // the parts below sit together in the cache, expert by expert: read them whole, then visit them in memory
-        if (try L.expertSpan(prefixes, pq)) |extent| L.beginSpan(extent[0], extent[1]);
-        defer L.endSpan();
-        // sizes first: one buffer, gate trellises of every expert, then up, then down
-        const sizes = try L.gpa.alloc(usize, 3 * e_count);
-        defer L.gpa.free(sizes);
-        var total: usize = 0;
-        for (0..3) |j| for (0..e_count) |e| {
-            const key = try plan.partKey(&kb, prefixes[e][j], pq.cols(j), pq.rows(j), "tr");
-            sizes[j * e_count + e] = try L.src.size(key);
-            total += sizes[j * e_count + e];
-        };
-        var buf = try gpu.DeviceBuffer.alloc(L.d, total);
-        errdefer buf.free();
-        const ptrs = try L.gpa.alloc(u64, 3 * e_count);
-        defer L.gpa.free(ptrs);
-        const k2s = try L.gpa.alloc(i32, 3 * e_count);
-        defer L.gpa.free(k2s);
-        var at: usize = 0;
-        for (0..3) |j| for (0..e_count) |e| {
-            const key = try plan.partKey(&kb, prefixes[e][j], pq.cols(j), pq.rows(j), "tr");
-            const tr = try L.entry(key);
-            try buf.upload(at, tr);
-            const t = try L.shape(key);
-            ptrs[j * e_count + e] = buf.ptr + at;
-            k2s[j * e_count + e] = @intCast(t[2] / 8);
-            at += sizes[j * e_count + e];
-        };
-        try L.w.buffers.append(L.gpa, buf);
-        try L.w.named.append(L.gpa, .{ .name = try std.fmt.allocPrint(L.gpa, "{s}.ffn.experts.trellis", .{p}), .ptr = buf.ptr, .len = total });
-        L.w.bytes += total;
-        var x: Experts = undefined;
-        x.trellis = buf.ptr;
-        if (shared_alone) {
-            x.shared_gate = .{ 0, 0 };
-            x.shared_up = .{ 0, 0 };
-            x.shared_down = .{ 0, 0 };
-        } else {
-            x.shared_gate = .{ ptrs[n], sizes[n] }; // j = 0 (gate), e = n (the shared expert)
-            x.shared_up = .{ ptrs[e_count + n], sizes[e_count + n] };
-            x.shared_down = .{ ptrs[2 * e_count + n], sizes[2 * e_count + n] };
-        }
-        x.count = @intCast(e_count);
-        x.dims = @intCast(d);
-        x.width = @intCast(width);
-        x.down_k = @intCast(down_k);
-        x.down_n = @intCast(down_n);
-        const tables = [_]*u64{ &x.gate_ptr, &x.up_ptr, &x.down_ptr };
-        const k2t = [_]*u64{ &x.gate_k2, &x.up_k2, &x.down_k2 };
-        for (0..3) |j| {
-            tables[j].* = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.experts.ptr{d}", .{ p, j }), std.mem.sliceAsBytes(ptrs[j * e_count ..][0..e_count]));
-            k2t[j].* = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.experts.k2{d}", .{ p, j }), std.mem.sliceAsBytes(k2s[j * e_count ..][0..e_count]));
-        }
-        x.k2_gu = .{ std.math.maxInt(u32), 0 };
-        x.k2_d = .{ std.math.maxInt(u32), 0 };
-        for (k2s[0 .. 2 * e_count]) |v| x.k2_gu = .{ @min(x.k2_gu[0], @as(u32, @intCast(v))), @max(x.k2_gu[1], @as(u32, @intCast(v))) };
-        for (k2s[2 * e_count ..]) |v| x.k2_d = .{ @min(x.k2_d[0], @as(u32, @intCast(v))), @max(x.k2_d[1], @as(u32, @intCast(v))) };
-        x.k2_masks = .{ 0, 0 };
-        for (0..e_count) |e| {
-            if (k2s[e] != k2s[e_count + e]) x.k2_masks = null;
-            if (x.k2_masks == null) break;
-            x.k2_masks.?[0] |= @as(u32, 1) << @intCast(k2s[e]);
-            x.k2_masks.?[1] |= @as(u32, 1) << @intCast(k2s[2 * e_count + e]);
-        }
-        // stack(mats, j, n): every expert's scale row in order; suh_d is down's input signs on gate / up's blocks
-        // (experts2d.prepare: the half's [gu - half), all of it but on a 2D node)
-        const off = gu[0] - half[0];
-        const stacks = [_]struct { dst: *u64, proj: usize, part: []const u8, len: usize, src_len: usize, off: usize, name: []const u8 }{
-            .{ .dst = &x.suh_g, .proj = 0, .part = "suh", .len = d, .src_len = d, .off = 0, .name = "suh_g" },
-            .{ .dst = &x.suh_u, .proj = 1, .part = "suh", .len = d, .src_len = d, .off = 0, .name = "suh_u" },
-            .{ .dst = &x.svh_g, .proj = 0, .part = "svh", .len = width, .src_len = width, .off = 0, .name = "svh_g" },
-            .{ .dst = &x.svh_u, .proj = 1, .part = "svh", .len = width, .src_len = width, .off = 0, .name = "svh_u" },
-            .{ .dst = &x.suh_d, .proj = 2, .part = "suh", .len = width, .src_len = down_k, .off = off, .name = "suh_d" },
-            .{ .dst = &x.svh_d, .proj = 2, .part = "svh", .len = down_n, .src_len = down_n, .off = 0, .name = "svh_d" },
-        };
-        for (stacks) |s| {
-            try L.aux.resize(L.gpa, e_count * s.len * 2);
-            for (0..e_count) |e| {
-                const j = s.proj;
-                const row = try L.entry(try plan.partKey(&kb, prefixes[e][j], pq.cols(j), pq.rows(j), s.part));
-                if (row.len != s.src_len * 2) return error.UnexpectedTensor;
-                @memcpy(L.aux.items[e * s.len * 2 ..][0 .. s.len * 2], row[s.off * 2 ..][0 .. s.len * 2]);
-            }
-            s.dst.* = try L.upload(try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{s}", .{ p, s.name }), L.aux.items);
-        }
-        return x;
     }
 
     fn block(L: *Loader, c: Config, s: plan.Split, p: []const u8, i: usize, n_experts: usize) !Layer {
@@ -773,14 +555,8 @@ const Loader = struct {
                 try L.dense(wp, s.woBCols(c), s.range(gl * c.o_lora))
             else
                 try L.linear(wp, s.woBCols(c), s.range(gl * c.o_lora));
-            // an edit applies to the EXL3 weights it was made from, never to a dense pack's
             lay.wo_b_edit = if (i < c.layers) try L.edit(i, .wo_b, c.hidden) else null;
             if (lay.wo_b_edit != null and (lay.wo_b.dense != 0 or lay.wo_b.fitq != null)) return error.EditOfDenseProjection;
-        }
-        if (s.pair != null) {
-            // the 2D column parts keep their TP2 slices' decode plans
-            lay.wq_b.plan_n = @intCast(s.heads(c) * c.head_dim);
-            lay.wo_b.plan_n = @intCast(c.hidden);
         }
         if (c.kv_sources.has(i)) {
             lay.comp_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv", .{p}), null, null);
@@ -814,46 +590,17 @@ const Loader = struct {
         const fp8_w2 = L.has(try plan.partKey(&kb2, try std.fmt.bufPrint(&sb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half, "fp8_data"));
         const has_fitq = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.fitq.meta_i32|None", .{p}));
         const has_q4_exp = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.q4.meta_i32|None", .{p}));
-        const has_fp8_exp = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.fp8.meta_i32|None", .{p}));
-        // an edited down runs apart from the table too, as its EXL3 linear, its output edited before it is added
         const w2_edit = if (i < c.layers) try L.edit(i, .shared_w2, c.hidden) else null;
         if (w2_edit != null and (dense_w2 or fp8_w2)) return error.EditOfDenseProjection;
-        const shared_alone = has_fitq or has_q4_exp or has_fp8_exp or dense_w2 or fp8_w2 or w2_edit != null;
-        if (has_fitq or has_q4_exp or has_fp8_exp) {
-            if (has_fitq) {
-                lay.fitq_experts = try L.fitqExperts(p);
-            } else if (has_q4_exp) {
-                lay.fp8_experts = try L.fp8Experts(p, "q4", true);
-            } else {
-                lay.fp8_experts = try L.fp8Experts(p, "fp8", false);
-            }
-            lay.experts = .{
-                .trellis = 0,
-                .gate_ptr = 0,
-                .up_ptr = 0,
-                .down_ptr = 0,
-                .gate_k2 = 0,
-                .up_k2 = 0,
-                .down_k2 = 0,
-                .suh_g = 0,
-                .suh_u = 0,
-                .svh_g = 0,
-                .svh_u = 0,
-                .suh_d = 0,
-                .svh_d = 0,
-                .count = @intCast(n_experts),
-                .dims = @intCast(c.hidden),
-                .width = @intCast(xp.gu[1] - xp.gu[0]),
-                .k2_gu = .{ 0, 0 },
-                .k2_d = .{ 0, 0 },
-                .k2_masks = null,
-                .down_k = @intCast(xp.half[1] - xp.half[0]),
-                .down_n = @intCast(if (xp.dcols) |dc| dc[1] - dc[0] else c.hidden),
-            };
+        lay.n_experts = @intCast(n_experts);
+        if (has_fitq) {
+            lay.fitq_experts = try L.fitqExperts(p);
+        } else if (has_q4_exp) {
+            lay.fp8_experts = try L.fp8Experts(p, "q4", true);
         } else {
-            lay.experts = try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone);
+            return error.MissingEntry;
         }
-        if (shared_alone) {
+        {
             var pb: [256]u8 = undefined;
             lay.shared = .{
                 .w1 = try L.linear(try std.fmt.bufPrint(&pb, "{s}.ffn.shared_experts.w1", .{p}), xp.gu, null),
@@ -867,7 +614,6 @@ const Loader = struct {
         }
         if (c.engram_layers.has(i)) {
             lay.engram_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)));
-            if (s.pair != null) lay.engram_wkv.?.plan_n = @intCast((c.hc + 1) * c.hidden);
             var kb: [256]u8 = undefined;
             const q = try L.gpa.dupe(u8, try L.entry(try plan.plainKey(&kb, try std.fmt.bufPrint(&nb, "{s}.engram.q_weight", .{p}), .f32)));
             defer L.gpa.free(q);
@@ -895,7 +641,6 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
     w.norm = try L.plain("norm.weight", null);
     const vr = s.headCols(c);
     w.head = try L.linear("head", vr, null);
-    if (s.pair != null) w.head.plan_n = @intCast(s.vocab(c)); // the vocabulary half's plan
     w.vocab_lo = vr[0];
     w.vocab_hi = vr[1];
     w.layers = try gpa.alloc(Layer, c.layers);
@@ -922,17 +667,6 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
     }
     if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read whole in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });
     return w;
-}
-
-test "strips: each 128-column block's tiles in k order" {
-    // kt 2, nt 16 (two blocks of 8 tiles), one byte a tile
-    var src: [32]u8 = undefined;
-    for (&src, 0..) |*x, i| x.* = @intCast(i);
-    var out: [32]u8 = undefined;
-    strips(&src, &out, 2, 16, 1);
-    // block 0: k row 0 tiles 0..7, k row 1 tiles 16..23; block 1: tiles 8..15, then 24..31
-    const want = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31 };
-    try std.testing.expectEqualSlices(u8, &want, &out);
 }
 
 test "rank cache span: entries read whole come back byte for byte, the rest one by one" {

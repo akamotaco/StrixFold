@@ -28,8 +28,6 @@ New families go on the Zig engine: [adding a Zig family](adding-a-zig-family.md)
 one gained, and which code owns it. For the Python engine, frozen at 0.6.5, the contributor guides cover
 [adding an MLX family](adding-a-family.md), [adding a CUDA family](adding-a-cuda-family.md) and
 [CUDA implementation rules](cuda.md).
-[EXL3 weights](exl3.md) and [universal EXL3 experts](exl3-universal-experts.md) describe the shared EXL3
-module every CUDA family can read: any codebook, any width per tensor, one grouped launch per MoE projection.
 
 ## The contract
 

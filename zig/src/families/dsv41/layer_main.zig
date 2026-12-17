@@ -69,8 +69,6 @@ const sampling = dsv41.sampling;
 /// Backend-only types, comptime-gated: a HIP build holds no NCCL, no 2D split and no verbs; a CUDA build no AMD kit.
 const Nccl = if (gpu.backend == .cuda) dsv41.comm.Comm else void;
 const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
-const Two = if (gpu.features.world4) dsv41.prompt2d.Two else void;
-const Rings2d = if (gpu.features.world4 and gpu.features.verbs_rdma) dsv41.ring2d.Rings else void;
 
 const usage = "usage: tf-dsv41-layer MODEL_DIR CACHE_DIR RANK WORLD MASTER_IP PORT REC_DIR [--layers N] [--chunks C] [--check-from F] [--rounds K] [--drafts B] [--engram DIR --token-map FILE] [--dump DIR] [--anchor 0|1] [--keep-going 0|1] [--replay-gather 0|1] [--no-replay-cut 0|1] [--hip-kit DIR] [--kit-dir DIR] [--hc-inline 0|1]\n";
 const chunk_rows = 2048;
@@ -650,7 +648,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer ix.deinit();
     var cache_file = try cache_dir.openFile(io, cache_name, .{});
     defer cache_file.close(io);
-    const sp = try dsv41.prompt2d.split(rank, world); // world 4: the 2D split (prompt2d.zig)
+    const sp = try dsv41.fan.split(rank, world);
     var w = try dsv41.weights.load(gpa, &driver, .{ .cache = .{ .file = cache_file, .index = &ix, .io = io } }, cfg, sp, budgets.len > 0, null);
     defer w.deinit();
     const load_s = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
@@ -685,24 +683,15 @@ pub fn main(init: std.process.Init) !u8 {
     defer if (gpu.backend == .cuda and !replay_gather) nccl.deinit();
     defer if (gpu.backend == .hip and !replay_gather) coll_.close(); // (before the links: defers run in reverse)
 
-    // kernels: CUDA the recording's Triton set, the served extension cubins and the torch-op images; HIP the AMD kit's
-    // (every one the configuration reaches resolved and checked against its metadata, every EXL3 specialization the
-    // weights reach present)
+    // kernels: CUDA the recording's Triton set and torch-op images; HIP the AMD kit's (every one resolved and checked)
     var set: gpu.aot.Set = undefined;
-    var pf: dsv41.exl3_prefill.Kernels = undefined;
-    var lg: dsv41.exl3_linear.Kernels = undefined;
-    var exk: dsv41.exl3_experts.Kernels = undefined;
     var ops: dsv41.ops.Ops = undefined;
     var ex: dsv41.exact.Exact = undefined;
+    var dk: ?dsv41.dense.Kernels = null;
+    var fk: ?dsv41.fitq_experts.Kernels = null;
+    var fql: ?dsv41.fitq_linear.Kernels = null;
     if (gpu.backend == .cuda) {
         set = try gpu.aot.Set.load(gpa, io, &driver, ctx.device, try std.fs.path.join(a, &.{ rec, "aot" }));
-        const lin = try std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ rec, "cubins", "linear.cubin" }), a, .limited(1 << 28), .@"16", null);
-        pf = try dsv41.exl3_prefill.Kernels.load(&driver, lin);
-        const lgc = try std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ rec, "cubins", "linear_grouped.cubin" }), a, .limited(1 << 28), .@"16", null);
-        lg = try dsv41.exl3_linear.Kernels.load(&driver, lgc);
-        const exb = try std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ rec, "cubins", "experts.cubin" }), a, .limited(1 << 28), .@"16", null);
-        const exc = try std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ rec, "cubins", "experts_cb.cubin" }), a, .limited(1 << 28), .@"16", null);
-        exk = try dsv41.exl3_experts.Kernels.load(&driver, exb, exc, dsv41.exl3_linear.codebook_mul1);
         if (!gpu.kernels.available) return error.NoKernelImages;
         ops = try dsv41.ops.Ops.load(&driver, gpu.kernels.torch_pointwise, gpu.kernels.torch_movement, gpu.kernels.dsv41_ops);
         ex = try dsv41.exact.Exact.load(&driver, gpu.kernels.dsv41_torch);
@@ -711,20 +700,16 @@ pub fn main(init: std.process.Init) !u8 {
         set = try gpu.aot.Set.fromKit(gpa, kit);
         ops = try dsv41.hip_load.ops(kit, caps.wall_clock_hz);
         ex = try dsv41.hip_load.exact(kit);
-        pf = try dsv41.hip_load.exl3Prefill(kit);
-        lg = try dsv41.hip_load.exl3Linear(kit);
-        exk = try dsv41.hip_load.exl3Experts(kit);
-        try dsv41.hip_load.coverage(&w, &pf, &lg, &exk);
         aux = try dsv41.hip_load.aux(kit, aux_which);
+        dk = try dsv41.hip_load.dense(kit);
+        fk = try dsv41.hip_load.fitqExperts(kit);
+        fql = try dsv41.hip_load.fitqLinear(kit);
         try w_out.print("{{\"rank\": {d}, \"aux\": \"{s}\"}}\n", .{ rank, aux_which.name(&aux_name) });
         try w_out.flush();
     }
     defer {
         ex.unload();
         ops.unload();
-        exk.unload();
-        lg.unload();
-        pf.unload();
         set.deinit();
     }
 
@@ -771,32 +756,16 @@ pub fn main(init: std.process.Init) !u8 {
     var arena = try prompt.Arena.init(&driver, 5 << 30); // (a 1M pool's caches, the candidate pool's buffers)
     defer arena.deinit();
     var blas_ws_ptr: u64 = undefined;
-    var two: ?Two = null;
-    if (gpu.features.world4 and sp.pair != null) two = try Two.init(&cfg, &w, &arena, sp, chunk_rows);
-    // 2D with --rdma: the rings (their infos go round over NCCL world 4)
-    var rdma_mod: ?gpu.Module = null;
-    defer if (rdma_mod) |*m| m.unload();
-    var rdma_rings: ?Rings2d = null;
-    defer if (gpu.features.world4 and gpu.features.verbs_rdma) if (rdma_rings) |*r| r.close(gpa);
-    if (gpu.features.world4 and gpu.features.verbs_rdma and two != null and rdma_devices != null) {
-        const image = try std.Io.Dir.cwd().readFileAllocOptions(io, rdma_kernels orelse return error.NoRdmaKernels, a, .limited(1 << 26), .@"16", null);
-        rdma_mod = try gpu.Module.load(&driver, image);
-        var devices: std.ArrayList([]const u8) = .empty;
-        var dit = std.mem.splitScalar(u8, rdma_devices.?, ',');
-        while (dit.next()) |d| try devices.append(a, d);
-        rdma_rings = try Rings2d.open(gpa, &driver, try dsv41.rdma.Kernels.load(rdma_mod.?), devices.items, rank, .{ .max_bytes = 4456448, .gid_index = 5 }, &nccl, stream);
-        two.?.rings = &rdma_rings.?;
-    }
     // HIP: host bytes reach the device through a pinned staging ring (prompt.upload)
     var staging: ?gpu.Staging = if (gpu.backend == .hip) try gpu.Staging.init(&driver, 4 << 20) else null;
     defer if (staging) |*x| x.deinit();
-    var eng: prompt.Engine = .{ .d = &driver, .s = stream, .t = .{ .set = &set, .stream = stream, .aux = if (gpu.backend == .hip) &aux else null }, .blas = undefined, .comm = &coll_, .pf = &pf, .lin = &lg, .ex = &exk, .ops = &ops, .exact = &ex, .c = &cfg, .w = &w, .world = sp.world, .plain = rope, .compressed = rope_c, .two = if (gpu.features.world4) (if (two) |*t| t else null) else null, .staging = if (staging) |*x| x else null };
+    var eng: prompt.Engine = .{ .d = &driver, .s = stream, .t = .{ .set = &set, .stream = stream, .aux = if (gpu.backend == .hip) &aux else null }, .blas = undefined, .comm = &coll_, .ops = &ops, .exact = &ex, .c = &cfg, .w = &w, .world = sp.world, .plain = rope, .compressed = rope_c, .staging = if (staging) |*x| x else null, .dk = if (dk) |*k| k else null, .fk = if (fk) |*k| k else null, .fql = if (fql) |*k| k else null };
     // TP2 with --rdma: the decode gathers over the RDMA ring (the served lane's), their bytes checked as NCCL's were
     var tp2_mod: ?gpu.Module = null;
     defer if (tp2_mod) |*mm| mm.unload();
     var tp2_ring: ?*prompt.Ring = null;
     defer if (gpu.features.verbs_rdma) if (tp2_ring) |r| r.destroy(gpa);
-    if (gpu.features.verbs_rdma and two == null and rdma_devices != null) {
+    if (gpu.features.verbs_rdma and rdma_devices != null) {
         tp2_mod = try gpu.Module.load(&driver, gpu.kernels.dsv41_rdma);
         var devices: std.ArrayList([]const u8) = .empty;
         var dit = std.mem.splitScalar(u8, rdma_devices.?, ',');
@@ -1015,9 +984,9 @@ fn ints(run: *Run, p: ?*const Point) ![]const i64 {
     return std.mem.bytesAsSlice(i64, bytes);
 }
 
-/// The logits' width: the ranks' vocabulary parts (a 2D rank's part is both pairs' quarters).
+/// The logits' width: the ranks' vocabulary parts.
 fn vocabOf(eng: *const prompt.Engine) usize {
-    return eng.world * (if (prompt.two2d(eng)) |t| t.hw[0] + t.hw[1] else eng.w.head.n);
+    return eng.world * eng.w.head.n;
 }
 
 /// The index of the first largest of n fp32 values on the device (torch.argmax's choice).
@@ -1329,8 +1298,7 @@ fn runChunk(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *co
             if (checked) {
                 run.phase = "engram";
                 const eg = fx.find(after, "Comm.gather", null, "in1") orelse return report(w_out, rank, li, "engram fixture", error.NoLayerFixture);
-                // (2D: the projection here is a column part of the rank's; the gather below holds the ranks' whole ones)
-                if (prompt.two2d(eng) == null and !try run.check(try std.fmt.bufPrint(&label_buf, "L{d} engram projection", .{li}), eg, ch.engramOut(eng, eng.w.layers[li].engram_wkv.?.n))) return false;
+                if (!try run.check(try std.fmt.bufPrint(&label_buf, "L{d} engram projection", .{li}), eg, ch.engramOut(eng, eng.w.layers[li].engram_wkv.?.n))) return false;
                 if (!try run.check(try std.fmt.bufPrint(&label_buf, "L{d} engram gather", .{li}), fx.find(after, "Comm.gather", null, "out"), ch.ekg)) return false;
                 after = eg.call;
             }
@@ -1406,8 +1374,7 @@ fn runChunk(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *co
         prompt.head(eng, ch) catch |err| return report(w_out, rank, li, "head", err);
         if (checked) {
             const hg = fx.find(after, "Comm.gather", null, "in1") orelse return report(w_out, rank, li, "head fixture", error.NoLayerFixture);
-            // (2D: the columns here are a quarter of the rank's; the gather holds both ranks' halves)
-            if (prompt.two2d(eng) == null and !try run.check("head columns", hg, ch.headOut(eng))) return false;
+            if (!try run.check("head columns", hg, ch.headOut(eng))) return false;
             if (!try run.check("head gather", fx.find(after, "Comm.gather", null, "out"), ch.head_g)) return false;
             if (!try run.check("prompt logits", fx.find(call - 1, "Model.forward", null, "out"), ch.head_g)) return false;
         }

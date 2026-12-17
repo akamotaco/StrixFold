@@ -11,19 +11,15 @@ const Config = @import("config.zig").Config;
 const rank_cache = @import("rank_cache.zig");
 const weights = @import("weights.zig");
 const prompt = @import("prompt.zig");
-const prompt2d = @import("prompt2d.zig");
 const round = @import("round.zig");
 const draft = @import("draft.zig");
 const engram = @import("engram.zig");
 const engram_io = @import("engram_io.zig");
 const engram_aio = @import("engram_aio.zig");
-const exl3_prefill = @import("exl3_prefill.zig");
-const exl3_linear = @import("exl3_linear.zig");
 const dense = @import("dense.zig");
 const fitq_experts = @import("fitq_experts.zig");
 const fitq_linear = @import("fitq_linear.zig");
 const edit_mod = @import("edit.zig");
-const exl3_experts = @import("exl3_experts.zig");
 const ops_mod = @import("ops.zig");
 const exact = @import("exact.zig");
 const blas = @import("blas.zig");
@@ -46,7 +42,6 @@ pub const default_modalities: Modalities = if (gpu.backend == .cuda and gpu.feat
 
 /// CUDA-only state (gpu.features): NCCL behind the collectives, the four-node split, its RDMA rings. Empty on HIP.
 const Nccl = if (gpu.backend == .cuda) comm_mod.Comm else void;
-const TwoNode = if (gpu.features.world4) prompt2d.Two else void;
 const Rings2d = if (gpu.features.world4 and gpu.features.verbs_rdma) ring2d.Rings else void;
 const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
 
@@ -179,9 +174,6 @@ pub const Model = struct {
     rdma_mod: ?gpu.Module = null, // the RDMA kernels (TP2's ring or world 4's rings)
     ring: ?*prompt.Ring = null,
     set: gpu.aot.Set,
-    pf: exl3_prefill.Kernels,
-    lg: exl3_linear.Kernels,
-    exk: exl3_experts.Kernels,
     ops: ops_mod.Ops,
     ex: exact.Exact,
     rope_buf: gpu.DeviceBuffer,
@@ -255,15 +247,12 @@ pub const Model = struct {
     kit_dir: []const u8 = "",
     engram_dir: ?[]const u8 = null,
     token_map: ?[]const u8 = null,
-    // world 4: the 2D split's exchanges (prompt2d.zig, TP4's), with the RDMA rings when asked
-    two: ?TwoNode = null,
     rdma_rings: ?Rings2d = null,
 
-    /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens NCCL
-    /// and sets up every buffer. Needs `ctx` current on this thread.
+    /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens the
+    /// collectives and sets up every buffer. Needs `ctx` current on this thread.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, o: Options) !*Model {
-        if (o.world != 2 and o.world != 4) return error.BadWorld; // TP2, or the four-node 2D split (prompt2d.zig)
-        if (o.world == 4 and !gpu.features.world4) return error.BadWorld; // the 2D split is CUDA's
+        if (o.world != 2) return error.BadWorld; // FITQ TP2/EP2 only
         if (o.rdma_devices != null and !gpu.features.verbs_rdma) return error.NoVerbsRdma;
         if (o.prefetch and gpu.backend != .hip and !gpu.features.l2_prefetch) return error.NoL2Prefetch;
         if (o.modalities == .text_image and !gpu.features.vision) return error.VisionUnsupported;
@@ -321,7 +310,6 @@ pub const Model = struct {
         m.ring = null;
         m.graphs = null;
         m.pgraphs = null;
-        m.two = null;
         m.rdma_rings = null;
         m.ch2 = null;
         // every rank alike (the plan text carries it)
@@ -430,15 +418,9 @@ pub const Model = struct {
         errdefer if (m.rdma_mod) |*x| x.unload();
 
         if (gpu.backend == .cuda) {
-            // kernels: the recorded Triton set, the served extension cubins, the torch-op images
+            // kernels: the recorded Triton set and the torch-op images
             m.set = try gpu.aot.Set.load(gpa, io, d, ctx.device, o.aot_dir orelse try std.fs.path.join(a, &.{ o.kit_dir, "aot" }));
             errdefer m.set.deinit();
-            m.pf = try exl3_prefill.Kernels.load(d, try readKit(a, io, o.kit_dir, "linear.cubin"));
-            errdefer m.pf.unload();
-            m.lg = try exl3_linear.Kernels.load(d, try readKit(a, io, o.kit_dir, "linear_grouped.cubin"));
-            errdefer m.lg.unload();
-            m.exk = try exl3_experts.Kernels.load(d, try readKit(a, io, o.kit_dir, "experts.cubin"), try readKit(a, io, o.kit_dir, "experts_cb.cubin"), exl3_linear.codebook_mul1);
-            errdefer m.exk.unload();
             if (!gpu.kernels.available) return error.NoKernelImages;
             m.ops = try ops_mod.Ops.load(d, gpu.kernels.torch_pointwise, gpu.kernels.torch_movement, gpu.kernels.dsv41_ops);
             errdefer m.ops.unload();
@@ -450,21 +432,15 @@ pub const Model = struct {
             errdefer m.set.deinit();
             m.ops = try hip_load.ops(m.kit, caps.wall_clock_hz);
             m.ex = try hip_load.exact(m.kit);
-            m.pf = try hip_load.exl3Prefill(m.kit);
-            m.lg = try hip_load.exl3Linear(m.kit);
-            m.exk = try hip_load.exl3Experts(m.kit);
             m.aux = try hip_load.aux(m.kit, m.aux_which);
             var nb: [32]u8 = undefined;
             std.log.info("dsv41: w-tri's HIP kernels in place of Triton: {s} (TF_DS_AUX)", .{m.aux_which.name(&nb)});
-            // every specialization these weights reach, now rather than at its first launch (the sets hold only the
-            // kit's functions: the set's errdefer above is all there is to undo)
-            try hip_load.coverage(&m.w, &m.pf, &m.lg, &m.exk);
             m.dk = try hip_load.dense(m.kit);
             m.fk = try hip_load.fitqExperts(m.kit);
             m.fql = try hip_load.fitqLinear(m.kit);
         }
         errdefer m.unloadKernels();
-        // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's exl3.l2_prefetch
+        // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's glue.l2_prefetch
         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
         // a checkpoint with dense projections or FITQ experts needs dense.hip / fitq_moe.hip kernels
@@ -494,12 +470,9 @@ pub const Model = struct {
                 return error.MissingKernel;
             }
             if (lay.fp8_experts) |fex| {
-                const ok = if (fex.is_q4)
-                    (m.dk != null and m.dk.?.fp8_moe_q4_gateup != null and m.dk.?.fp8_moe_q4_down != null and m.fk != null)
-                else
-                    (m.dk != null and m.dk.?.fp8_moe_gateup != null and m.dk.?.fp8_moe_down != null and m.fk != null);
+                const ok = fex.is_q4 and m.dk != null and m.dk.?.fp8_moe_q4_gateup != null and m.dk.?.fp8_moe_q4_down != null and m.fk != null;
                 if (!ok) {
-                    std.log.err("layer {d} has FP8/Q4 routed experts and the kit is missing fp8.moe_* / fitq.moe.* kernels", .{lay.idx});
+                    std.log.err("layer {d} has Q4 routed experts and the kit is missing fp8.moe_q4_* / fitq.moe.* kernels", .{lay.idx});
                     return error.MissingKernel;
                 }
             }
@@ -516,12 +489,9 @@ pub const Model = struct {
                     return error.MissingKernel;
                 }
                 if (lay.fp8_experts) |fex| {
-                    const ok = if (fex.is_q4)
-                        (m.dk != null and m.dk.?.fp8_moe_q4_gateup != null and m.dk.?.fp8_moe_q4_down != null and m.fk != null)
-                    else
-                        (m.dk != null and m.dk.?.fp8_moe_gateup != null and m.dk.?.fp8_moe_down != null and m.fk != null);
+                    const ok = fex.is_q4 and m.dk != null and m.dk.?.fp8_moe_q4_gateup != null and m.dk.?.fp8_moe_q4_down != null and m.fk != null;
                     if (!ok) {
-                        std.log.err("dspark layer {d} has FP8/Q4 routed experts and the kit is missing fp8.moe_* / fitq.moe.* kernels", .{lay.idx});
+                        std.log.err("dspark layer {d} has Q4 routed experts and the kit is missing fp8.moe_q4_* / fitq.moe.* kernels", .{lay.idx});
                         return error.MissingKernel;
                     }
                 }
@@ -569,29 +539,12 @@ pub const Model = struct {
 
         m.arena = try prompt.Arena.init(d, o.arena_bytes);
         errdefer m.arena.deinit();
-        // world 4 (layer_main's setup): the 2D exchanges' buffers, and with rdma_devices their rings (whose infos go
-        // round over NCCL world 4)
         errdefer if (gpu.features.world4 and gpu.features.verbs_rdma) if (m.rdma_rings) |*x| x.close(gpa);
-        if (gpu.features.world4 and sp.pair != null) {
-            m.two = try prompt2d.Two.init(c, &m.w, &m.arena, sp, chunk_rows);
-            if (o.rdma_devices) |devs| {
-                const image: []const u8 = if (o.rdma_kernels) |path|
-                    try std.Io.Dir.cwd().readFileAllocOptions(io, path, a, .limited(1 << 26), .@"16", null)
-                else if (gpu.kernels.available) gpu.kernels.dsv41_rdma else return error.NoRdmaKernels;
-                m.rdma_mod = try gpu.Module.load(d, image);
-                var devices: std.ArrayList([]const u8) = .empty;
-                var dit = std.mem.splitScalar(u8, devs, ',');
-                while (dit.next()) |x| try devices.append(a, x);
-                m.rdma_rings = try ring2d.Rings.open(gpa, d, try rdma.Kernels.load(m.rdma_mod.?), devices.items, o.rank, .{ .max_bytes = ring_bytes, .gid_index = try rdma.servedGidIndex() }, &m.nccl, m.stream);
-                m.two.?.rings = &m.rdma_rings.?;
-            }
-        }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .fk = if (m.fk) |*k| k else null, .fql = if (m.fql) |*k| k else null };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .fk = if (m.fk) |*k| k else null, .fql = if (m.fql) |*k| k else null };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
         if (m.split_min > 0) {
-            if (m.two != null) return error.SplitNeedsTp2;
             for (c.engram_layers.slice()) |l| if (l >= c.layers / 2) return error.SplitEngramPastCut;
         }
         const caps = chunkCaps(m.split_min); // (the handshake's chunk_caps)
@@ -679,7 +632,7 @@ pub const Model = struct {
         if (m.split_min > 0 and m.split_zip and m.engram_rows and m.eh != null and prompt.engramHalves(&m.eng)) try prompt.engramPeerLoad(&m.eng, &m.arena);
         m.host_pos = try a.alloc(i64, chunk_rows);
         m.ids64 = try a.alloc(i64, chunk_rows);
-        m.vocab = sp.world * (if (gpu.features.world4) (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n) else m.w.head.n); // 2D: both pairs' parts
+        m.vocab = sp.world * m.w.head.n;
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
         return m;
     }
@@ -735,9 +688,6 @@ pub const Model = struct {
     fn unloadKernels(m: *Model) void {
         m.ex.unload();
         m.ops.unload();
-        m.exk.unload();
-        m.lg.unload();
-        m.pf.unload();
         m.set.deinit();
     }
 
@@ -871,10 +821,6 @@ pub const Model = struct {
         try stream.synchronize();
         try r.start();
         return r;
-    }
-
-    fn readKit(a: std.mem.Allocator, io: std.Io, kit: []const u8, name: []const u8) ![]const u8 {
-        return std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ kit, "cubins", name }), a, .limited(1 << 28), .@"16", null);
     }
 
     /// The link to the other rank (rank 0's to rank 1, rank 1's to rank 0).

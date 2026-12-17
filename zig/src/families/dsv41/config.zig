@@ -240,16 +240,16 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8, why: *Why) !Config {
     return c;
 }
 
-/// The checkpoint formats our kernels read: EXL3 (mul1 codebook) or FITQ (explicit "fitq" or unmodified
-/// DeepSeek-V4.1 fp8+fp4 source config accompanying a FITQ rank cache).
+/// The checkpoint format our kernels read: FITQ (explicit "fitq", or unmodified DeepSeek-V4.1 fp8+fp4 source config
+/// accompanying a FITQ rank cache).
 fn quantization(top: std.json.ObjectMap, why: *Why) !void {
     const q = top.get("quantization_config") orelse {
-        why.set("config.json declares no quantization_config; the native DeepSeek-V4.1 kernels read EXL3 or FITQ checkpoints", .{});
+        why.set("config.json declares no quantization_config; the native DeepSeek-V4.1 kernels read FITQ checkpoints", .{});
         return error.UnsupportedQuantization;
     };
     const m = if (q == .object) q.object.get("quant_method") else null;
     if (m == null or m.? != .string) {
-        why.set("config.json's quant_method is missing; expected exl3 or fitq", .{});
+        why.set("config.json's quant_method is missing; expected fitq", .{});
         return error.UnsupportedQuantization;
     }
     if (std.mem.eql(u8, m.?.string, "fitq")) return;
@@ -257,15 +257,8 @@ fn quantization(top: std.json.ObjectMap, why: *Why) !void {
         const ed = q.object.get("expert_dtype");
         if (ed != null and ed.? == .string and std.mem.eql(u8, ed.?.string, "fp4")) return;
     }
-    if (!std.mem.eql(u8, m.?.string, "exl3")) {
-        why.set("config.json's quant_method is not exl3 or fitq; the native DeepSeek-V4.1 kernels read EXL3 or FITQ checkpoints", .{});
-        return error.UnsupportedQuantization;
-    }
-    const cb = q.object.get("codebook");
-    if (cb == null or cb.? != .string or !std.mem.eql(u8, cb.?.string, "mul1")) {
-        why.set("config.json's EXL3 codebook is not mul1; the served kernels were built for mul1", .{});
-        return error.UnsupportedQuantization;
-    }
+    why.set("config.json's quant_method is not fitq; the native DeepSeek-V4.1 kernels read FITQ checkpoints", .{});
+    return error.UnsupportedQuantization;
 }
 
 /// The shapes the served kernels and our TP2 split (DESIGN.md section 2) are built for.
@@ -283,10 +276,10 @@ pub fn checkShapes(c: Config, why: *Why) !void {
     }
 }
 
-/// The fields our checkpoint's config.json has (DeepSeek-V4.1-Flash, EXL3 2.9 bpw mul1), trimmed to what parse reads.
+/// The fields our checkpoint's config.json has (DeepSeek-V4.1-Flash, FITQ), trimmed to what parse reads.
 pub const test_config =
     \\{"model_type": "deepseek_v41", "bos_token_id": 0, "eos_token_id": 1, "image_token_id": 129264,
-    \\ "quantization_config": {"quant_method": "exl3", "codebook": "mul1"},
+    \\ "quantization_config": {"quant_method": "fitq"},
     \\ "text_config": {"vocab_size": 129280, "hidden_size": 5120, "moe_intermediate_size": 2304,
     \\  "num_hidden_layers": 40, "num_attention_heads": 64, "head_dim": 512, "qk_rope_head_dim": 64,
     \\  "q_lora_rank": 1280, "o_lora_rank": 1024, "o_groups": 8, "swiglu_limit": 10.0, "rms_norm_eps": 1e-20,
@@ -327,12 +320,15 @@ test "refuse other model types, other quantization and other shapes" {
     const other = try std.mem.replaceOwned(u8, a, test_config, "\"deepseek_v41\"", "\"deepseek_v4\"");
     defer a.free(other);
     try std.testing.expectError(error.NotDeepSeekV41, parse(a, other, &why));
-    const fp8 = try std.mem.replaceOwned(u8, a, test_config, "\"quant_method\": \"exl3\"", "\"quant_method\": \"fp8\"");
+    const fp8 = try std.mem.replaceOwned(u8, a, test_config, "\"quant_method\": \"fitq\"", "\"quant_method\": \"fp8\"");
     defer a.free(fp8);
     try std.testing.expectError(error.UnsupportedQuantization, parse(a, fp8, &why));
-    const mcg = try std.mem.replaceOwned(u8, a, test_config, "\"mul1\"", "\"mcg\"");
-    defer a.free(mcg);
-    try std.testing.expectError(error.UnsupportedQuantization, parse(a, mcg, &why));
+    const exl3 = try std.mem.replaceOwned(u8, a, test_config, "\"quant_method\": \"fitq\"", "\"quant_method\": \"exl3\", \"codebook\": \"mul1\"");
+    defer a.free(exl3);
+    try std.testing.expectError(error.UnsupportedQuantization, parse(a, exl3, &why));
+    const src_fp8_fp4 = try std.mem.replaceOwned(u8, a, test_config, "\"quant_method\": \"fitq\"", "\"quant_method\": \"fp8\", \"expert_dtype\": \"fp4\"");
+    defer a.free(src_fp8_fp4);
+    _ = try parse(a, src_fp8_fp4, &why);
     const wide = try std.mem.replaceOwned(u8, a, test_config, "\"num_experts_per_tok\": 6", "\"num_experts_per_tok\": 8");
     defer a.free(wide);
     try std.testing.expectError(error.UnsupportedShapes, checkShapes(try parse(a, wide, &why), &why));

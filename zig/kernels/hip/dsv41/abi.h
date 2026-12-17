@@ -42,7 +42,7 @@ TF_DS_ASSERT(offsetof(tf_ds_abi_mixed, pad0) == 51, "pad0");
 TF_DS_ASSERT(offsetof(tf_ds_abi_mixed, u32) == 52, "u32");
 TF_DS_ASSERT(offsetof(tf_ds_abi_mixed, f64) == 56, "f64");
 
-/* ABI test: a kernarg as large as EXL3's grouped-linear arguments today (GArgs, 1424 bytes). */
+/* ABI test: a large 1424-byte by-value kernarg struct. */
 typedef struct {
     uint64_t w[176];
     int32_t n;
@@ -55,190 +55,6 @@ TF_DS_ASSERT(offsetof(tf_ds_abi_big, n) == 1408, "n");
 TF_DS_ASSERT(offsetof(tf_ds_abi_big, m) == 1412, "m");
 TF_DS_ASSERT(offsetof(tf_ds_abi_big, discard) == 1416, "discard");
 TF_DS_ASSERT(offsetof(tf_ds_abi_big, pad0) == 1420, "pad0");
-
-/* EXL3 (w-exl3's kernels): the by-value arguments of the CUDA kernels the family's launchers pack, field for field
- * (exl3_linear.zig GLayer / GArgs / RLayer / RArgs, exl3_experts.zig DecodeEpi; hip_load.zig checks those Zig structs
- * against these at compile time). The padding is explicit here and implicit (the same bytes) in Zig. */
-#define TF_DS_EXL3_GMAX 8
-
-/* one layer of glinear's group (linear_grouped.cu GLayer) */
-typedef struct {
-    uint64_t xh;
-    uint64_t T;
-    uint64_t svh;
-    uint64_t bias;
-    uint64_t y;
-    uint64_t Z;
-    uint64_t counters;
-    int64_t ldx;
-    int64_t ldy;
-    int64_t stride_k;
-    int64_t stride_nb;
-    int32_t y_dtype;
-    int32_t K;
-    int32_t N;
-    int32_t SK;
-    int32_t first;
-    int32_t pad0;
-    uint64_t rsuh;
-    uint64_t rxh;
-    int64_t ldr;
-    int32_t roff;
-    int32_t pad1;
-    uint64_t rcos;
-    uint64_t rsin;
-    uint64_t rpos;
-    int32_t rhd;
-    int32_t rrd;
-} tf_ds_exl3_glayer;
-TF_DS_ASSERT(sizeof(tf_ds_exl3_glayer) == 176, "tf_ds_exl3_glayer size");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, xh) == 0, "xh");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, T) == 8, "T");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, svh) == 16, "svh");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, bias) == 24, "bias");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, y) == 32, "y");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, Z) == 40, "Z");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, counters) == 48, "counters");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, ldx) == 56, "ldx");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, ldy) == 64, "ldy");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, stride_k) == 72, "stride_k");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, stride_nb) == 80, "stride_nb");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, y_dtype) == 88, "y_dtype");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, K) == 92, "K");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, N) == 96, "N");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, SK) == 100, "SK");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, first) == 104, "first");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, pad0) == 108, "pad0");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, rsuh) == 112, "rsuh");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, rxh) == 120, "rxh");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, ldr) == 128, "ldr");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, roff) == 136, "roff");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, pad1) == 140, "pad1");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, rcos) == 144, "rcos");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, rsin) == 152, "rsin");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, rpos) == 160, "rpos");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, rhd) == 168, "rhd");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_glayer, rrd) == 172, "rrd");
-
-/* exl3.glinear's one parameter (GArgs) */
-typedef struct {
-    tf_ds_exl3_glayer l[TF_DS_EXL3_GMAX];
-    int32_t n;
-    int32_t M;
-    int32_t discard;
-    int32_t pad0;
-} tf_ds_exl3_gargs;
-TF_DS_ASSERT(sizeof(tf_ds_exl3_gargs) == 1424, "tf_ds_exl3_gargs size");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_gargs, n) == 1408, "n");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_gargs, M) == 1412, "M");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_gargs, discard) == 1416, "discard");
-
-/* one layer of rot_many (RLayer) */
-typedef struct {
-    uint64_t x;
-    uint64_t suh;
-    uint64_t xh;
-    int64_t ldx;
-    int32_t x_dtype;
-    int32_t K;
-    int32_t first;
-    int32_t pad0;
-} tf_ds_exl3_rlayer;
-TF_DS_ASSERT(sizeof(tf_ds_exl3_rlayer) == 48, "tf_ds_exl3_rlayer size");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_rlayer, x) == 0, "x");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_rlayer, suh) == 8, "suh");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_rlayer, xh) == 16, "xh");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_rlayer, ldx) == 24, "ldx");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_rlayer, x_dtype) == 32, "x_dtype");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_rlayer, K) == 36, "K");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_rlayer, first) == 40, "first");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_rlayer, pad0) == 44, "pad0");
-
-/* exl3.rot_many's one parameter (RArgs) */
-typedef struct {
-    tf_ds_exl3_rlayer l[TF_DS_EXL3_GMAX];
-    int32_t n;
-    int32_t M;
-} tf_ds_exl3_rargs;
-TF_DS_ASSERT(sizeof(tf_ds_exl3_rargs) == 392, "tf_ds_exl3_rargs size");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_rargs, n) == 384, "n");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_rargs, M) == 388, "M");
-
-/* exl3.experts.grouped_cp's epilogue (experts_grouped.cuh DecodeEpi, its defaults: act_mode 1, store_y 1) */
-typedef struct {
-    uint64_t pick;
-    int32_t E;
-    int32_t pad0;
-    uint64_t svh_g;
-    uint64_t svh_u;
-    uint64_t suh_d;
-    uint64_t xd;
-    float limit;
-    int32_t act_mode;
-    uint64_t svh_d;
-    uint64_t y;
-    uint64_t wts;
-    uint64_t add;
-    uint64_t out;
-    int32_t store_y;
-    int32_t pad1;
-    uint64_t cnt;
-    uint64_t ready;
-    uint64_t ready_cnt;
-    uint64_t epoch;
-    int32_t discard;
-    int32_t pad2;
-} tf_ds_exl3_decode_epi;
-TF_DS_ASSERT(sizeof(tf_ds_exl3_decode_epi) == 144, "tf_ds_exl3_decode_epi size");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, pick) == 0, "pick");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, E) == 8, "E");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, pad0) == 12, "pad0");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, svh_g) == 16, "svh_g");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, svh_u) == 24, "svh_u");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, suh_d) == 32, "suh_d");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, xd) == 40, "xd");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, limit) == 48, "limit");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, act_mode) == 52, "act_mode");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, svh_d) == 56, "svh_d");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, y) == 64, "y");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, wts) == 72, "wts");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, add) == 80, "add");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, out) == 88, "out");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, store_y) == 96, "store_y");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, pad1) == 100, "pad1");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, cnt) == 104, "cnt");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, ready) == 112, "ready");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, ready_cnt) == 120, "ready_cnt");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, epoch) == 128, "epoch");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, discard) == 136, "discard");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_decode_epi, pad2) == 140, "pad2");
-
-/* exl3.pf_experts.* (w-pf's prompt experts, exl3_pf.hip; exl3_experts.zig PfArgs and pfPlan; w-pf's TfDsExl3PfMoeArgs):
- * the experts of one prompt chunk, the shared expert the table's last. Tables as weights.zig Experts: pointer tables
- * int64 [E] to checkpoint-layout trellises, K2 tables int32 [E] (gate's equal up's), suh_g, suh_u [E, d], svh_g,
- * svh_u, suh_d [E, i], svh_d [E, d] fp16 stacked; x [r, ldx] (x_fmt 0 fp16, 1 bf16); ids int32, wts fp32 [r, slots];
- * scratch xg, xu fp16 [r * slots, d], xd fp16 [r * slots, i], z fp32 [r * slots, d], order int32 [r * slots], jobs
- * int32 [3 * maxjobs], meta int32 [2 * 1025]; out fp32 [r, ldo] = (out if accumulate, else 0) then the fma chain over
- * each row's slots in slot order of wts * the slot's output. A gu / down kernel (_k<K2>) runs the jobs of the experts
- * whose gate (down) K2 is its own. */
-typedef struct {
-    uint64_t gate_ptr, up_ptr, down_ptr;
-    uint64_t gate_k2, up_k2, down_k2;
-    uint64_t suh_g, suh_u, svh_g, svh_u, suh_d, svh_d;
-    uint64_t x, ids, wts;
-    uint64_t xg, xu, xd, z, order, jobs, meta;
-    uint64_t out;
-    uint32_t r, slots, e, d, i, ldx, ldo, maxjobs, nmax, accumulate;
-    float limit;
-    uint32_t x_fmt;
-} tf_ds_exl3_pf_args;
-TF_DS_ASSERT(sizeof(tf_ds_exl3_pf_args) == 232, "tf_ds_exl3_pf_args size");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_pf_args, gate_k2) == 24, "gate_k2");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_pf_args, out) == 176, "out");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_pf_args, r) == 184, "r");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_pf_args, accumulate) == 220, "accumulate");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_pf_args, limit) == 224, "limit");
-TF_DS_ASSERT(offsetof(tf_ds_exl3_pf_args, x_fmt) == 228, "x_fmt");
 
 
 /* w-tri: sparse attention with a sink (aux_attn.hip, tf_ds_aux_sparse_attn_h32_d512). Device addresses: q bf16
@@ -394,7 +210,7 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_rope_heads_args, rd) == 44, "rd");
 TF_DS_ASSERT(offsetof(tf_ds_aux_rope_heads_args, flags) == 48, "flags");
 TF_DS_ASSERT(offsetof(tf_ds_aux_rope_heads_args, pad0) == 52, "pad0");
 
-/* exl3.l2_prefetch's first parameter (ops.zig Prefetch, the CUDA kernel's TfDsPrefetch): up to 16 device ranges, each
+/* glue.l2_prefetch's first parameter (ops.zig Prefetch): up to 16 device ranges, each
  * its first byte and length; the kernel's other two parameters are int64 delay_ns and wave_ns. */
 typedef struct {
     uint64_t ptr[16];

@@ -1,22 +1,13 @@
 //! The family's kernel sets from the AMD kit (HIP builds only: model.zig's HIP branch; a CUDA build never references
-//! this file). The helpers are glue.* (w-arch, glue.hip) and aux.* (w-tri, aux.hip), the EXL3 kernels exl3.* (w-exl3)
-//! in the kit's registry; each is bound with the parameter list its launcher packs (`params`: ops.zig, exact.zig,
-//! exl3_prefill.zig, exl3_linear.zig, exl3_experts.zig), so a kernel whose compiled arguments differ from that packing
-//! refuses the model's open (AbiMismatch naming it), and in strict mode every launch is checked again against its
-//! metadata (zig/src/gpu/hip/kit.zig). A host test runs every launcher and holds its packing to these lists. The kit
-//! owns every module: the sets' unload leaves them.
-//!
-//! The EXL3 kernels keep the CUDA kernels' parameter lists (the family's launchers are unchanged). Specializations are
-//! kit entries of one id told apart by their spec: exl3.unpack {k2, cb}, exl3.glinear {k2, cb, warps},
-//! exl3.experts.grouped_mma and grouped_rows {cb, lo, hi}, exl3.experts.grouped_cp {cb, lo, hi, epi}; cb is
-//! exl3_linear.codebook_mul1 and lo/hi a K2 range as exl3_experts.range() reads it.
+//! this file). The helpers are glue.* (glue.hip), aux.* (aux*.hip), dense.* (dense.hip), fp8.* (fp8.hip), and fitq.*
+//! (fitq_moe.hip, fitq_linear.hip) in the kit's registry; each is bound with the parameter list its launcher packs, so
+//! a kernel whose compiled arguments differ from that packing refuses the model's open (AbiMismatch naming it), and in
+//! strict mode every launch is checked again against its metadata (zig/src/gpu/hip/kit.zig). A host test runs every
+//! launcher and holds its packing to these lists. The kit owns every module: the sets' unload leaves them.
 const std = @import("std");
 const gpu = @import("gpu");
 const ops_mod = @import("ops.zig");
 const exact_mod = @import("exact.zig");
-const exl3_prefill = @import("exl3_prefill.zig");
-const exl3_linear = @import("exl3_linear.zig");
-const exl3_experts = @import("exl3_experts.zig");
 const weights = @import("weights.zig");
 const tri_aux = @import("tri_aux.zig");
 const dense_mod = @import("dense.zig");
@@ -55,20 +46,9 @@ pub const params = struct {
     pub const AuxRopeHeads = extern struct { a: tri_aux.RopeHeadsArgs };
     pub const AuxMarkovRace = extern struct { a: tri_aux.MarkovRaceArgs };
 
-    // EXL3: exl3_prefill.zig
-    pub const Exl3RotIn = extern struct { x: u64, x_dtype: i32, ldx: i64, suh: u64, xh: u64, k: i32 };
-    pub const Exl3Unpack = extern struct { words: u64, w: u64, n: i32, stride_k: i64, stride_nb: i64 };
-    pub const Exl3Gemm = extern struct { xh: u64, w: u64, stride_k: i64, stride_nb: i64, svh: u64, out: u64, o_stride: i64, m: i32, k: i32, n: i32, out_f32: i32 };
-    // exl3_linear.zig: one by-value struct each (RArgs 392 B, GArgs 1,424 B)
-    pub const Exl3RotMany = extern struct { a: exl3_linear.RArgs };
-    pub const Exl3GLinear = extern struct { a: exl3_linear.GArgs };
-    // exl3_experts.zig (a/b: gate and up, or down twice)
-    pub const GroupCount = extern struct { pick: u64, counts: u64, p: i32 };
-    // dense.zig (p-par / fitq-ep2, dense.hip)
+    // dense.zig (dense.hip / fp8.hip)
     pub const DenseGemv = extern struct { w: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64, accumulate: i32 };
     pub const DenseGemvBf16 = extern struct { w: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64 };
-    pub const DenseSharedSwiglu = extern struct { w1: u64, w3: u64, x: u64, h: u64, k: i32, n: i32, rows: i32, ldx: i64, ldh: i64, limit: f32 };
-    pub const DenseWoaBf16 = extern struct { w0: u64, w1: u64, w2: u64, w3: u64, x: u64, y: u64, k: i32, n_group: i32, groups: i32, rows: i32, ldx: i64, ldy: i64 };
     pub const DenseGemmWmmaF32 = extern struct { w: u64, x: u64, y: u64, m: i32, n: i32, k: i32, ldx: i64, ldy: i64, accumulate: i32 };
     pub const Fp8Gemv = extern struct { w: u64, scales: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64, accumulate: i32 };
     pub const Fp8GemvBf16 = extern struct { w: u64, scales: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64 };
@@ -77,17 +57,6 @@ pub const params = struct {
     pub const Fp8GemmWmmaBf16 = extern struct { w: u64, scales: u64, x: u64, y: u64, m: i32, n: i32, k: i32, ldx: i64, ldy: i64 };
     pub const DenseSwiglu = extern struct { g: u64, u: u64, ld: i64, h: u64, ldh: i64, rows: i32, width: i32, limit: f32 };
     pub const DenseEdit = extern struct { r: u64, g: u64, alpha: f32, y: u64, ldy: i64, out: u64, ldo: i64, n: i32, accumulate: i32 };
-    pub const GroupPlace = extern struct { pick: u64, counts: u64, ids: u64, count: u64, members: u64, p: i32, slots: i32, e: i32, maxm: i32 };
-    pub const WorkList = extern struct { counts: u64, ids: u64, count: u64, maxu: i32, work_gu: u64, rows_gu: i32, n_gu: i32, work_d: u64, rows_d: i32, n_d: i32, skip_e: i32 };
-    pub const ExpertsRotIn = extern struct { x: u64, x_stride: i32, pick: u64, suh_g: u64, suh_u: u64, xg: u64, xu: u64, d: i32, slots: i32, e: i32 };
-    pub const GroupedMma = extern struct { xa: u64, xb: u64, wa: u64, wb: u64, ka: u64, kb: u64, ids: u64, count: u64, members: u64, z: u64, k: i32, n: i32, p: i32, splits: i32, warps: i32, maxm: i32, slots: i32, n_work: i32, work: u64 };
-    pub const GateupEpilogue = extern struct { z: u64, pick: u64, svh_g: u64, svh_u: u64, suh_d: u64, xd: u64, p: i32, i: i32, splits: i32, e: i32, limit: f32, act: i32 };
-    pub const GroupedRows = extern struct { xa: u64, xb: u64, wa: u64, wb: u64, ka: u64, kb: u64, ids: u64, count: u64, members: u64, z: u64, k: i32, n: i32, p: i32, splits: i32, maxm: i32, slots: i32, n_work: i32, work: u64 };
-    pub const DownCombine = extern struct { z: u64, pick: u64, svh_d: u64, y: u64, wts: u64, add: u64, out: u64, p: i32, d: i32, splits: i32, e: i32, slots: i32, store_y: i32 };
-    pub const DecodePrep = extern struct { x: u64, x_stride: i32, pick: u64, suh_g: u64, suh_u: u64, xg: u64, xu: u64, d: i32, slots: i32, e: i32, r: i32, ids: u64, count: u64, members: u64, maxm: i32, wts: u64, y: u64, add: u64, out: u64, d_out: i32, store_y: i32, epoch: u64 };
-    pub const GroupedCp = extern struct { xa: u64, xb: u64, wa: u64, wb: u64, ka: u64, kb: u64, ids: u64, count: u64, members: u64, z: u64, k: i32, n: i32, p: i32, splits: i32, maxm: i32, slots: i32, epi: exl3_experts.DecodeEpi };
-    // exl3_experts.zig pfPlan: every exl3.pf_experts kernel takes the plan's one by-value struct (232 B)
-    pub const PfExperts = extern struct { a: exl3_experts.PfArgs };
     // fitq_experts.zig: every fitq.moe.* kernel takes tf_ds_fitq_moe_args (240 B)
     pub const FitqMoe = extern struct { a: fitq_experts.Args };
     // fitq_linear.zig (fitq_linear.hip): native FITQ t4 attention projections & plain8 head
@@ -101,7 +70,7 @@ pub const params = struct {
     pub const FitqHeadPlain8 = extern struct { q8: u64, s_row: u64, x_rot: u64, y: u64, k: i32, n: i32, rows: i32, ldy: i64 };
 };
 
-/// The EXL3 by-value arguments have one definition for hipcc and Zig: abi.h's structs. The family's Zig structs must
+/// The by-value kernel arguments have one definition for hipcc and Zig: abi.h's structs. The family's Zig structs must
 /// lay every field where abi.h does (and be as large), or this file does not compile.
 fn sameLayout(comptime Z: type, comptime C: type) void {
     if (@sizeOf(Z) != @sizeOf(C)) @compileError(@typeName(Z) ++ " and abi.h's " ++ @typeName(C) ++ " differ in size");
@@ -112,18 +81,11 @@ fn sameLayout(comptime Z: type, comptime C: type) void {
 
 comptime {
     const C = gpu.kernel_abi;
-    sameLayout(exl3_linear.GLayer, C.tf_ds_exl3_glayer);
-    sameLayout(exl3_linear.GArgs, C.tf_ds_exl3_gargs);
-    sameLayout(exl3_linear.RLayer, C.tf_ds_exl3_rlayer);
-    sameLayout(exl3_linear.RArgs, C.tf_ds_exl3_rargs);
-    sameLayout(exl3_experts.DecodeEpi, C.tf_ds_exl3_decode_epi);
-    sameLayout(exl3_experts.PfArgs, C.tf_ds_exl3_pf_args);
     sameLayout(ops_mod.Prefetch, C.tf_ds_prefetch);
     sameLayout(tri_aux.AttnArgs, C.tf_ds_aux_attn_args);
     sameLayout(tri_aux.IndexArgs, C.tf_ds_aux_index_args);
     sameLayout(tri_aux.HcMixArgs, C.tf_ds_aux_hc_mix_args);
     sameLayout(fitq_experts.Args, C.tf_ds_fitq_moe_args);
-    if (C.TF_DS_EXL3_GMAX != exl3_linear.gmax) @compileError("abi.h TF_DS_EXL3_GMAX is not exl3_linear.gmax");
 }
 
 fn bind(kit: *const gpu.Kit, comptime id: []const u8, comptime P: type) !gpu.Function {
@@ -147,10 +109,6 @@ pub fn dense(kit: *const gpu.Kit) !?dense_mod.Kernels {
         .swiglu = swiglu orelse return error.MissingKernel,
         .edit = try optional(kit, "dense.edit", params.DenseEdit),
         .gemv_bf16 = try optional(kit, "dense.gemv_bf16", params.DenseGemvBf16),
-        .gemv_w2 = try optional(kit, "dense.gemv_w2", params.DenseGemv),
-        .gemv_bf16_w2 = try optional(kit, "dense.gemv_bf16_w2", params.DenseGemvBf16),
-        .shared_swiglu = try optional(kit, "dense.shared_swiglu", params.DenseSharedSwiglu),
-        .woa_bf16 = try optional(kit, "dense.woa_bf16", params.DenseWoaBf16),
         .gemm_wmma_128_f32 = try optional(kit, "dense.gemm_wmma_128_f32", params.DenseGemmWmmaF32),
         .gemm_wmma_64_f32 = try optional(kit, "dense.gemm_wmma_64_f32", params.DenseGemmWmmaF32),
         .fp8_gemv = try optional(kit, "fp8.gemv", params.Fp8Gemv),
@@ -160,8 +118,6 @@ pub fn dense(kit: *const gpu.Kit) !?dense_mod.Kernels {
         .fp8_gemm_wmma_128_bf16 = try optional(kit, "fp8.gemm_wmma_128_bf16", params.Fp8GemmWmmaBf16),
         .fp8_gemm_wmma_64_f32 = try optional(kit, "fp8.gemm_wmma_64_f32", params.Fp8GemmWmmaF32),
         .fp8_gemm_wmma_64_bf16 = try optional(kit, "fp8.gemm_wmma_64_bf16", params.Fp8GemmWmmaBf16),
-        .fp8_moe_gateup = try optional(kit, "fp8.moe_gateup", params.FitqMoe),
-        .fp8_moe_down = try optional(kit, "fp8.moe_down", params.FitqMoe),
         .fp8_moe_q4_gateup = try optional(kit, "fp8.moe_q4_gateup", params.FitqMoe),
         .fp8_moe_q4_down = try optional(kit, "fp8.moe_q4_down", params.FitqMoe),
     };
@@ -176,7 +132,6 @@ pub fn fitqExperts(kit: *const gpu.Kit) !?fitq_experts.Kernels {
         .rot_quant_mid = try bind(kit, "fitq.moe.rot_mid", p),
         .decode_route = try bind(kit, "fitq.moe.dec_route", p),
         .prefill_route = try bind(kit, "fitq.moe.pre_route", p),
-        .gateup_dec = try bind(kit, "fitq.moe.gateup_dec", p),
         .gateup_dec_ks4 = try bind(kit, "fitq.moe.gateup_dec_ks4", p),
         .down_dec = try bind(kit, "fitq.moe.down_dec", p),
         .gateup_pre = try bind(kit, "fitq.moe.gateup_pre", p),
@@ -241,7 +196,7 @@ pub fn ops(kit: *const gpu.Kit, wall_clock_hz: u64) !ops_mod.Ops {
         .scatter = try bind(kit, "glue.scatter_rows", p.ScatterRows),
         .cand_fast = try bind(kit, "aux.cand_fast", p.CandFast),
         .iota_vis = try bind(kit, "aux.iota_vis", p.IotaVis),
-        .l2_prefetch = try optional(kit, "exl3.l2_prefetch", p.L2Prefetch), // the MALL prefetch (exl3.hip)
+        .l2_prefetch = try optional(kit, "glue.l2_prefetch", p.L2Prefetch), // the MALL prefetch (glue.hip)
         .block_max = try bind(kit, "aux.block_max", p.BlockMax),
         .pool_pick = try bind(kit, "aux.pool_pick", p.PoolPick),
         .apply_pool = try bind(kit, "aux.apply_pool", p.ApplyPool),
@@ -323,179 +278,6 @@ test "the aux kernels' specs are registry.json's" {
     }
 }
 
-/// The EXL3 specializations a rank's weights reach, against its kernel sets: every main-model dense linear (and the
-/// head) takes glinear (decode windows, prompt chunks up to 128 rows) and unpack (longer chunks); the drafter's take
-/// glinear; every expert set (main and drafter) the prompt GEMMs (grouped_mma for gate / up, grouped_rows for down) and
-/// the decode ones (grouped_cp, both epilogues), for its K2 ranges. A missing one refuses the open here, each named
-/// once, instead of failing its first launch mid-request: the kit's `required` lists hold ids, not specializations.
-pub fn coverage(w: *const weights.Weights, pf: *const exl3_prefill.Kernels, lg: *const exl3_linear.Kernels, xk: *const exl3_experts.Kernels) !void {
-    if (scan(w, pf, lg, xk, true).missing > 0) return error.MissingKernel;
-}
-
-fn scan(w: *const weights.Weights, pf: *const exl3_prefill.Kernels, lg: *const exl3_linear.Kernels, xk: *const exl3_experts.Kernels, log: bool) Coverage {
-    var c: Coverage = .{ .pf = pf, .lg = lg, .xk = xk, .log = log };
-    for (w.layers) |*lay| c.layer(lay, true);
-    c.dense(w.head, true);
-    if (w.dspark) |ds| {
-        c.dense(ds.main_proj, false);
-        for (ds.blocks) |*lay| c.layer(lay, false);
-    }
-    return c;
-}
-
-const Coverage = struct {
-    pf: *const exl3_prefill.Kernels,
-    lg: *const exl3_linear.Kernels,
-    xk: *const exl3_experts.Kernels,
-    log: bool,
-    missing: usize = 0,
-    named: [64]u32 = undefined, // the missing specializations already logged (a key each)
-    n_named: usize = 0,
-
-    fn miss(c: *Coverage, key: u32, comptime fmt: []const u8, args: anytype) void {
-        c.missing += 1;
-        for (c.named[0..c.n_named]) |k| if (k == key) return;
-        if (c.n_named < c.named.len) {
-            c.named[c.n_named] = key;
-            c.n_named += 1;
-        }
-        if (c.log) std.log.err("the kit has no " ++ fmt ++ ", which this checkpoint's weights reach", args);
-    }
-
-    fn dense(c: *Coverage, l: weights.Linear, prompt: bool) void {
-        if (l.dense != 0 or l.fitq != null) return; // dense.zig's or fitq_linear.zig's (model.zig checks their kernels)
-        const cb = exl3_linear.codebook_mul1;
-        if (l.k2 > 16) return c.miss(0xff00 | l.k2, "EXL3 kernel for k2 {d} (above 16)", .{l.k2});
-        const wk = exl3_linear.plan(l.k, if (l.plan_n != 0) l.plan_n else l.n).wk;
-        if (c.lg.glinear[l.k2][cb][if (wk == 8) 1 else 0] == null) c.miss(0x1000 | l.k2 << 4 | wk, "exl3.glinear {{k2 {d}, cb {d}, warps {d}}}", .{ l.k2, cb, wk });
-        if (prompt and c.pf.unpack[l.k2][cb] == null) c.miss(0x2000 | l.k2, "exl3.unpack {{k2 {d}, cb {d}}}", .{ l.k2, cb });
-    }
-
-    fn experts(c: *Coverage, ex: weights.Experts) void {
-        const gu = exl3_experts.range(ex.k2_gu[0], ex.k2_gu[1]);
-        const d = exl3_experts.range(ex.k2_d[0], ex.k2_d[1]);
-        if (c.xk.mma[gu] == null) c.miss(0x3000 | @as(u32, @intCast(gu)), "exl3.experts.grouped_mma for K2 {d}..{d}", .{ ex.k2_gu[0], ex.k2_gu[1] });
-        if (c.xk.rows[d] == null) c.miss(0x4000 | @as(u32, @intCast(d)), "exl3.experts.grouped_rows for K2 {d}..{d}", .{ ex.k2_d[0], ex.k2_d[1] });
-        if (c.xk.cp[gu][0] == null) c.miss(0x5000 | @as(u32, @intCast(gu)), "exl3.experts.grouped_cp epi 1 for K2 {d}..{d}", .{ ex.k2_gu[0], ex.k2_gu[1] });
-        if (c.xk.cp[d][1] == null) c.miss(0x6000 | @as(u32, @intCast(d)), "exl3.experts.grouped_cp epi 2 for K2 {d}..{d}", .{ ex.k2_d[0], ex.k2_d[1] });
-    }
-
-    fn layer(c: *Coverage, lay: *const weights.Layer, prompt: bool) void {
-        for ([_]weights.Linear{ lay.wq_a, lay.wq_b, lay.wkv, lay.wo_b }) |l| c.dense(l, prompt);
-        for (lay.wo_a[0..lay.groups]) |l| c.dense(l, prompt);
-        for ([_]?weights.Linear{ lay.comp_wkv, lay.comp_wgate, lay.idx_wq_b, lay.idx_wk, lay.engram_wkv }) |o| if (o) |l| c.dense(l, prompt);
-        if (lay.shared) |sh| {
-            c.dense(sh.w1, prompt);
-            c.dense(sh.w3, prompt);
-            c.dense(sh.w2, prompt); // an edited block's EXL3 down (a dense one returns at once)
-        }
-        if (lay.fitq_experts == null and lay.fp8_experts == null) c.experts(lay.experts);
-    }
-};
-
-/// A spec value of kit entry `e` (a specialized kernel's template argument), or a refusal naming it.
-fn specValue(e: *const gpu.kit.Entry, key: []const u8, max: i64) !usize {
-    const v = e.k.spec.map.get(key) orelse {
-        std.log.err("kit entry {s} ({s}) has no spec {s}", .{ e.k.id, e.k.symbol, key });
-        return error.KitManifest;
-    };
-    if (v < 0 or v > max) {
-        std.log.err("kit entry {s} ({s}): spec {s} = {d} is outside 0 .. {d}", .{ e.k.id, e.k.symbol, key, v, max });
-        return error.KitManifest;
-    }
-    return @intCast(v);
-}
-
-fn bindAt(kit: *const gpu.Kit, i: usize, comptime id: []const u8, comptime P: type) !gpu.Function {
-    return (try gpu.Kernel(id, P).bindIndex(kit, i)).f;
-}
-
-/// The prompt chunks' dense EXL3 path: exl3.rot_in, exl3.unpack by {k2, cb}, and (optional: matmul falls back to
-/// unpack and the Triton GEMM without it) exl3.gemm by {k2, cb 2, bm 128 | 256}.
-pub fn exl3Prefill(kit: *const gpu.Kit) !exl3_prefill.Kernels {
-    var k: exl3_prefill.Kernels = .{ .module = undefined, .rot_in = try bind(kit, "exl3.rot_in", params.Exl3RotIn), .kit_owned = true };
-    for (kit.entries, 0..) |*e, i| {
-        if (std.mem.eql(u8, e.k.id, "exl3.unpack")) {
-            k.unpack[try specValue(e, "k2", 16)][try specValue(e, "cb", 2)] = try bindAt(kit, i, "exl3.unpack", params.Exl3Unpack);
-        } else if (std.mem.eql(u8, e.k.id, "exl3.gemm")) {
-            if (try specValue(e, "cb", 2) != exl3_linear.codebook_mul1) continue;
-            const bm = try specValue(e, "bm", 256);
-            if (bm != 128 and bm != 256) return error.KitManifest;
-            k.gemm[try specValue(e, "k2", 16)][if (bm == 256) 1 else 0] = try bindAt(kit, i, "exl3.gemm", params.Exl3Gemm);
-        }
-    }
-    return k;
-}
-
-/// The dense decode path: exl3.rot_many, and exl3.glinear by {k2, cb, warps 4 | 8}.
-pub fn exl3Linear(kit: *const gpu.Kit) !exl3_linear.Kernels {
-    var k: exl3_linear.Kernels = .{ .module = undefined, .rot_many = try bind(kit, "exl3.rot_many", params.Exl3RotMany), .kit_owned = true };
-    for (kit.entries, 0..) |*e, i| if (std.mem.eql(u8, e.k.id, "exl3.glinear")) {
-        const warps = try specValue(e, "warps", 8);
-        if (warps != 4 and warps != 8) return error.KitManifest;
-        k.glinear[try specValue(e, "k2", 16)][try specValue(e, "cb", 2)][if (warps == 8) 1 else 0] = try bindAt(kit, i, "exl3.glinear", params.Exl3GLinear);
-    };
-    return k;
-}
-
-/// The routed experts: the seven plain kernels, and the grouped GEMMs by K2 range (exl3_experts.range of {lo, hi}) for
-/// the codebook in use.
-pub fn exl3Experts(kit: *const gpu.Kit) !exl3_experts.Kernels {
-    const p = params;
-    var k: exl3_experts.Kernels = .{
-        .base = undefined,
-        .cb = undefined,
-        .kit_owned = true,
-        .group_count = try bind(kit, "exl3.experts.group_count", p.GroupCount),
-        .group_place = try bind(kit, "exl3.experts.group_place", p.GroupPlace),
-        .work_list = try bind(kit, "exl3.experts.work_list", p.WorkList),
-        .rot_in = try bind(kit, "exl3.experts.rot_in", p.ExpertsRotIn),
-        .gateup_epilogue = try bind(kit, "exl3.experts.gateup_epilogue", p.GateupEpilogue),
-        .down_combine = try bind(kit, "exl3.experts.down_combine", p.DownCombine),
-        .decode_prep = try bind(kit, "exl3.experts.decode_prep", p.DecodePrep),
-    };
-    for (kit.entries, 0..) |*e, i| {
-        const grouped = std.mem.startsWith(u8, e.k.id, "exl3.experts.grouped_");
-        if (!grouped or try specValue(e, "cb", 2) != exl3_linear.codebook_mul1) continue;
-        const r = exl3_experts.range(@intCast(try specValue(e, "lo", 16)), @intCast(try specValue(e, "hi", 16)));
-        if (std.mem.eql(u8, e.k.id, "exl3.experts.grouped_mma")) {
-            k.mma[r] = try bindAt(kit, i, "exl3.experts.grouped_mma", p.GroupedMma);
-        } else if (std.mem.eql(u8, e.k.id, "exl3.experts.grouped_rows")) {
-            k.rows[r] = try bindAt(kit, i, "exl3.experts.grouped_rows", p.GroupedRows);
-        } else if (std.mem.eql(u8, e.k.id, "exl3.experts.grouped_cp")) {
-            const epi = try specValue(e, "epi", 2);
-            if (epi < 1) return error.KitManifest;
-            k.cp[r][epi - 1] = try bindAt(kit, i, "exl3.experts.grouped_cp", p.GroupedCp);
-        }
-    }
-    k.pf = try pfExperts(kit);
-    return k;
-}
-
-/// The prompt experts of the AMD kit (exl3.pf_experts.*: count, place, rot, combine, and gu / down by {k2, nm 64 | 128});
-/// null when the kit has none of them (exl3_experts.prompt then takes the grouped kernels).
-fn pfExperts(kit: *const gpu.Kit) !?exl3_experts.Pf {
-    const p = params;
-    var k: exl3_experts.Pf = .{
-        .count = try optional(kit, "exl3.pf_experts.count", p.PfExperts) orelse return null,
-        .place = try bind(kit, "exl3.pf_experts.place", p.PfExperts),
-        .rot = try bind(kit, "exl3.pf_experts.rot", p.PfExperts),
-        .combine = try bind(kit, "exl3.pf_experts.combine", p.PfExperts),
-    };
-    for (kit.entries, 0..) |*e, i| {
-        const gu = std.mem.eql(u8, e.k.id, "exl3.pf_experts.gu");
-        if (!gu and !std.mem.eql(u8, e.k.id, "exl3.pf_experts.down")) continue;
-        if (try specValue(e, "cb", 2) != exl3_linear.codebook_mul1) continue;
-        const nm = try specValue(e, "nm", 128);
-        if (nm != 64 and nm != 128) return error.KitManifest;
-        const k2 = try specValue(e, "k2", 16);
-        if (gu) {
-            k.gu[nm / 128][k2] = try bindAt(kit, i, "exl3.pf_experts.gu", p.PfExperts);
-        } else k.down[nm / 128][k2] = try bindAt(kit, i, "exl3.pf_experts.down", p.PfExperts);
-    }
-    return k;
-}
-
 test "a 99.81 MHz wall clock is 10.019 ns a tick in 32.32" {
     const q = nsPerTickQ32(99_810_000);
     // 1e9 / 99.81e6 = 10.01903617...
@@ -569,7 +351,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const o: ops_mod.Ops = .{
         .pointwise = undefined, .movement = undefined, .family = undefined, .kit_owned = true,
         .to_f32 = fake(&n), .f16_to_f32 = fake(&n), .add2_bf16 = fake(&n), .topk_i64 = fake(&n), .topk_indices = fake(&n),
-        .scatter = fake(&n), .cand_fast = fake(&n), .iota_vis = fake(&n), .l2_prefetch = null, .block_max = fake(&n),
+        .scatter = fake(&n), .cand_fast = fake(&n), .iota_vis = fake(&n), .l2_prefetch = fake(&n), .block_max = fake(&n),
         .pool_pick = fake(&n), .apply_pool = fake(&n), .to_bf16 = null, .strided = fake(&n), .gather = fake(&n),
         .copy16 = fake(&n), .argmax_rows = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
     };
@@ -594,6 +376,11 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(o.copyRows(s, 16, 1000, 32, 2000, 1000, 4), .{.{ o.strided, p.StridedCopy }});
     try expectPacked(o.argmaxRows(s, 16, 129280, 129280, 2, 32), .{.{ o.argmax_rows, p.ArgmaxRows }});
     try expectPacked(o.gpuClock(s, 16, 7, true, 512), .{.{ o.gpu_clock.?, p.Clock }});
+    var pf_arg: ops_mod.Prefetch = .{};
+    pf_arg.ptr[0] = 0x1000;
+    pf_arg.bytes[0] = 4096;
+    pf_arg.n = 1;
+    try expectPacked(o.l2Prefetch(s, pf_arg), .{.{ o.l2_prefetch.?, p.L2Prefetch }});
     try expectPacked(o.gatherRows(s, 16, 100, 32, 48, 512, 4, 64), .{.{ o.gather, p.GatherRows }});
     try expectPacked(x.rmsNorm(s, 16, 5120, 32, 48, 5120, 4, 5120, 1e-6), .{.{ x.k_rms_norm, p.RmsNorm }});
     try expectPacked(x.compress2(s, 16, 32, 48, 4, 512), .{.{ x.k_compress2, p.Compress2 }});
@@ -615,40 +402,25 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const mk = @import("tri_markov.zig");
     try expectPacked(mk.race(t, ax.markov_race.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ ax.markov_race.?, p.AuxMarkovRace }});
 
-    // dense.hip, on a dense pack's shapes (wo_b's rank slice [5120, 4096]; wq_a [1280, 5120]; shared [1152, 5120])
+    // dense.hip, on dense/FP8 shapes
     const dk: dense_mod.Kernels = .{
         .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n), .gemv_bf16 = fake(&n),
-        .gemv_w2 = fake(&n), .gemv_bf16_w2 = fake(&n), .shared_swiglu = fake(&n), .woa_bf16 = fake(&n),
         .gemm_wmma_128_f32 = fake(&n), .gemm_wmma_64_f32 = fake(&n),
         .fp8_gemv = fake(&n), .fp8_gemv_bf16 = fake(&n), .fp8_shared_swiglu = fake(&n),
         .fp8_gemm_wmma_128_f32 = fake(&n), .fp8_gemm_wmma_128_bf16 = fake(&n),
         .fp8_gemm_wmma_64_f32 = fake(&n), .fp8_gemm_wmma_64_bf16 = fake(&n),
-        .fp8_moe_gateup = fake(&n), .fp8_moe_down = fake(&n),
         .fp8_moe_q4_gateup = fake(&n), .fp8_moe_q4_down = fake(&n),
     };
-    const dl: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 5120, .k2 = 0, .dense = 0x10000 };
-    const dl_w2: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 5120, .n = 1280, .k2 = 0, .dense = 0x20000 };
-    const dl_eng: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 3072, .n = 25600, .k2 = 0, .dense = 0x28000 };
-    const dl_sh: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 5120, .n = 1152, .k2 = 0, .dense = 0x30000 };
-    const dl_woa = [_]@import("weights.zig").Linear{
-        .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 1024, .k2 = 0, .dense = 0x40000 },
-        .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 1024, .k2 = 0, .dense = 0x50000 },
-        .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 1024, .k2 = 0, .dense = 0x60000 },
-        .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 1024, .k2 = 0, .dense = 0x70000 },
-    };
+    const dl: @import("weights.zig").Linear = .{ .k = 4096, .n = 5120, .dense = 0x10000 };
+    const dl_sh: @import("weights.zig").Linear = .{ .k = 5120, .n = 1152, .dense = 0x30000 };
     try expectPacked(dense_mod.gemv(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6, true), .{.{ dk.gemv, p.DenseGemv }});
-    try expectPacked(dense_mod.gemv(&dk, s, dl_w2, 0x1000, 5120, 0x2000, 1280, 6, false), .{.{ dk.gemv_w2.?, p.DenseGemv }});
-    try expectPacked(dense_mod.gemv(&dk, s, dl_eng, 0x1000, 3072, 0x2000, 25600, 1, false), .{.{ dk.gemv_w2.?, p.DenseGemv }});
     try expectPacked(dense_mod.gemvBf16(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6), .{.{ dk.gemv_bf16.?, p.DenseGemvBf16 }});
-    try expectPacked(dense_mod.gemvBf16(&dk, s, dl_w2, 0x1000, 5120, 0x2000, 1280, 6), .{.{ dk.gemv_bf16_w2.?, p.DenseGemvBf16 }});
-    try expectPacked(dense_mod.sharedSwiglu(&dk, s, dl_sh, dl_sh, 0x1000, 5120, 0x2000, 1152, 4, 10.0), .{.{ dk.shared_swiglu.?, p.DenseSharedSwiglu }});
-    try expectPacked(dense_mod.woaBf16(&dk, s, &dl_woa, 0x1000, 16384, 0x2000, 4096, 4), .{.{ dk.woa_bf16.?, p.DenseWoaBf16 }});
     const fake_blas: @import("blas.zig").Blas = undefined;
     try expectPacked(dense_mod.gemm(&dk, s, &fake_blas, dl, 0x1000, 4096, 0x2000, 5120, 256, false), .{.{ dk.gemm_wmma_128_f32.?, p.DenseGemmWmmaF32 }});
     try expectPacked(dense_mod.gemm(&dk, s, &fake_blas, dl_sh, 0x1000, 5120, 0x2000, 1152, 256, true), .{.{ dk.gemm_wmma_64_f32.?, p.DenseGemmWmmaF32 }});
     // fp8.hip native FP8 E4M3fn + UE8M0 dispatch through dense.zig
-    const fp8_lg: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 3072, .n = 12800, .k2 = 0, .dense = 0x80000, .fp8_scales = 0x88000 };
-    const fp8_sh: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 5120, .n = 1152, .k2 = 0, .dense = 0x90000, .fp8_scales = 0x98000 };
+    const fp8_lg: @import("weights.zig").Linear = .{ .k = 3072, .n = 12800, .dense = 0x80000, .fp8_scales = 0x88000 };
+    const fp8_sh: @import("weights.zig").Linear = .{ .k = 5120, .n = 1152, .dense = 0x90000, .fp8_scales = 0x98000 };
     try expectPacked(dense_mod.gemv(&dk, s, fp8_lg, 0x1000, 3072, 0x2000, 12800, 4, true), .{.{ dk.fp8_gemv.?, p.Fp8Gemv }});
     try expectPacked(dense_mod.gemvBf16(&dk, s, fp8_sh, 0x1000, 5120, 0x2000, 1152, 4), .{.{ dk.fp8_gemv_bf16.?, p.Fp8GemvBf16 }});
     try expectPacked(dense_mod.sharedSwiglu(&dk, s, fp8_sh, fp8_sh, 0x1000, 5120, 0x2000, 1152, 4, 10.0), .{.{ dk.fp8_shared_swiglu.?, p.Fp8SharedSwiglu }});
@@ -660,7 +432,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     // fitq_moe.hip, on EP=2 DeepSeek-V4.1 shapes (decode and prefill paths)
     const fk: fitq_experts.Kernels = .{
         .rot_quant_in = fake(&n), .rot_quant_mid = fake(&n), .decode_route = fake(&n), .prefill_route = fake(&n),
-        .gateup_dec = fake(&n), .gateup_dec_ks4 = fake(&n), .down_dec = fake(&n), .gateup_pre = fake(&n),
+        .gateup_dec_ks4 = fake(&n), .down_dec = fake(&n), .gateup_pre = fake(&n),
         .down_pre = fake(&n), .combine = fake(&n),
     };
     const fex: @import("weights.zig").FitqExperts = .{
@@ -689,16 +461,11 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(fitq_experts.decode(&fk, s, fex_tp2, fsc_tp2, 0x1000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 4, 6, 10.0), .{
         .{ fk.rot_quant_in, F }, .{ fk.decode_route, F }, .{ fk.gateup_dec_ks4, F }, .{ fk.rot_quant_mid, F }, .{ fk.down_dec, F }, .{ fk.combine, F },
     });
-    // Native FP8 grouped MoE (DSpark TP=2 shape: e_local=128, inter=1152, top_k=3)
-    const fp8_ex: weights.Fp8Experts = .{
+    // Native Q4_0 grouped MoE (DSpark TP=2 shape: e_local=128, inter=1152, top_k=3)
+    const q4_ex: weights.Fp8Experts = .{
         .gu_data = 0x180000, .gu_scales = 0x190000, .down_data = 0x1a0000, .down_scales = 0x1b0000,
-        .expert_lo = 0, .e_local = 128, .d = 5120, .inter = 1152,
+        .expert_lo = 0, .e_local = 128, .d = 5120, .inter = 1152, .is_q4 = true,
     };
-    try expectPacked(fitq_experts.decodeFp8(&dk, &fk, s, fp8_ex, fsc, 0x1000, 5120, 0x2000, 0x3000, 4, 0x4000, 5120, 5, 3, 10.0), .{
-        .{ fk.decode_route, F }, .{ dk.fp8_moe_gateup.?, F }, .{ dk.fp8_moe_down.?, F }, .{ fk.combine, F },
-    });
-    var q4_ex = fp8_ex;
-    q4_ex.is_q4 = true;
     try expectPacked(fitq_experts.decodeFp8(&dk, &fk, s, q4_ex, fsc, 0x1000, 5120, 0x2000, 0x3000, 4, 0x4000, 5120, 5, 3, 10.0), .{
         .{ fk.decode_route, F }, .{ dk.fp8_moe_q4_gateup.?, F }, .{ dk.fp8_moe_q4_down.?, F }, .{ fk.combine, F },
     });
@@ -709,11 +476,11 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .pre_t4_f32 = fake(&n), .pre_t4_bf16 = fake(&n), .head_plain8 = fake(&n),
     };
     const flsc: fitq_linear.Scratch = .{ .cap = 128, .x_rot_cap = 64, .act_i8 = 0x300000, .act_scale = 0x310000, .act_sum = 0x320000, .x_rot = 0x330000 };
-    const fl_wob: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 5120, .k2 = 0, .fitq = .{ .kind = .t4, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .rot_in = 128, .rot_out = 128, .unit = 0.12, .c_shift = 28.5, .stream_bytes = 10485760 } };
-    const fl_wqb: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 1280, .n = 16384, .k2 = 0, .fitq = .{ .kind = .t4, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .rot_in = 256, .rot_out = 128, .unit = 0.12, .c_shift = 28.5, .stream_bytes = 10485760 } };
-    const fl_woa_one: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 1024, .k2 = 0, .fitq = .{ .kind = .t4, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .rot_in = 1024, .rot_out = 128, .unit = 0.12, .c_shift = 28.5, .stream_bytes = 2097152 } };
+    const fl_wob: weights.Linear = .{ .k = 4096, .n = 5120, .fitq = .{ .kind = .t4, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .rot_in = 128, .rot_out = 128, .unit = 0.12, .c_shift = 28.5, .stream_bytes = 10485760 } };
+    const fl_wqb: weights.Linear = .{ .k = 1280, .n = 16384, .fitq = .{ .kind = .t4, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .rot_in = 256, .rot_out = 128, .unit = 0.12, .c_shift = 28.5, .stream_bytes = 10485760 } };
+    const fl_woa_one: weights.Linear = .{ .k = 4096, .n = 1024, .fitq = .{ .kind = .t4, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .rot_in = 1024, .rot_out = 128, .unit = 0.12, .c_shift = 28.5, .stream_bytes = 2097152 } };
     const fl_woa = [_]weights.Linear{ fl_woa_one, fl_woa_one, fl_woa_one, fl_woa_one };
-    const fl_head: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 5120, .n = 64640, .k2 = 0, .fitq = .{ .kind = .plain8, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0, .sign_in = 0x4000, .rot_in = 1024, .rot_out = 1, .unit = 1.0, .c_shift = 0.0, .stream_bytes = 330956800 } };
+    const fl_head: weights.Linear = .{ .k = 5120, .n = 64640, .fitq = .{ .kind = .plain8, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0, .sign_in = 0x4000, .rot_in = 1024, .rot_out = 1, .unit = 1.0, .c_shift = 0.0, .stream_bytes = 330956800 } };
     try expectPacked(fitq_linear.linear(&flk, s, fl_wob, flsc, 0x1000, 4096, 0x2000, 5120, 4, false, false), .{ .{ flk.rot_q_128, p.FitqRotQ }, .{ flk.dec_t4_f32, p.FitqLinDecT4F32 } });
     try expectPacked(fitq_linear.linear(&flk, s, fl_wqb, flsc, 0x1000, 1280, 0x2000, 16384, 4, true, false), .{ .{ flk.rot_q_256, p.FitqRotQ }, .{ flk.dec_t4_bf16, p.FitqLinDecT4Bf16 } });
     try expectPacked(fitq_linear.woa(&flk, s, &fl_woa, flsc, 0x1000, 16384, 0x2000, 4096, 4), .{ .{ flk.rot_q_1024, p.FitqRotQ }, .{ flk.woa_dec_t4_bf16, p.FitqWoaDecT4Bf16 } });
@@ -737,125 +504,4 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(vit_hip.gelu(&vk, s, 0x1000, 968 * 5120), .{.{ vk.gelu, vp.Gelu }});
     try expectPacked(vit_hip.unfold(&vk, s, 0x1000, 0x2000, .{ .best_h = 1078, .best_w = 1918, .n_vit_h = 77, .n_vit_w = 137, .n_llm_h = 26, .n_llm_w = 46 }), .{.{ vk.unfold, vp.Unfold }});
     try expectPacked(vit_hip.span(&vk, s, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 44, 22), .{.{ vk.span, vp.Span }});
-
-    // EXL3, on the checkpoint's shapes (hidden 5120; a rank's expert width 1152; 384 routed + the shared expert)
-    const cb = exl3_linear.codebook_mul1;
-    var pf: exl3_prefill.Kernels = .{ .module = undefined, .rot_in = fake(&n), .kit_owned = true };
-    pf.unpack[6][cb] = fake(&n);
-    const lin: @import("weights.zig").Linear = .{ .words = 0x10000, .suh = 0x20000, .svh = 0x30000, .k = 5120, .n = 1536, .k2 = 6 };
-    try expectPacked(exl3_prefill.rotIn(&pf, s, 0x1000, .bf16, 5120, 0x2000, 0x3000, 64, 5120), .{.{ pf.rot_in, p.Exl3RotIn }});
-    try expectPacked(exl3_prefill.unpack(&pf, s, lin, 0x4000), .{.{ pf.unpack[6][cb].?, p.Exl3Unpack }});
-    pf.gemm[6] = .{ fake(&n), fake(&n) };
-    // 640 rows of 1,536 columns: 12 strips x 3 tiles of 256 rows < 120 programs, and those would cover 768 rows, the
-    // 128-row tile
-    try expectPacked(exl3_prefill.gemm(&pf, s, lin, 0x2000, 0x5000, .bf16, 1536, 640), .{.{ pf.gemm[6][0].?, p.Exl3Gemm }});
-    try std.testing.expectEqual(@as(usize, 1), exl3_prefill.gemmTile(16384, 2048));
-    // under 120 programs: the 256-row tile where it covers the rows 128-row tiles do (from 512 rows)
-    try std.testing.expectEqual(@as(usize, 1), exl3_prefill.gemmTile(1280, 1024));
-    try std.testing.expectEqual(@as(usize, 1), exl3_prefill.gemmTile(512, 714));
-    try std.testing.expectEqual(@as(usize, 0), exl3_prefill.gemmTile(1280, 640));
-    try std.testing.expectEqual(@as(usize, 0), exl3_prefill.gemmTile(1280, 384));
-    try std.testing.expectEqual(@as(usize, 0), exl3_prefill.gemmTile(1024, 128));
-    var lg: exl3_linear.Kernels = .{ .module = undefined, .rot_many = fake(&n), .kit_owned = true };
-    for (&lg.glinear[6][cb]) |*g| g.* = fake(&n);
-    const call: exl3_linear.Call = .{ .layer = lin, .x = 0x1000, .ldx = 5120, .x_dtype = .bf16, .xh = 0x2000, .y = 0x3000, .ldy = 1536, .y_dtype = .bf16, .counters = 0x4000 };
-    try expectPacked(exl3_linear.rotMany(&lg, s, &.{call}, 4, false), .{.{ lg.rot_many, p.Exl3RotMany }});
-    try exl3_linear.glinear(&lg, s, &.{call}, 4, 0x5000, false, false);
-    try std.testing.expectEqual(@as(usize, 1), seen.n);
-    try std.testing.expect(seen.launches[0].handle == @intFromPtr(lg.glinear[6][cb][0].?.handle) or seen.launches[0].handle == @intFromPtr(lg.glinear[6][cb][1].?.handle));
-    try expectLaunch(0, p.Exl3GLinear, .{ .d = &fake_driver, .handle = @ptrFromInt(seen.launches[0].handle) });
-    seen.n = 0;
-
-    var xk: exl3_experts.Kernels = .{
-        .base = undefined, .cb = undefined, .kit_owned = true, .group_count = fake(&n), .group_place = fake(&n), .work_list = fake(&n),
-        .rot_in = fake(&n), .gateup_epilogue = fake(&n), .down_combine = fake(&n), .decode_prep = fake(&n),
-    };
-    for (0..3) |r| {
-        xk.mma[r] = fake(&n);
-        xk.rows[r] = fake(&n);
-        xk.cp[r] = .{ fake(&n), fake(&n) };
-    }
-    const ex: @import("weights.zig").Experts = .{
-        .trellis = 0x100000, .gate_ptr = 0x110000, .up_ptr = 0x120000, .down_ptr = 0x130000, .gate_k2 = 0x140000, .up_k2 = 0x150000,
-        .down_k2 = 0x160000, .suh_g = 0x170000, .suh_u = 0x180000, .svh_g = 0x190000, .svh_u = 0x1a0000, .suh_d = 0x1b0000,
-        .svh_d = 0x1c0000, .count = 385, .dims = 5120, .width = 1152, .k2_gu = .{ 2, 3 }, .k2_d = .{ 2, 3 }, .down_k = 1152, .down_n = 5120,
-    };
-    const sc: exl3_experts.Scratch = .{ .rows = 2048, .slots = 7, .xg = 0x200000, .xu = 0x210000, .xd = 0x220000, .z = 0x230000, .no_y = 0x240000, .ids = 0x250000, .count = 0x260000, .counts = 0x270000, .members = 0x280000, .work_gu = 0x290000, .work_d = 0x2a0000, .order = 0x2b0000, .jobs = 0x2c0000, .meta = 0x2d0000 };
-    const rg = exl3_experts.range(2, 3);
-    try expectPacked(exl3_experts.prompt(&xk, s, ex, sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 64, 10.0), .{
-        .{ xk.group_count, p.GroupCount },         .{ xk.group_place, p.GroupPlace }, .{ xk.work_list, p.WorkList },
-        .{ xk.rot_in, p.ExpertsRotIn },            .{ xk.mma[rg].?, p.GroupedMma },   .{ xk.gateup_epilogue, p.GateupEpilogue },
-        .{ xk.rows[rg].?, p.GroupedRows },         .{ xk.down_combine, p.DownCombine },
-    });
-    // with the kit's prompt experts (routed K2 4, the shared expert's 6): count, place, rot, gu and down for each K2, combine
-    var pfk: exl3_experts.Pf = .{ .count = fake(&n), .place = fake(&n), .rot = fake(&n), .combine = fake(&n) };
-    for ([_]usize{ 4, 6 }) |k2| {
-        pfk.gu[0][k2] = fake(&n);
-        pfk.down[0][k2] = fake(&n);
-    }
-    xk.pf = pfk;
-    var exs = ex;
-    exs.k2_masks = .{ 1 << 4 | 1 << 6, 1 << 4 | 1 << 6 };
-    const P = p.PfExperts;
-    try expectPacked(exl3_experts.prompt(&xk, s, exs, sc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 64, 10.0), .{
-        .{ pfk.count, P },          .{ pfk.place, P },          .{ pfk.rot, P },     .{ pfk.gu[0][4].?, P }, .{ pfk.gu[0][6].?, P },
-        .{ pfk.down[0][4].?, P },   .{ pfk.down[0][6].?, P },   .{ pfk.combine, P },
-    });
-    xk.pf = null;
-    const dsc: exl3_experts.DecodeScratch = .{ .rows = 16, .slots = 7, .xg = 0x200000, .xu = 0x210000, .xd = 0x220000, .z = 0x230000, .y = 0x240000, .cnt_gu = 0x250000, .cnt_d = 0x260000, .epoch = 0x270000, .ready = 0x280000, .ready_cnt = 0x290000, .ids = 0x2a0000, .count = 0x2b0000, .members = 0x2c0000 };
-    try expectPacked(exl3_experts.decode(&xk, s, ex, dsc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{
-        .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp[rg][0].?, p.GroupedCp }, .{ xk.cp[rg][1].?, p.GroupedCp },
-    });
-}
-
-test "coverage names each missing specialization the weights reach, once" {
-    const cb = exl3_linear.codebook_mul1;
-    var n: usize = 0x1000;
-    var pf: exl3_prefill.Kernels = .{ .module = undefined, .rot_in = fake(&n), .kit_owned = true };
-    var lg: exl3_linear.Kernels = .{ .module = undefined, .rot_many = fake(&n), .kit_owned = true };
-    var xk: exl3_experts.Kernels = .{
-        .base = undefined, .cb = undefined, .kit_owned = true, .group_count = fake(&n), .group_place = fake(&n), .work_list = fake(&n),
-        .rot_in = fake(&n), .gateup_epilogue = fake(&n), .down_combine = fake(&n), .decode_prep = fake(&n),
-    };
-    // the checkpoint's dense K2 {8, 10, 12, 16} at both warp counts, the experts' two ranges
-    for ([_]usize{ 8, 10, 12, 16 }) |k2| {
-        pf.unpack[k2][cb] = fake(&n);
-        lg.glinear[k2][cb] = .{ fake(&n), fake(&n) };
-    }
-    for ([_]usize{ exl3_experts.range(2, 10), exl3_experts.range(8, 8) }) |r| {
-        xk.mma[r] = fake(&n);
-        xk.rows[r] = fake(&n);
-        xk.cp[r] = .{ fake(&n), fake(&n) };
-    }
-    const lin = struct {
-        fn f(k2: u32) weights.Linear {
-            return .{ .words = 1, .suh = 1, .svh = 1, .k = 5120, .n = 1536, .k2 = k2 };
-        }
-    }.f;
-    const ex: weights.Experts = .{
-        .trellis = 1, .gate_ptr = 1, .up_ptr = 1, .down_ptr = 1, .gate_k2 = 1, .up_k2 = 1, .down_k2 = 1, .suh_g = 1, .suh_u = 1, .svh_g = 1,
-        .svh_u = 1, .suh_d = 1, .svh_d = 1, .count = 385, .dims = 5120, .width = 1152, .k2_gu = .{ 4, 6 }, .k2_d = .{ 4, 6 }, .down_k = 1152, .down_n = 5120,
-    };
-    var layers = [_]weights.Layer{.{ .idx = 0, .ratio = 4, .wq_a = lin(8), .wq_b = lin(10), .wkv = lin(12), .wo_a = .{ lin(16), lin(16), lin(16), lin(16) }, .wo_b = lin(8), .experts = ex }};
-    var w: weights.Weights = .{ .gpa = std.testing.allocator, .head = lin(16), .layers = &layers };
-    try coverage(&w, &pf, &lg, &xk);
-    // a K2 the kit lacks on two linears: four misses (glinear and unpack each), two specializations named
-    layers[0].wq_b = lin(6);
-    layers[0].wkv = lin(6);
-    var c = scan(&w, &pf, &lg, &xk, false);
-    try std.testing.expectEqual(@as(usize, 4), c.missing);
-    try std.testing.expectEqual(@as(usize, 2), c.n_named);
-    // the decode down epilogue of the routed experts' range gone: one miss
-    layers[0].wq_b = lin(10);
-    layers[0].wkv = lin(12);
-    xk.cp[exl3_experts.range(2, 10)][1] = null;
-    c = scan(&w, &pf, &lg, &xk, false);
-    try std.testing.expectEqual(@as(usize, 1), c.missing);
-    // the drafter's blocks take no prompt GEMM of their dense linears: unpack may be absent for their K2
-    xk.cp[exl3_experts.range(2, 10)][1] = fake(&n);
-    var blocks = [_]weights.Layer{layers[0]};
-    blocks[0].wq_a = lin(6);
-    w.dspark = .{ .blocks = &blocks, .main_proj = lin(8), .main_norm = 0, .norm = 0, .markov_embed = 0, .markov_head = 0, .conf = 0 };
-    lg.glinear[6][cb] = .{ fake(&n), fake(&n) };
-    try coverage(&w, &pf, &lg, &xk);
 }

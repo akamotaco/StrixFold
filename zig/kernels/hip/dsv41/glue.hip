@@ -168,3 +168,51 @@ extern "C" __global__ void __launch_bounds__(32) tf_ds_glue_clock(uint64_t* buf,
         }
     }
 }
+
+// A device address as a global (address space 1) pointer so loads stay global_load (vmcnt only, not flat_load).
+template <typename T>
+__device__ __forceinline__ const __attribute__((address_space(1))) T* gl(const T* p) {
+    return (const __attribute__((address_space(1))) T*)p;
+}
+
+// ==== glue.l2_prefetch: the next kernels' weights into gfx1151's memory-side cache (ops.zig l2Prefetch) ===========
+// Paced L2/MALL prefetch (round.zig prefetch: forked onto the round's prefetch stream after a launch, joined at the
+// stretch's end): while the main stream runs gathers and small kernels, the ranges are read with plain global loads,
+// which allocate in the 32 MB MALL. Writes nothing. After delay_ns, at most 1 MiB is started every wave_ns (0: unpaced;
+// ops.zig's 4,559 ns is 230 GB/s); each range from its first byte, cut to whole 16-byte units, starting on a chunk of
+// its own. gfx1151's constant clock (s_memrealtime, wall_clock64) runs at ~100 MHz (10 ns a tick).
+namespace {
+constexpr int64_t kPfChunk = 16 << 10;
+constexpr int64_t kPfNsPerTick = 10;
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_l2_prefetch(tf_ds_prefetch a, int64_t delay_ns, int64_t wave_ns) {
+    const int64_t t0 = (int64_t)wall_clock64();
+    int64_t end[16];
+    int64_t total = 0;
+    const int nr = a.n < 16 ? a.n : 16;
+    for (int r = 0; r < nr; ++r) {
+        total += ((int64_t)(a.bytes[r] / 16 * 16) + kPfChunk - 1) / kPfChunk;
+        end[r] = total;
+    }
+    int r = 0;
+    for (int64_t c = blockIdx.x; c < total; c += gridDim.x) {
+        const int64_t due_ns = delay_ns + (wave_ns > 0 ? (c * kPfChunk >> 20) * wave_ns : 0);
+        if (due_ns > 0)
+            while (((int64_t)wall_clock64() - t0) * kPfNsPerTick < due_ns) __builtin_amdgcn_s_sleep(2);
+        while (c >= end[r]) ++r;
+        const int64_t first = r ? end[r - 1] : 0;
+        const uint64_t base = a.ptr[r] + (uint64_t)(c - first) * kPfChunk;
+        const uint64_t lim = a.ptr[r] + a.bytes[r] / 16 * 16;
+        uint32_t acc = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint64_t at = base + (uint64_t)i * 4096 + (uint64_t)threadIdx.x * 16;
+            if (at < lim) {
+                const uint4 v = *gl(reinterpret_cast<const uint4*>(at));
+                acc ^= v.x ^ v.w;
+            }
+        }
+        asm volatile("" ::"v"(acc));
+    }
+}

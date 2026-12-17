@@ -117,50 +117,34 @@ fn structs(r: *Receipt, e: *const Env) !void {
     r.note("by-value structs from abi.h (one definition for hipcc and Zig): {d} and {d} bytes, every byte as sent (NaN payload, negative denormal, padding byte, 1424-byte kernarg)", .{ want.len, wantb.len });
 }
 
-const EchoGArgs = gpu.Kernel("abi.echo_exl3_gargs", extern struct { a: abi_h.tf_ds_exl3_gargs, out: u64 });
-const EchoRArgs = gpu.Kernel("abi.echo_exl3_rargs", extern struct { a: abi_h.tf_ds_exl3_rargs, out: u64 });
-/// exl3.experts.grouped_cp's list (hip_load.params.GroupedCp): ten addresses, six ints, the decode epilogue; then out.
-const EchoCp = gpu.Kernel("abi.echo_exl3_cp", extern struct {
-    xa: u64, xb: u64, wa: u64, wb: u64, ka: u64, kb: u64, ids: u64, count: u64, members: u64, z: u64,
-    k: i32, n: i32, p: i32, splits: i32, maxm: i32, slots: i32, epi: abi_h.tf_ds_exl3_decode_epi, out: u64,
-});
+const EchoFitqMoe = gpu.Kernel("abi.echo_fitq_moe", extern struct { a: abi_h.tf_ds_fitq_moe_args, out: u64 });
+const EchoPrefetch = gpu.Kernel("abi.echo_prefetch", extern struct { a: abi_h.tf_ds_prefetch, delay_ns: i64, wave_ns: i64, out: u64 });
 
-/// w-exl3's by-value structs: every byte of glinear's 1,424-byte and rot_many's 392-byte arguments, and grouped_cp's list
-/// with its 144-byte epilogue after six ints, as the device received them.
-fn exl3Structs(r: *Receipt, e: *const Env) !void {
-    var g: abi_h.tf_ds_exl3_gargs = undefined;
-    const gb = std.mem.asBytes(&g);
-    for (gb, 0..) |*b, i| b.* = @truncate(mix(1000 + i));
-    var rg: abi_h.tf_ds_exl3_rargs = undefined;
-    const rb = std.mem.asBytes(&rg);
-    for (rb, 0..) |*b, i| b.* = @truncate(mix(5000 + i));
-    var cp: EchoCp.Params = undefined;
-    const cb = std.mem.asBytes(&cp)[0..@offsetOf(EchoCp.Params, "out")];
-    for (cb, 0..) |*b, i| b.* = @truncate(mix(9000 + i));
-    try r.expect(cb.len == 248 and @offsetOf(EchoCp.Params, "epi") == 104, "GroupedCp list layout", .{});
-    const kg = try EchoGArgs.bind(e.kit, &.{});
+/// FITQ MoE (240-byte struct) and glue.l2_prefetch (264-byte struct + two i64s) by-value kernargs.
+fn fitqStructs(r: *Receipt, e: *const Env) !void {
+    var fm: abi_h.tf_ds_fitq_moe_args = undefined;
+    const fmb = std.mem.asBytes(&fm);
+    for (fmb, 0..) |*b, i| b.* = @truncate(mix(1000 + i));
+    var pf: EchoPrefetch.Params = undefined;
+    const pfb = std.mem.asBytes(&pf)[0..@offsetOf(EchoPrefetch.Params, "out")];
+    for (pfb, 0..) |*b, i| b.* = @truncate(mix(5000 + i));
+    try r.expect(fmb.len == 240 and pfb.len == 280 and @offsetOf(EchoPrefetch.Params, "delay_ns") == 264, "FITQ/prefetch layout", .{});
+    const kfm = try EchoFitqMoe.bind(e.kit, &.{});
     try e.out.fill8(0, null);
-    try kg.launch(e.s, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, .{ .a = g, .out = e.out.ptr });
+    try kfm.launch(e.s, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, .{ .a = fm, .out = e.out.ptr });
     try e.s.synchronize();
-    var got: [@sizeOf(abi_h.tf_ds_exl3_gargs)]u8 = undefined;
-    try e.out.download(0, &got);
-    for (gb, got, 0..) |w, x, i| try r.expect(w == x, "tf_ds_exl3_gargs byte {d}: sent {x}, device read {x}", .{ i, w, x });
-    const kr = try EchoRArgs.bind(e.kit, &.{});
+    var got_fm: [@sizeOf(abi_h.tf_ds_fitq_moe_args)]u8 = undefined;
+    try e.out.download(0, &got_fm);
+    for (fmb, got_fm, 0..) |w, x, i| try r.expect(w == x, "tf_ds_fitq_moe_args byte {d}: sent {x}, device read {x}", .{ i, w, x });
+    const kpf = try EchoPrefetch.bind(e.kit, &.{});
     try e.out.fill8(0, null);
-    try kr.launch(e.s, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, .{ .a = rg, .out = e.out.ptr });
+    pf.out = e.out.ptr;
+    try kpf.launch(e.s, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, pf);
     try e.s.synchronize();
-    var gotr: [@sizeOf(abi_h.tf_ds_exl3_rargs)]u8 = undefined;
-    try e.out.download(0, &gotr);
-    for (rb, gotr, 0..) |w, x, i| try r.expect(w == x, "tf_ds_exl3_rargs byte {d}: sent {x}, device read {x}", .{ i, w, x });
-    const kc = try EchoCp.bind(e.kit, &.{});
-    try e.out.fill8(0, null);
-    cp.out = e.out.ptr;
-    try kc.launch(e.s, .{ .grid = .{ .x = 1 }, .block = .{ .x = 64 } }, cp);
-    try e.s.synchronize();
-    var gotc: [248]u8 = undefined;
-    try e.out.download(0, &gotc);
-    for (cb, gotc, 0..) |w, x, i| try r.expect(w == x, "grouped_cp list byte {d}: sent {x}, device read {x}", .{ i, w, x });
-    r.note("EXL3 by-value arguments (abi.h): tf_ds_exl3_gargs {d} B, tf_ds_exl3_rargs {d} B, grouped_cp's list {d} B (epilogue at 104), every byte as sent", .{ gb.len, rb.len, cb.len });
+    var got_pf: [280]u8 = undefined;
+    try e.out.download(0, &got_pf);
+    for (pfb, got_pf, 0..) |w, x, i| try r.expect(w == x, "tf_ds_prefetch list byte {d}: sent {x}, device read {x}", .{ i, w, x });
+    r.note("FITQ/prefetch by-value arguments (abi.h): tf_ds_fitq_moe_args {d} B, glue.l2_prefetch list {d} B, every byte as sent", .{ fmb.len, pfb.len });
 }
 
 fn params(r: *Receipt, e: *const Env) !void {
@@ -352,7 +336,7 @@ pub fn main(init: std.process.Init) !u8 {
     std.debug.print("kit {s}: {d} objects, {d} kernels, ABI {d}, manifest sha256 {s}, strict {}\n", .{ kit_dir.?, kit.m.objects.len, kit.m.kernels.len, kit.m.abi_version, &kit.manifest_sha256, kit.strict });
     var r: Receipt = .{ .gpa = gpa };
     try r.run("by_value_structs", structs, &env);
-    try r.run("exl3_structs", exl3Structs, &env);
+    try r.run("fitq_structs", fitqStructs, &env);
     try r.run("parameter_lists", params, &env);
     try r.run("triton_variant_set", triton, &env);
     try r.run("strict_launch_checks", strictLaunches, &env);

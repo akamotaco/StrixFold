@@ -591,46 +591,6 @@ static std::vector<uint16_t> DecodeInt8RowToBf16(
   return out;
 }
 
-// Convert exact F32/BF16 matrix slice [r0, r1) x [c0, c1) -> BF16
-static std::vector<uint16_t> ReadExactToBf16(
-    const FitqIndex& fx, const TensorRec& rec,
-    uint32_t r0, uint32_t r1, uint32_t c0, uint32_t c1, unsigned threads) {
-  const uint32_t K = static_cast<uint32_t>(rec.shape.at(1));
-  const uint32_t rn = r1 - r0;
-  const uint32_t cn = c1 - c0;
-  std::vector<uint16_t> out(static_cast<size_t>(rn) * cn);
-  const auto& sp = fx.Part(rec, "data");
-
-  if (rec.dtype == "F32") {
-    std::vector<float> raw(static_cast<size_t>(rn) * K);
-    PreadAll(fx.fd, raw.data(), raw.size() * 4ULL,
-             sp.offset + static_cast<uint64_t>(r0) * K * 4ULL);
-    const unsigned workers = std::min<unsigned>(threads, std::max(1u, rn / 64u));
-    RunParallel(workers, [&](unsigned wid) {
-      const uint32_t per = (rn + workers - 1u) / workers;
-      const uint32_t lo = wid * per;
-      const uint32_t hi = std::min(rn, lo + per);
-      for (uint32_t r = lo; r < hi; ++r) {
-        const float* src = raw.data() + static_cast<size_t>(r) * K + c0;
-        uint16_t* dst = out.data() + static_cast<size_t>(r) * cn;
-        for (uint32_t c = 0; c < cn; ++c) dst[c] = FloatToBf16(src[c]);
-      }
-    });
-  } else if (rec.dtype == "BF16") {
-    std::vector<uint16_t> raw(static_cast<size_t>(rn) * K);
-    PreadAll(fx.fd, raw.data(), raw.size() * 2ULL,
-             sp.offset + static_cast<uint64_t>(r0) * K * 2ULL);
-    for (uint32_t r = 0; r < rn; ++r) {
-      std::memcpy(out.data() + static_cast<size_t>(r) * cn,
-                  raw.data() + static_cast<size_t>(r) * K + c0,
-                  static_cast<size_t>(cn) * 2ULL);
-    }
-  } else {
-    throw std::runtime_error("ReadExactToBf16 unsupported dtype: " + rec.dtype);
-  }
-  return out;
-}
-
 struct Fp8Ue8m0Matrix {
   std::vector<uint8_t> data;    // [rn, cn] float8_e4m3fn
   std::vector<uint8_t> scales;  // [rn, cn / 32] uint8 UE8M0

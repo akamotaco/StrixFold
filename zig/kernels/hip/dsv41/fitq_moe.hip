@@ -10,105 +10,15 @@
 #include <math.h>
 #include <stdint.h>
 #include "abi.h"
-
-#if defined(__HIP_DEVICE_COMPILE__)
-#if (defined(__AMDGCN_WAVEFRONT_SIZE__) && (__AMDGCN_WAVEFRONT_SIZE__ != 32)) || \
-    (defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE != 32))
-#error "fitq_moe.hip requires wave32 execution (AMD gfx11)."
-#endif
-#endif
+#include "fitq_common.cuh"
 
 namespace {
 
-using int32x4_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
-using int32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+using int32x4_t = tf_ds_i32x4_t;
+using int32x8_t = tf_ds_i32x8_t;
 
 __device__ __constant__ uint32_t kSyavK[4] = {
     0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
-
-__device__ __forceinline__ int32x8_t WmmaI8(int32x4_t a, int32x4_t b, int32x8_t c) {
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
-}
-
-__device__ __forceinline__ int32_t Sdot4(uint32_t q_s8, uint32_t a_s8, int32_t acc) {
-    return __builtin_amdgcn_sudot4(true, static_cast<int32_t>(q_s8), true,
-                                   static_cast<int32_t>(a_s8), acc, false);
-}
-
-__device__ __forceinline__ uint32_t XorLane16U32(uint32_t v) {
-    const int x = static_cast<int>(v);
-    return static_cast<uint32_t>(
-        __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xFEDCBA98u, false, false));
-}
-
-template <int M>
-__device__ __forceinline__ float XorLaneF32(float v) {
-    const int x = __float_as_int(v);
-    if constexpr (M == 16) {
-        return __int_as_float(__builtin_amdgcn_permlanex16(
-            x, x, 0x76543210u, 0xFEDCBA98u, false, false));
-    } else {
-        return __int_as_float(
-            __builtin_amdgcn_update_dpp(0, x, 0x160 + M, 0xF, 0xF, false));
-    }
-}
-
-template <int M>
-__device__ __forceinline__ void WhtStage(float v[4], int lane) {
-    const float sign = (lane & M) ? -1.0f : 1.0f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-        v[i] = fmaf(v[i], sign, XorLaneF32<M>(v[i]));
-}
-
-__device__ __forceinline__ void Wht64(float v[4]) {
-    const int lane = threadIdx.x & 31;
-    const float a0 = v[0] + v[1];
-    const float a1 = v[0] - v[1];
-    const float a2 = v[2] + v[3];
-    const float a3 = v[2] - v[3];
-    v[0] = a0 + a2;
-    v[1] = a1 + a3;
-    v[2] = a0 - a2;
-    v[3] = a1 - a3;
-    WhtStage<1>(v, lane);
-    WhtStage<2>(v, lane);
-    WhtStage<4>(v, lane);
-    WhtStage<8>(v, lane);
-}
-
-__device__ __forceinline__ void Wht128(float v[4]) {
-    Wht64(v);
-    WhtStage<16>(v, threadIdx.x & 31);
-}
-
-__device__ __forceinline__ void UnrotateOut128Wave(
-    float* __restrict__ s_buf, const uint32_t* __restrict__ out_signs,
-    uint32_t row_base, int lane) {
-    float v[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-        v[i] = s_buf[lane * 4 + i];
-    const float inv_sqrt = 0.08838834764831844f; // 1 / sqrt(128)
-    Wht128(v);
-    const uint32_t col0 = row_base + static_cast<uint32_t>(lane) * 4u;
-    const uint32_t sw = out_signs[col0 >> 5];
-    const uint32_t sb = col0 & 31u;
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-        v[i] *= ((sw >> (sb + static_cast<uint32_t>(i))) & 1u) ? -inv_sqrt : inv_sqrt;
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-        s_buf[lane * 4 + i] = v[i];
-}
-
-__device__ __forceinline__ float ActSwiGluClamp(float g, float u, float limit) {
-    if (limit > 0.0f) {
-        u = u < -limit ? -limit : (u > limit ? limit : u);
-        g = g > limit ? limit : g;
-    }
-    return (g / (1.0f + expf(-g))) * u;
-}
 
 /* ---- FITQ t3 (Code=2, W=24) wave32 half-wave tile loader & decoder ---- */
 
@@ -179,34 +89,34 @@ __device__ __forceinline__ void AccumulateRowGroupedT3(
     const auto dot_group = [&](const uint32_t q[4], uint32_t tj) {
         if (m == 1) {
             const uint4 a0 = reinterpret_cast<const uint4*>(s_a[0])[tj];
-            acc[0] = Sdot4(q[0], a0.x, acc[0]);
-            acc[0] = Sdot4(q[1], a0.y, acc[0]);
-            acc[0] = Sdot4(q[2], a0.z, acc[0]);
-            acc[0] = Sdot4(q[3], a0.w, acc[0]);
+            acc[0] = tf_ds_sdot4(q[0], a0.x, acc[0]);
+            acc[0] = tf_ds_sdot4(q[1], a0.y, acc[0]);
+            acc[0] = tf_ds_sdot4(q[2], a0.z, acc[0]);
+            acc[0] = tf_ds_sdot4(q[3], a0.w, acc[0]);
         } else if (m == 2) {
             const uint4 a0 = reinterpret_cast<const uint4*>(s_a[0])[tj];
             const uint4 a1 = reinterpret_cast<const uint4*>(s_a[1])[tj];
-            acc[0] = Sdot4(q[0], a0.x, acc[0]);
-            acc[1] = Sdot4(q[0], a1.x, acc[1]);
-            acc[0] = Sdot4(q[1], a0.y, acc[0]);
-            acc[1] = Sdot4(q[1], a1.y, acc[1]);
-            acc[0] = Sdot4(q[2], a0.z, acc[0]);
-            acc[1] = Sdot4(q[2], a1.z, acc[1]);
-            acc[0] = Sdot4(q[3], a0.w, acc[0]);
-            acc[1] = Sdot4(q[3], a1.w, acc[1]);
+            acc[0] = tf_ds_sdot4(q[0], a0.x, acc[0]);
+            acc[1] = tf_ds_sdot4(q[0], a1.x, acc[1]);
+            acc[0] = tf_ds_sdot4(q[1], a0.y, acc[0]);
+            acc[1] = tf_ds_sdot4(q[1], a1.y, acc[1]);
+            acc[0] = tf_ds_sdot4(q[2], a0.z, acc[0]);
+            acc[1] = tf_ds_sdot4(q[2], a1.z, acc[1]);
+            acc[0] = tf_ds_sdot4(q[3], a0.w, acc[0]);
+            acc[1] = tf_ds_sdot4(q[3], a1.w, acc[1]);
         } else {
             uint4 a0[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i)
                 a0[i] = reinterpret_cast<const uint4*>(s_a[i < m ? i : 0])[tj];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) acc[i] = Sdot4(q[0], a0[i].x, acc[i]);
+            for (int i = 0; i < 4; ++i) acc[i] = tf_ds_sdot4(q[0], a0[i].x, acc[i]);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) acc[i] = Sdot4(q[1], a0[i].y, acc[i]);
+            for (int i = 0; i < 4; ++i) acc[i] = tf_ds_sdot4(q[1], a0[i].y, acc[i]);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) acc[i] = Sdot4(q[2], a0[i].z, acc[i]);
+            for (int i = 0; i < 4; ++i) acc[i] = tf_ds_sdot4(q[2], a0[i].z, acc[i]);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) acc[i] = Sdot4(q[3], a0[i].w, acc[i]);
+            for (int i = 0; i < 4; ++i) acc[i] = tf_ds_sdot4(q[3], a0[i].w, acc[i]);
         }
     };
 
@@ -252,7 +162,7 @@ __device__ __forceinline__ void WmmaChunkT3(
         }
         uint32_t qo[4];
 #pragma unroll
-        for (int k = 0; k < 4; ++k) qo[k] = XorLane16U32(qm[k]);
+        for (int k = 0; k < 4; ++k) qo[k] = tf_ds_xor_lane16_u32(qm[k]);
         int32x4_t a0, a1;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -262,9 +172,9 @@ __device__ __forceinline__ void WmmaChunkT3(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (j < live_tok_tiles) {
-                acc[j] = WmmaI8(a0, s_b[dt][j][sub_lane], acc[j]);
+                acc[j] = tf_ds_wmma_i8(a0, s_b[dt][j][sub_lane], acc[j]);
                 if (has_pair)
-                    acc[j] = WmmaI8(a1, s_b[dt + 1u][j][sub_lane], acc[j]);
+                    acc[j] = tf_ds_wmma_i8(a1, s_b[dt + 1u][j][sub_lane], acc[j]);
             }
         }
         __builtin_amdgcn_sched_barrier(0);
@@ -297,19 +207,15 @@ extern "C" __global__ void __launch_bounds__(640) tf_ds_fitq_rot_quant_in_bf16(t
     for (int it = 0; it < 2; ++it) {
         const uint32_t s = static_cast<uint32_t>(it * 4 + sub_wave);
         const uint32_t col0 = b1024 + s * 128u + static_cast<uint32_t>(lane) * 4u;
-        const uint2 raw = *reinterpret_cast<const uint2*>(x_row + col0);
         const uint32_t sw = sig[col0 >> 5];
         const uint32_t sb = col0 & 31u;
         float v[4];
-        v[0] = __uint_as_float(raw.x << 16);
-        v[1] = __uint_as_float(raw.x & 0xFFFF0000u);
-        v[2] = __uint_as_float(raw.y << 16);
-        v[3] = __uint_as_float(raw.y & 0xFFFF0000u);
+        tf_ds_load_bf16x4(x_row + col0, v);
         v[0] = ((sw >> (sb + 0u)) & 1u) ? -v[0] : v[0];
         v[1] = ((sw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
         v[2] = ((sw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
         v[3] = ((sw >> (sb + 3u)) & 1u) ? -v[3] : v[3];
-        Wht128(v);
+        tf_ds_wht128(v);
         reinterpret_cast<float4*>(s_x)[col0 >> 2] = make_float4(v[0], v[1], v[2], v[3]);
     }
     __syncthreads();
@@ -427,7 +333,7 @@ extern "C" __global__ void __launch_bounds__(288) tf_ds_fitq_rot_quant_mid_f32(t
             v[1] = ((sw >> (sb + 1u)) & 1u) ? -f.y : f.y;
             v[2] = ((sw >> (sb + 2u)) & 1u) ? -f.z : f.z;
             v[3] = ((sw >> (sb + 3u)) & 1u) ? -f.w : f.w;
-            Wht128(v);
+            tf_ds_wht128(v);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const float r = v[i] * kInvSqrt128;
@@ -691,110 +597,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_prefill_route(tf_ds
     }
 }
 
-/* 5a. Grouped Decode Gate+Up 128-row WaveSplit (t3, MaxGroup=4, K=5120 -> MaxKWords=1280).
- * Grid: (inter / 128 = 18, max_slots, 1), Block: 512. */
-extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_gateup_dec_t3(tf_ds_fitq_moe_args a) {
-    const uint32_t gidx = blockIdx.y;
-    if (gidx >= reinterpret_cast<const uint32_t*>(a.counters)[0]) return;
-
-    const uint32_t blk = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-    const uint2 grp = reinterpret_cast<const uint2*>(a.groups)[gidx];
-    const uint32_t le = grp.x & 0xFFFFu;
-    const int m = static_cast<int>(grp.x >> 16);
-    const uint32_t start = grp.y;
-
-    const uint32_t half_n = a.inter;
-    const uint32_t full_n = half_n * 2u;
-    const uint32_t nt_k = a.d >> 4;
-    const uint32_t k_words = a.d >> 2;
-    const uint64_t expert_stride_words = static_cast<uint64_t>(full_n >> 4) * nt_k * 24ULL;
-
-    __shared__ union {
-        uint32_t s_a[4][1280];
-        float y[2][4][128];
-    } sh;
-    __shared__ int32_t s_tok[4];
-    __shared__ float s_sc[4];
-    __shared__ float s_ct[4];
-
-    const int32_t* rows_token = reinterpret_cast<const int32_t*>(a.rows_token);
-    const float* act_scale = reinterpret_cast<const float*>(a.act_scale);
-    const int32_t* act_sum = reinterpret_cast<const int32_t*>(a.act_sum);
-    if (tid < m) {
-        const int32_t tok = rows_token[start + static_cast<uint32_t>(tid)];
-        s_tok[tid] = tok;
-        s_sc[tid] = act_scale[tok] * a.unit_gu;
-        s_ct[tid] = a.c_shift * static_cast<float>(act_sum[tok]);
-    }
-    __syncthreads();
-
-    const int8_t* act_i8 = reinterpret_cast<const int8_t*>(a.act_i8);
-    for (int i = 0; i < m; ++i) {
-        const uint32_t* a_src = reinterpret_cast<const uint32_t*>(
-            act_i8 + static_cast<uint64_t>(s_tok[i]) * a.d);
-        for (uint32_t j = static_cast<uint32_t>(tid); j < k_words; j += 512u)
-            sh.s_a[i][j] = a_src[j];
-    }
-    __syncthreads();
-
-    const uint32_t* e_streams = reinterpret_cast<const uint32_t*>(a.gu_streams) +
-                                static_cast<uint64_t>(le) * expert_stride_words;
-    const int is_up = tid >> 8;
-    const int ks = (tid >> 7) & 1;
-    const int row_local = tid & 127;
-    const uint32_t ti = (is_up ? (half_n >> 4) : 0u) + blk * 8u + static_cast<uint32_t>(row_local >> 4);
-    const int r_in_tile = row_local & 15;
-    const int half_base = tid & 16;
-
-    int32_t acc[4];
-    AccumulateRowGroupedT3<4, 1280>(e_streams, sh.s_a, m, ti, r_in_tile, half_base, nt_k,
-                                    static_cast<uint32_t>(ks), 2u, acc);
-    __syncthreads();
-
-    if (ks == 1) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            if (i < m) sh.y[is_up][i][row_local] = __int_as_float(acc[i]);
-        }
-    }
-    __syncthreads();
-
-    if (ks == 0) {
-        const __half* sr_e = reinterpret_cast<const __half*>(a.gu_s_row) + static_cast<uint64_t>(le) * full_n;
-        const float sr_v = __half2float(sr_e[(is_up ? half_n : 0u) + blk * 128u + static_cast<uint32_t>(row_local)]);
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            if (i < m) {
-                const float tot = static_cast<float>(acc[i] + __float_as_int(sh.y[is_up][i][row_local]));
-                sh.y[is_up][i][row_local] = (tot - s_ct[i]) * s_sc[i] * sr_v;
-            }
-        }
-    }
-    __syncthreads();
-
-    const int tok_w = wave & 7;
-    if (tok_w < m) {
-        const uint32_t* os_e = reinterpret_cast<const uint32_t*>(a.gu_out_signs) +
-                               static_cast<uint64_t>(le) * ((full_n + 31u) >> 5);
-        UnrotateOut128Wave(sh.y[is_up][tok_w], os_e, (is_up ? half_n : 0u) + blk * 128u, lane);
-    }
-    __syncthreads();
-
-    float* mid = reinterpret_cast<float*>(a.mid);
-    const int total_out = m * 128;
-    for (int idx = tid; idx < total_out; idx += 512) {
-        const int dmi = idx >> 7;
-        const int r = idx & 127;
-        const uint64_t out_idx = static_cast<uint64_t>(start + static_cast<uint32_t>(dmi)) * half_n +
-                                 blk * 128u + static_cast<uint32_t>(r);
-        mid[out_idx] = ActSwiGluClamp(sh.y[0][dmi][r], sh.y[1][dmi][r], a.swiglu_limit);
-    }
-}
-
-/* 5b. Grouped Decode Gate+Up 128-row KSplit4 2-Pass (t3, MaxGroup=4, K=5120 -> MaxKWords=1280).
+/* 5. Grouped Decode Gate+Up 128-row KSplit4 2-Pass (t3, MaxGroup=4, K=5120 -> MaxKWords=1280).
  * Grid: (inter / 128 = 18, max_slots, 1), Block: 512. */
 extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_gateup_dec_ks4_t3(tf_ds_fitq_moe_args a) {
     const uint32_t gidx = blockIdx.y;
@@ -916,7 +719,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_gateup_dec_ks4_t3(t
     if (tok_w < m) {
         const uint32_t* os_e = reinterpret_cast<const uint32_t*>(a.gu_out_signs) +
                                static_cast<uint64_t>(le) * ((full_n + 31u) >> 5);
-        UnrotateOut128Wave(sh.ep.y[is_up][tok_w], os_e, (is_up ? half_n : 0u) + blk * 128u, lane);
+        tf_ds_unrotate_out128_wave(sh.ep.y[is_up][tok_w], os_e, (is_up ? half_n : 0u) + blk * 128u, lane);
     }
     __syncthreads();
 
@@ -927,7 +730,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_gateup_dec_ks4_t3(t
         const int r = idx & 127;
         const uint64_t out_idx = static_cast<uint64_t>(start + static_cast<uint32_t>(dmi)) * half_n +
                                  blk * 128u + static_cast<uint32_t>(r);
-        mid[out_idx] = ActSwiGluClamp(sh.ep.y[0][dmi][r], sh.ep.y[1][dmi][r], a.swiglu_limit);
+        mid[out_idx] = tf_ds_act_swiglu_clamp(sh.ep.y[0][dmi][r], sh.ep.y[1][dmi][r], a.swiglu_limit);
     }
 }
 
@@ -1011,7 +814,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_fitq_down_dec_t3(tf_ds_f
     if (wave < m) {
         const uint32_t* os_e = reinterpret_cast<const uint32_t*>(a.down_out_signs) +
                                static_cast<uint64_t>(le) * ((a.d + 31u) >> 5);
-        UnrotateOut128Wave(sh.y[wave], os_e, blk * 128u, lane);
+        tf_ds_unrotate_out128_wave(sh.y[wave], os_e, blk * 128u, lane);
     }
     __syncthreads();
 
@@ -1161,9 +964,9 @@ extern "C" __global__ void __launch_bounds__(512, 2) tf_ds_fitq_gateup_pre_t3(tf
             __syncthreads();
             if (r_wave < n_grp) {
                 if (is_up == 0) {
-                    UnrotateOut128Wave(sh.epi.g[r_wave], os_e, blk * 128u, lane);
+                    tf_ds_unrotate_out128_wave(sh.epi.g[r_wave], os_e, blk * 128u, lane);
                 } else {
-                    UnrotateOut128Wave(sh.epi.u[r_wave], os_e, half_n + blk * 128u, lane);
+                    tf_ds_unrotate_out128_wave(sh.epi.u[r_wave], os_e, half_n + blk * 128u, lane);
                 }
             }
             __syncthreads();
@@ -1171,10 +974,10 @@ extern "C" __global__ void __launch_bounds__(512, 2) tf_ds_fitq_gateup_pre_t3(tf
             if (tid < total_v4) {
                 const int dmi = tid >> 5;
                 const int r0 = (tid & 31) << 2;
-                const float sw0 = ActSwiGluClamp(sh.epi.g[dmi][r0 + 0], sh.epi.u[dmi][r0 + 0], a.swiglu_limit);
-                const float sw1 = ActSwiGluClamp(sh.epi.g[dmi][r0 + 1], sh.epi.u[dmi][r0 + 1], a.swiglu_limit);
-                const float sw2 = ActSwiGluClamp(sh.epi.g[dmi][r0 + 2], sh.epi.u[dmi][r0 + 2], a.swiglu_limit);
-                const float sw3 = ActSwiGluClamp(sh.epi.g[dmi][r0 + 3], sh.epi.u[dmi][r0 + 3], a.swiglu_limit);
+                const float sw0 = tf_ds_act_swiglu_clamp(sh.epi.g[dmi][r0 + 0], sh.epi.u[dmi][r0 + 0], a.swiglu_limit);
+                const float sw1 = tf_ds_act_swiglu_clamp(sh.epi.g[dmi][r0 + 1], sh.epi.u[dmi][r0 + 1], a.swiglu_limit);
+                const float sw2 = tf_ds_act_swiglu_clamp(sh.epi.g[dmi][r0 + 2], sh.epi.u[dmi][r0 + 2], a.swiglu_limit);
+                const float sw3 = tf_ds_act_swiglu_clamp(sh.epi.g[dmi][r0 + 3], sh.epi.u[dmi][r0 + 3], a.swiglu_limit);
                 const uint64_t out_base = static_cast<uint64_t>(row0 + tok_group + dmi) * half_n + blk * 128u;
                 reinterpret_cast<float4*>(mid + out_base)[r0 >> 2] = make_float4(sw0, sw1, sw2, sw3);
             }
@@ -1300,7 +1103,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) tf_ds_fitq_down_pre_t3(tf_d
             }
             __syncthreads();
             if (r_wave < n_grp) {
-                UnrotateOut128Wave(sh.y[half_blk][r_wave], os_e,
+                tf_ds_unrotate_out128_wave(sh.y[half_blk][r_wave], os_e,
                                    blk256 * 256u + static_cast<uint32_t>(half_blk) * 128u, lane);
             }
             __syncthreads();

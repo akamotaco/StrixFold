@@ -66,7 +66,7 @@ pub fn main(init: std.process.Init) !u8 {
     var module = try cuda.Module.load(&driver, image);
     defer module.unload();
 
-    var fan = try dsv41.prompt2d.Fan.open(io, ip, port, g, 4);
+    var fan = try dsv41.fan.Fan.open(io, ip, port, g, 4);
     defer fan.close();
     var comm = try fan.comm(g, 4);
     defer comm.deinit();

@@ -20,19 +20,14 @@ const tri_hc = @import("tri_hc.zig");
 const tri_norm = @import("tri_norm.zig");
 const tri_attn = @import("tri_attn.zig");
 const tri_index = @import("tri_index.zig");
-const exl3_linear = @import("exl3_linear.zig");
-const exl3_experts = @import("exl3_experts.zig");
 const dense = @import("dense.zig");
 const fitq_experts = @import("fitq_experts.zig");
 const fitq_linear = @import("fitq_linear.zig");
-const round2d = @import("round2d.zig");
-const exl3_experts2d = @import("exl3_experts2d.zig");
 const engram = @import("engram.zig");
 const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
 
 const Engine = prompt.Engine;
-const two2d = prompt.two2d;
 const Chunk = prompt.Chunk;
 const Caches = prompt.Caches;
 
@@ -154,8 +149,7 @@ pub const Round = struct {
     ckv: u64, // the compressor's kv projection: bf16 (ratio 1) or fp32 [R, head_dim]
     cgate: u64, // fp32 [R, head_dim]
     qr: u64, // bf16 [R, q_lora]
-    kout: u64, // bf16 [R, head_dim]: q_kv_norm's KV rows
-    xhq: u64, // fp16 [wq_b, idx_wq_b][R, q_lora]: their rotated input rows (q_proj's group buffers)
+    kout: u64, // bf16 [R, head_dim]: kv_norm_rope's KV rows
     q: u64, // bf16 [R, heads, head_dim]
     iq: u64, // bf16 [R, index_heads, index_head_dim]
     iq4: u64, // its fp4_qd bytes
@@ -185,8 +179,6 @@ pub const Round = struct {
     pm_: u64, // fp32 [R, heads, 8]: the split keys' partials
     pl_: u64,
     po_: u64, // fp32 [R, heads, 8, head_dim]
-    xhwo: u64, // fp16 [wo_a group][R, K]: wo_a's rotated input rows (the merge writes them)
-    xb: u64, // fp16 [R, wo_b.k]: wo_b's rotated input rows (wo_a's epilogue writes them)
     u: u64, // bf16 [R, groups * o_lora]
     pa: u64, // fp32 [R, D]
     ga: u64, // fp32 [world, R, D]
@@ -194,10 +186,7 @@ pub const Round = struct {
     gl: u64, // fp32 [R, D / 256, experts]: the gate's chunk sums
     pick: u64, // int32 [R, slots]
     mw: u64, // fp32 [R, slots]
-    // a block whose shared expert runs alone (weights.Layer.shared; zero when none does): the routed slots' picks and
-    // weights [R, slots - 1], its gate / up (fp32 [R, I]) and their activation (bf16 [R, I])
-    pick_r: u64 = 0,
-    mw_r: u64 = 0,
+    // shared expert scratch: gate / up (fp32 [R, I]) and their activation (bf16 [R, I])
     sh_g: u64 = 0,
     sh_u: u64 = 0,
     sh_h: u64 = 0,
@@ -215,8 +204,6 @@ pub const Round = struct {
     hg: u64, // fp32 [world, R, columns]
     logits: u64, // fp32 [R, world * columns]: the rows' logits, the ranks' columns in rank order
     taps: u64, // bf16 [R, taps * D]
-    // wo_a's suh concatenated a layer (wo_a_rot: torch.cat of the slices' suh, cached on the layer)
-    wo_suh: []u64,
     sink: tri_hc.Sink,
     // the mixes' side work (their dots and the Sinkhorn: useSide) on a stream of its own, joined at the next mix
     side: ?gpu.Stream = null,
@@ -248,6 +235,7 @@ pub const Round = struct {
     }
 
     pub fn init(e: *const Engine, a: *prompt.Arena, gpa: std.mem.Allocator, context_cap: usize) !Round {
+        _ = gpa;
         const c = e.c;
         const w = e.w;
         const R = e.round_rows;
@@ -295,7 +283,6 @@ pub const Round = struct {
         rd.cgate = try a.take(R * hd * 4);
         rd.qr = try a.take(R * c.q_lora * 2);
         rd.kout = try a.take(R * hd * 2);
-        rd.xhq = try a.take(2 * R * c.q_lora * 2);
         rd.q = try a.take(R * hl * hd * 2);
         rd.iq = try a.take(R * c.index_heads * c.index_head_dim * 2);
         rd.iq4 = try a.take(R * c.index_heads * c.index_head_dim * 2);
@@ -326,10 +313,6 @@ pub const Round = struct {
         rd.pm_ = try a.take(R * hl * tri_attn.attn_splits * 4);
         rd.pl_ = try a.take(R * hl * tri_attn.attn_splits * 4);
         rd.po_ = try a.take(R * hl * tri_attn.attn_splits * hd * 4);
-        var wo_k: usize = 0;
-        for (l0.wo_a[0..l0.groups]) |wo| wo_k += wo.k;
-        rd.xhwo = try a.take(R * wo_k * 2);
-        rd.xb = try a.take(R * l0.wo_b.k * 2);
         rd.u = try a.take(R * l0.groups * l0.wo_a[0].n * 2);
         rd.pa = try a.take(R * d * 4);
         rd.ga = try a.take(e.world * R * d * 4);
@@ -338,16 +321,12 @@ pub const Round = struct {
         rd.mw = try a.take(R * e.slots() * 4);
         rd.pm = try a.take(R * d * 4);
         rd.gm = try a.take(e.world * R * d * 4);
-        rd.pick_r = 0;
-        rd.mw_r = 0;
         rd.sh_g = 0;
         rd.sh_u = 0;
         rd.sh_h = 0;
         rd.sh_y = 0;
         for (w.layers) |lay| {
             const sh = lay.shared orelse continue;
-            rd.pick_r = try a.take(R * (e.slots() - 1) * 4);
-            rd.mw_r = try a.take(R * (e.slots() - 1) * 4);
             rd.sh_g = try a.take(R * sh.w1.n * 4);
             rd.sh_u = try a.take(R * sh.w3.n * 4);
             rd.sh_h = try a.take(R * sh.w1.n * 2);
@@ -365,35 +344,18 @@ pub const Round = struct {
         for (w.layers) |lay| {
             const ew = lay.engram_wkv orelse continue;
             rd.e_in = try a.take(R * ew.k * 2);
-            const en = if (two2d(e)) |tw| tw.engramWidth() else ew.n; // the summed projection's width (2D: both pairs')
+            const en = ew.n;
             rd.ek = try a.take(R * ew.n * 4);
             rd.ekg = try a.take(e.world * R * en * 4);
             rd.ekv = try a.take(R * en * 2);
             break;
         }
         rd.xc = try a.take(R * d * 2);
-        const hh = if (two2d(e)) |tw| tw.hw[0] + tw.hw[1] else w.head.n; // a rank's vocabulary half (2D: both pairs' parts)
+        const hh = w.head.n;
         rd.hl = try a.take(R * w.head.n * 4);
         rd.hg = try a.take(e.world * R * hh * 4);
         rd.logits = try a.take(R * e.world * hh * 4);
         rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
-        // wo_a_rot's suh: the slices' suh one after another (torch.cat's bytes); unused when wo_a is dense
-        rd.wo_suh = try gpa.alloc(u64, w.layers.len);
-        for (w.layers, 0..) |lay, li| {
-            if (lay.wo_a[0].dense != 0 or lay.wo_a[0].fitq != null) {
-                rd.wo_suh[li] = 0;
-                continue;
-            }
-            var k: usize = 0;
-            for (lay.wo_a[0..lay.groups]) |wo| k += wo.k;
-            const dst = try a.take(k * 2);
-            var off: usize = 0;
-            for (lay.wo_a[0..lay.groups]) |wo| {
-                try gpu.copyD2DAsync(e.d, e.s.handle, dst + off * 2, wo.suh, wo.k * 2);
-                off += wo.k;
-            }
-            rd.wo_suh[li] = dst;
-        }
         var ev = try gpu.Event.init(e.d, false);
         errdefer ev.deinit();
         // the Sinkhorn half's side stream is this stream (useSide gives it one of its own): its launches keep their
@@ -590,12 +552,12 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const pos = rd.pos;
     // attn_in: wq_a, wkv and (a kv source of a compressed layer) the compressor's, one group
     const has_comp = ratio != 0 and lay.comp_wkv != null;
-    const ck_dt: exl3_linear.DType = if (ratio == 1) .bf16 else .f32;
+    const ck_dt: prompt.DType = if (ratio == 1) .bf16 else .f32;
     {
         var ls: [4]weights.Linear = undefined;
         var outs: [4]u64 = undefined;
         var lds: [4]usize = undefined;
-        var dts: [4]exl3_linear.DType = undefined;
+        var dts: [4]prompt.DType = undefined;
         var n: usize = 0;
         ls[n] = lay.wq_a;
         outs[n] = rd.qa;
@@ -631,47 +593,28 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const nb: usize = if (ratio != 0) rd.bucket / ratio else 0;
     const idx_all = has_idx and li != c.candidate_source and nb <= c.index_topk;
     const need_iq = has_idx and !idx_all;
-    // q_proj with kv (rot_q): when wq_b is dense or FITQ t4, run plain rmsnorm + kv_norm_rope + linear + ropeHeads;
-    // when EXL3, qKvNorm writes wq_b's rotated rows and the window KV in one launch and wq_b's epilogue applies RoPE.
-    if (lay.wq_b.dense != 0 or lay.wq_b.fitq != null) {
-        try tri_basic.rmsnorm(t, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
-        try tri_norm.kvNormRope(t, rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), c.eps, true, rd_dim, rd.kout, R, hd);
-        if (lay.wq_b.fitq != null) {
+    // q_proj with kv: rmsnorm + kv_norm_rope + FITQ/dense linear + ropeHeads.
+    try tri_basic.rmsnorm(t, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
+    try tri_norm.kvNormRope(t, rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), c.eps, true, rd_dim, rd.kout, R, hd);
+    if (lay.wq_b.fitq != null) {
+        const fql = e.fql orelse return error.NoFitqLinearKernels;
+        const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+        try fitq_linear.linear(fql, e.s, lay.wq_b, fsc, rd.qr, lay.wq_a.n, rd.q, lay.wq_b.n, R, true, false);
+    } else if (lay.wq_b.dense != 0) {
+        const dk = e.dk orelse return error.NoDenseKernels;
+        try dense.gemvBf16(dk, e.s, lay.wq_b, rd.qr, lay.wq_a.n, rd.q, lay.wq_b.n, R);
+    } else return error.UnsupportedProjection;
+    try tri_norm.ropeHeads(t, rd.q, rope.cos, rope.sin, pos, rd_dim, false, R, hl, hd);
+    if (need_iq) {
+        const iqb = lay.idx_wq_b.?;
+        if (iqb.fitq != null) {
             const fql = e.fql orelse return error.NoFitqLinearKernels;
             const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-            try fitq_linear.linear(fql, e.s, lay.wq_b, fsc, rd.qr, lay.wq_a.n, rd.q, lay.wq_b.n, R, true, false);
-        } else {
+            try fitq_linear.linear(fql, e.s, iqb, fsc, rd.qr, lay.wq_a.n, rd.iq, iqb.n, R, true, false);
+        } else if (iqb.dense != 0) {
             const dk = e.dk orelse return error.NoDenseKernels;
-            try dense.gemvBf16(dk, e.s, lay.wq_b, rd.qr, lay.wq_a.n, rd.q, lay.wq_b.n, R);
-        }
-        try tri_norm.ropeHeads(t, rd.q, rope.cos, rope.sin, pos, rd_dim, false, R, hl, hd);
-        if (need_iq) {
-            const iqb = lay.idx_wq_b.?;
-            if (iqb.fitq != null) {
-                const fql = e.fql orelse return error.NoFitqLinearKernels;
-                const fsc = ch.fql orelse return error.NoFitqLinearScratch;
-                try fitq_linear.linear(fql, e.s, iqb, fsc, rd.qr, lay.wq_a.n, rd.iq, iqb.n, R, true, false);
-            } else {
-                const dk = e.dk orelse return error.NoDenseKernels;
-                try dense.gemvBf16(dk, e.s, iqb, rd.qr, lay.wq_a.n, rd.iq, iqb.n, R);
-            }
-        }
-    } else {
-        var rot: [2]tri_norm.Rot = undefined;
-        var calls: [2]exl3_linear.Call = undefined;
-        var n: usize = 0;
-        const qls = [_]?weights.Linear{ lay.wq_b, if (need_iq) lay.idx_wq_b else null };
-        const outs = [_]u64{ rd.q, rd.iq };
-        for (qls) |ol| {
-            const l = ol orelse continue;
-            const xh = rd.xhq + n * R * c.q_lora * 2;
-            rot[n] = .{ .suh = l.suh, .h = xh };
-            calls[n] = .{ .layer = l, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = xh, .y = outs[n], .ldy = @intCast(l.n), .y_dtype = .bf16, .counters = 0 };
-            if (n == 0) calls[n].rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd_dim) };
-            n += 1;
-        }
-        try tri_norm.qKvNorm(t, rd.qa, lay.wq_a.n, lay.q_norm, c.eps, rot[0..n], rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), true, rd_dim, rd.qr, rd.kout, R, lay.wq_a.n, hd);
-        try prompt.groupedRotated(e, ch, R, calls[0..n]);
+            try dense.gemvBf16(dk, e.s, iqb, rd.qr, lay.wq_a.n, rd.iq, iqb.n, R);
+        } else return error.UnsupportedProjection;
     }
     // the prefetch: this layer's wo_a and wo_b behind q's linears
     {
@@ -783,11 +726,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
     }
     try rd.mark(e, .a_idx);
-    // rot_attn: EXL3 wo_a folds inverse RoPE + input rotation into the merge; dense/FITQ wo_a merges directly then applies ropeHeads.
     const gk = lay.wo_a[0].k;
-    const fitq_wo_a = lay.wo_a[0].fitq != null;
-    const dense_wo_a = lay.wo_a[0].dense != 0;
-    const plain_wo_a = dense_wo_a or fitq_wo_a;
     try tri_attn.sparseAttn(t, .{
         .q = rd.q,
         .out = rd.o,
@@ -808,99 +747,56 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         .wbase = rd.g(.wbase),
         .cbase = cbase,
         .ring_rows = ring_rows,
-        .rot = if (plain_wo_a) null else .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
+        .rot = null,
         .parts = .{ .pm = rd.pm_, .pl = rd.pl_, .po = rd.po_ },
     });
-    if (plain_wo_a) try tri_norm.ropeHeads(t, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
+    try tri_norm.ropeHeads(t, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
     try rd.mark(e, .a_core);
     const uw = lay.groups * lay.wo_a[0].n;
-    const fitq_wo_b = lay.wo_b.fitq != null;
-    const dense_wo_b = lay.wo_b.dense != 0;
-    const plain_wo_b = dense_wo_b or fitq_wo_b;
-    if ((plain_wo_b or plain_wo_a or lay.wo_b_edit != null) and two2d(e) != null) return error.NotPortedYet;
-    if (fitq_wo_a) {
+    if (lay.wo_a[0].fitq != null) {
         const fql = e.fql orelse return error.NoFitqLinearKernels;
         const fsc = ch.fql orelse return error.NoFitqLinearScratch;
         try fitq_linear.woa(fql, e.s, lay.wo_a[0..lay.groups], fsc, rd.o, hl * hd, rd.u, uw, R);
-    } else if (dense_wo_a) {
+    } else if (lay.wo_a[0].dense != 0) {
         const dk = e.dk orelse return error.NoDenseKernels;
-        if (lay.groups <= 4 and dk.woa_bf16 != null) {
-            try dense.woaBf16(dk, e.s, lay.wo_a[0..lay.groups], rd.o, hl * hd, rd.u, uw, R);
-        } else {
-            var col: usize = 0;
-            for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-                try dense.gemvBf16(dk, e.s, wo, rd.o + gi * gk * 2, hl * hd, rd.u + col * 2, uw, R);
-                col += wo.n;
-            }
-        }
-    } else {
-        var calls: [exl3_linear.gmax]exl3_linear.Call = undefined;
         var col: usize = 0;
-        var off: usize = 0;
-        // a dense/FITQ wo_b reads u as it is: wo_a's epilogue rotates no rows for it
         for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-            const rot: ?exl3_linear.RotOut = if (two2d(e)) |tw| round2d.woRot(tw, lay, col) else if (plain_wo_b) null else .{ .suh = lay.wo_b.suh, .xh = rd.xb, .ldr = @intCast(lay.wo_b.k), .off = @intCast(col) };
-            calls[gi] = .{ .layer = wo, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xhwo + off * 2, .y = rd.u + col * 2, .ldy = @intCast(uw), .y_dtype = .bf16, .counters = 0, .rot = rot };
+            try dense.gemvBf16(dk, e.s, wo, rd.o + gi * gk * 2, hl * hd, rd.u + col * 2, uw, R);
             col += wo.n;
-            off += R * wo.k;
         }
-        try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
-    }
+    } else return error.UnsupportedProjection;
     try rd.mark(e, .a_woa);
-    if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
     try rd.mark(e, .a_x);
-    if (fitq_wo_b) {
+    if (lay.wo_b.fitq != null) {
         const fql = e.fql orelse return error.NoFitqLinearKernels;
         const fsc = ch.fql orelse return error.NoFitqLinearScratch;
         try fitq_linear.linear(fql, e.s, lay.wo_b, fsc, rd.u, uw, rd.attnOut(e), c.hidden, R, false, false);
-    } else if (dense_wo_b) {
+    } else if (lay.wo_b.dense != 0) {
         try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
-    } else {
-        var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.attnOut(e), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
-        try prompt.groupedRotated(e, ch, R, &cb_call);
-    }
+    } else return error.UnsupportedProjection;
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
     // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's weights
-    const sh_g = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w1) else lay.experts.shared_gate;
-    const sh_u = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w3) else lay.experts.shared_up;
-    const sh_d = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w2) else lay.experts.shared_down;
+    const sh_g = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w1) else [2]u64{ 0, 0 };
+    const sh_u = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w3) else [2]u64{ 0, 0 };
+    const sh_d = if (lay.shared) |sh_ffn| linearBytes(sh_ffn.w2) else [2]u64{ 0, 0 };
     try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sh_g, sh_u, sh_d }, prefetch_budget / 2);
 }
 
-/// Model.moe of a decode window (shared_side off: SHARED_OVERLAP unset in the served lane): the gate's chunk sums
-/// (rowmm_gate), the routing with the shared expert in every row's last slot, the routed experts' decode path.
+/// Model.moe of a decode window: gate chunk sums (rowmm_gate), routing, FITQ routed experts, standalone shared expert.
 fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const R = rd.r;
     const sl = e.slots();
     const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
-    // the shared expert's id, in every row's last slot: the table's last entry, or past it when it runs alone
-    try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - @intFromBool(lay.shared == null), rd.pick, rd.mw, R, c.experts, sl);
+    try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.n_experts, rd.pick, rd.mw, R, c.experts, sl);
     try rd.mark(e, .m_rt);
-    if (lay.fitq_experts) |fex| {
-        if (two2d(e) != null) return error.NotPortedYet;
-        const fk = e.fk orelse return error.NoFitqKernels;
-        const fsc = ch.fitq orelse return error.NoFitqScratch;
-        try fitq_experts.decode(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
-        if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
-    } else if (lay.shared) |sh| {
-        // the routed slots through the table, then the shared expert alone added after them (its weight-1 slot last)
-        if (two2d(e) != null) return error.NotPortedYet;
-        try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
-        var xsd = ch.xsd;
-        xsd.slots = sl - 1;
-        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
-        try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
-    } else if (two2d(e)) |tw| {
-        // 2D (round2d.experts, the profile's marks between): gate / up, the intermediate's exchange, down
-        try exl3_experts2d.decodeGateUp(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);
-        try rd.mark(e, .m_gu);
-        try tw.catRank(e, ch.xsd.xd, tw.xd_full, R * ch.xsd.slots, tw.gu, 2);
-        try rd.mark(e, .m_x);
-        try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
-    } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit);
+    const fex = lay.fitq_experts orelse return error.MissingExperts;
+    const fk = e.fk orelse return error.NoFitqKernels;
+    const fsc = ch.fitq orelse return error.NoFitqScratch;
+    try fitq_experts.decode(fk, e.s, fex, fsc, rd.x, c.hidden, rd.pick, rd.mw, sl, rd.moeOut(e), c.hidden, R, c.top_k, c.swiglu_limit);
+    if (lay.shared) |sh| try prompt.sharedExpert(e, ch, sh, rd.x, R, .{ .g = rd.sh_g, .u = rd.sh_u, .h = rd.sh_h, .y = rd.sh_y }, rd.moeOut(e), true);
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head
     if (li + 1 < e.w.layers.len) {
@@ -913,11 +809,11 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget);
 }
 
-/// An EXL3 linear's words, a dense BF16/FP8 weight, or a FITQ native stream buffer (first byte and length).
+/// A FITQ native stream buffer or a dense BF16/FP8 weight (first byte and length).
 fn linearBytes(l: weights.Linear) [2]u64 {
     if (l.fitq) |fl| return .{ fl.streams, fl.stream_bytes };
     if (l.dense != 0) return .{ l.dense, @as(u64, l.k) * l.n * (if (l.fp8_scales != 0) @as(u64, 1) else 2) };
-    return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };
+    return .{ 0, 0 };
 }
 
 /// A paced prefetch launch's most bytes (the served launch trace: 16 MiB; 8 MiB behind wo_b, 4 MiB before an Engram
@@ -1149,8 +1045,8 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
             const ek = e.sendOf(rd.ek, rd.ekg, R * ew.n * 4);
             try prompt.grouped(e, ch, R, &.{ew}, &.{rd.e_in}, &.{ew.k}, &.{ek}, &.{ew.n}, &.{.f32});
             try Probe.check(probe, .engram_proj, l, ek);
-            const en = if (two2d(e)) |tw| tw.engramWidth() else ew.n;
-            if (two2d(e)) |tw| try tw.quarters(e, ek, rd.ekg, R, tw.ew, 4) else try e.gatherF32(ek, rd.ekg, R * ew.n, .at(.round_engram, l));
+            const en = ew.n;
+            try e.gatherF32(ek, rd.ekg, R * ew.n, .at(.round_engram, l));
             try Probe.check(probe, .engram_gather, l, rd.ekg);
             if (e.world != 2) return notPorted(@src());
             try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en);
@@ -1172,7 +1068,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .attn_out, l, rd.attnOut(e));
         // an index layer's selection: int64 [R, kk], -1 past each row's visible entries
         if (lay.ratio != 0 and lay.idx_wq_b != null and rd.kk > 0) try Probe.dump(probe, "Ref.indexer.cidx", l, rd.cidx, &.{ @intCast(R), @intCast(rd.kk) }, "int64");
-        if (two2d(e)) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try e.gatherF32(rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
+        try e.gatherF32(rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
         try rd.mark(e, .gather_a);
         try Probe.check(probe, .attn_gather, l, rd.ga);
         pending = rd.ga;
@@ -1185,7 +1081,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .route_in, l, rd.gl);
         try Probe.check(probe, .route_pick, l, rd.pick);
         try Probe.check(probe, .route_wts, l, rd.mw);
-        if (two2d(e)) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try e.gatherF32(rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
+        try e.gatherF32(rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
         try rd.mark(e, .gather_m);
         if (rd.clk_layers) try rd.clock(e, @intCast(64 + l));
         try Probe.check(probe, .moe_gather, l, rd.gm);
@@ -1204,8 +1100,8 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     const hl = e.sendOf(rd.hl, rd.hg, R * hn * 4);
     try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{hl}, &.{hn}, &.{.f32});
     try Probe.check(probe, .head_cols, w.layers.len, hl);
-    const hh = if (two2d(e)) |tw| tw.hw[0] + tw.hw[1] else hn; // a rank's vocabulary half (2D: both pairs' quarters)
-    if (two2d(e)) |tw| try tw.quarters(e, hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(hl, rd.hg, R * hn, .at(.round_head, w.layers.len));
+    const hh = hn;
+    try e.gatherF32(hl, rd.hg, R * hn, .at(.round_head, w.layers.len));
     try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
     for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
     try rd.mark(e, .head);

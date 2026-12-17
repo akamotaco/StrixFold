@@ -103,7 +103,7 @@ test "hsaco.zig reads the smoke kernels' metadata as llvm-readelf does" {
 }
 
 test "hsaco.zig reads the ABI echo kernels' metadata as llvm-readelf does" {
-    try std.testing.expectEqual(@as(usize, 8), try crossCheck(&objects.echo, objects.echo_readelf));
+    try std.testing.expectEqual(@as(usize, 7), try crossCheck(&objects.echo, objects.echo_readelf));
 }
 
 test "the echo kernels' explicit arguments are what their C declarations give" {
@@ -123,15 +123,12 @@ test "the echo kernels' explicit arguments are what their C declarations give" {
     try std.testing.expectEqualStrings("by_value", m[0].kind);
     try std.testing.expectEqualStrings("global_buffer", m[1].kind);
     try std.testing.expectEqual(@as(u32, 1424), co.find("tf_ds_abi_echo_big").?.explicit()[0].size);
-    // w-exl3's EXL3 echoes: glinear's 1,424-byte and rot_many's 392-byte structs; grouped_cp's list, its 144-byte
-    // epilogue at 104 after ten addresses and six ints
-    try std.testing.expectEqual(@as(u32, 1424), co.find("tf_ds_abi_echo_exl3_gargs").?.explicit()[0].size);
-    try std.testing.expectEqual(@as(u32, 392), co.find("tf_ds_abi_echo_exl3_rargs").?.explicit()[0].size);
-    const cp = co.find("tf_ds_abi_echo_exl3_cp").?.explicit();
-    try std.testing.expectEqual(@as(usize, 18), cp.len);
-    try std.testing.expectEqual(@as(u32, 104), cp[16].offset);
-    try std.testing.expectEqual(@as(u32, 144), cp[16].size);
-    try std.testing.expectEqual(@as(u32, 248), cp[17].offset);
+    // FITQ MoE (240-byte struct) and glue.l2_prefetch (264-byte struct + 2 x int64) echoes
+    try std.testing.expectEqual(@as(u32, 240), co.find("tf_ds_abi_echo_fitq_moe").?.explicit()[0].size);
+    const pf = co.find("tf_ds_abi_echo_prefetch").?.explicit();
+    try std.testing.expectEqual(@as(usize, 4), pf.len);
+    try std.testing.expectEqual(@as(u32, 264), pf[0].size);
+    try std.testing.expectEqual(@as(u32, 280), pf[3].offset);
     // the Zig declaration of the same kernel computes the same table
     const P = extern struct { a: u8, b: u64, c: u16, d: f32, e: i8, f: f64, g: i32, out: u64 };
     var buf: [128]u8 = undefined;
