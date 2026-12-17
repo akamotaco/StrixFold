@@ -1,7 +1,7 @@
 //! Dense bf16 projections (weights.Linear.dense): decode / verify windows through dense.hip's row-invariant K-staggered
-//! GEMVs (WCols=1 for K < 5120 or N < 1024, WCols=2 for K >= 5120 and N >= 1024; fused shared_swiglu and woa_bf16),
-//! prompt chunks through native gfx1151 WMMA BF16->FP32 GEMMs (replacing rocBLAS's scalar BSS fallback) or hipBLAS
-//! GemmEx (for BF16 outputs where rocBLAS already uses MI16x16x16 WMMA).
+//! GEMVs (WCols=2 for K >= 5120 && N >= 1024 or K >= 2048 && N >= 8192 [e.g. engram.wkv 25600x3072], else WCols=1;
+//! fused shared_swiglu and woa_bf16), prompt chunks through native gfx1151 WMMA BF16->FP32 GEMMs (replacing rocBLAS's
+//! scalar BSS fallback) or hipBLAS GemmEx (for BF16 outputs where rocBLAS already uses MI16x16x16 WMMA).
 const std = @import("std");
 const gpu = @import("gpu");
 const weights = @import("weights.zig");
@@ -26,7 +26,7 @@ pub const block_cols_w1 = 8;
 pub const block_cols_w2 = 16;
 
 fn useW2(l: weights.Linear) bool {
-    return l.k >= 5120 and l.n >= 1024;
+    return (l.k >= 5120 and l.n >= 1024) or (l.k >= 2048 and l.n >= 8192);
 }
 
 /// y [rows, l.n] fp32 (rows ldy floats apart) = x [rows, l.k] bf16 (rows ldx elements apart) . l^T, or y + that when

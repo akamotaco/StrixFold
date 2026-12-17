@@ -186,7 +186,10 @@ pub fn copyD2H(d: *const Driver, out: []u8, src: abi.DevicePtr) Error!void {
 /// Device-to-device copy in `stream`'s order.
 pub fn copyD2DAsync(d: *const Driver, stream: abi.Stream, dst: abi.DevicePtr, src: abi.DevicePtr, n: usize) Error!void {
     if (n == 0) return;
-    try d.check(d.api.hipMemcpyDtoDAsync(abi.ptr(dst), abi.ptr(src), n, stream), "hipMemcpyDtoDAsync");
+    d.check(d.api.hipMemcpyDtoDAsync(abi.ptr(dst), abi.ptr(src), n, stream), "hipMemcpyDtoDAsync") catch |err| {
+        std.log.err("copyD2DAsync failed: dst=0x{x} src=0x{x} n={d} stream=0x{x}", .{ dst, src, n, @intFromPtr(stream) });
+        return err;
+    };
 }
 
 /// `n` bytes of `value` in `stream`'s order.

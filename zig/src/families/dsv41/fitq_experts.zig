@@ -102,7 +102,9 @@ fn useKs4Env() bool {
         var cached: ?bool = null;
     };
     if (S.cached == null) {
-        S.cached = if (std.c.getenv("TF_DS_FITQ_DEC_KS4")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        // Default on: KS=4 (tf_ds_fitq_gateup_dec_ks4_t3) improves cold-LPDDR5X bandwidth on both R=1 (+5%) and R=4 (+4%)
+        // with 0 register spills and identical math. Set TF_DS_FITQ_DEC_KS4=0 to force the legacy KS=2 kernel.
+        S.cached = if (std.c.getenv("TF_DS_FITQ_DEC_KS4")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
     }
     return S.cached.?;
 }

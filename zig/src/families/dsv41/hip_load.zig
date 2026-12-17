@@ -607,6 +607,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     };
     const dl: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 5120, .k2 = 0, .dense = 0x10000 };
     const dl_w2: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 5120, .n = 1280, .k2 = 0, .dense = 0x20000 };
+    const dl_eng: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 3072, .n = 25600, .k2 = 0, .dense = 0x28000 };
     const dl_sh: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 5120, .n = 1152, .k2 = 0, .dense = 0x30000 };
     const dl_woa = [_]@import("weights.zig").Linear{
         .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 1024, .k2 = 0, .dense = 0x40000 },
@@ -616,6 +617,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     };
     try expectPacked(dense_mod.gemv(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6, true), .{.{ dk.gemv, p.DenseGemv }});
     try expectPacked(dense_mod.gemv(&dk, s, dl_w2, 0x1000, 5120, 0x2000, 1280, 6, false), .{.{ dk.gemv_w2.?, p.DenseGemv }});
+    try expectPacked(dense_mod.gemv(&dk, s, dl_eng, 0x1000, 3072, 0x2000, 25600, 1, false), .{.{ dk.gemv_w2.?, p.DenseGemv }});
     try expectPacked(dense_mod.gemvBf16(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6), .{.{ dk.gemv_bf16.?, p.DenseGemvBf16 }});
     try expectPacked(dense_mod.gemvBf16(&dk, s, dl_w2, 0x1000, 5120, 0x2000, 1280, 6), .{.{ dk.gemv_bf16_w2.?, p.DenseGemvBf16 }});
     try expectPacked(dense_mod.sharedSwiglu(&dk, s, dl_sh, dl_sh, 0x1000, 5120, 0x2000, 1152, 4, 10.0), .{.{ dk.shared_swiglu.?, p.DenseSharedSwiglu }});
@@ -642,7 +644,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     };
     const F = p.FitqMoe;
     try expectPacked(fitq_experts.decode(&fk, s, fex, fsc, 0x1000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 4, 6, 10.0), .{
-        .{ fk.rot_quant_in, F }, .{ fk.decode_route, F }, .{ fk.gateup_dec, F }, .{ fk.rot_quant_mid, F }, .{ fk.down_dec, F }, .{ fk.combine, F },
+        .{ fk.rot_quant_in, F }, .{ fk.decode_route, F }, .{ fk.gateup_dec_ks4, F }, .{ fk.rot_quant_mid, F }, .{ fk.down_dec, F }, .{ fk.combine, F },
     });
     try expectPacked(fitq_experts.prompt(&fk, s, fex, fsc, 0x1000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 64, 6, 10.0), .{
         .{ fk.rot_quant_in, F }, .{ fk.prefill_route, F }, .{ fk.gateup_pre, F }, .{ fk.rot_quant_mid, F }, .{ fk.down_pre, F }, .{ fk.combine, F },
@@ -654,7 +656,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     var fsc_tp2 = fsc;
     fsc_tp2.e_local = 384;
     try expectPacked(fitq_experts.decode(&fk, s, fex_tp2, fsc_tp2, 0x1000, 5120, 0x2000, 0x3000, 7, 0x4000, 5120, 4, 6, 10.0), .{
-        .{ fk.rot_quant_in, F }, .{ fk.decode_route, F }, .{ fk.gateup_dec, F }, .{ fk.rot_quant_mid, F }, .{ fk.down_dec, F }, .{ fk.combine, F },
+        .{ fk.rot_quant_in, F }, .{ fk.decode_route, F }, .{ fk.gateup_dec_ks4, F }, .{ fk.rot_quant_mid, F }, .{ fk.down_dec, F }, .{ fk.combine, F },
     });
     // fitq_linear.hip: native FITQ t4 (wo_b, wq_b, wo_a) + plain8 head
     const flk: fitq_linear.Kernels = .{
