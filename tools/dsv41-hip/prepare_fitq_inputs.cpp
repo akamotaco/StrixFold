@@ -2,7 +2,8 @@
 // Fast multithreaded offline builder converting a DeepSeek-V4.1 FITQ v1.0
 // container (model.fitq) into StrixFold per-rank cache files ("TFDSRK01")
 // for Pure TP=2 routed FITQ t3 experts + native FITQ t4 attention (wq_b, wo_a, wo_b)
-// + native plain8 head.weight + TP2 dense BF16 remaining weights.
+// + native plain8 head.weight + 0-bit lossless native FP8 E4M3fn+UE8M0 protected linears
+// (wq_a, wkv, shared_experts.{w1,w3,w2}, engram.wkv, indexer.wq_b) + dense BF16 compressor/wk.
 //
 // Usage:
 //   prepare_fitq_inputs --model /path/to/model.fitq --rank 0 --world 2 --out /path/to/rank0of2-fitq1214.bin
@@ -630,6 +631,140 @@ static std::vector<uint16_t> ReadExactToBf16(
   return out;
 }
 
+struct Fp8Ue8m0Matrix {
+  std::vector<uint8_t> data;    // [rn, cn] float8_e4m3fn
+  std::vector<uint8_t> scales;  // [rn, cn / 32] uint8 UE8M0
+};
+
+// Bit-exact pack of 32 FP32 values (originating from FP8 E4M3fn + UE8M0 block-32) back into
+// E4M3fn bytes + 1 UE8M0 exponent scale. Returns number of non-bit-exact elements (must be 0).
+static inline uint64_t PackFp8Ue8m0Block32Exact(const uint32_t* blk, uint8_t* out_fp8, uint8_t* out_scale) noexcept {
+  int emax = -1000;
+  bool max_has_m7 = false;
+  for (int i = 0; i < 32; ++i) {
+    const uint32_t u = blk[i];
+    if ((u & 0x7FFFFFFFu) == 0u) continue;
+    const int e = static_cast<int>((u >> 23) & 0xFFu);
+    const uint32_t m3 = (u >> 20) & 7u;
+    if (e > emax) {
+      emax = e;
+      max_has_m7 = (m3 == 7u);
+    } else if (e == emax && m3 == 7u) {
+      max_has_m7 = true;
+    }
+  }
+  if (emax == -1000) {
+    *out_scale = 127u;
+    std::memset(out_fp8, 0, 32);
+    return 0;
+  }
+  int sc = emax - (max_has_m7 ? 7 : 8);
+  if (sc < 1) sc = 1;
+  if (sc > 254) sc = 254;
+  *out_scale = static_cast<uint8_t>(sc);
+  const uint32_t bs_u = static_cast<uint32_t>(sc) << 23;
+  float bs = 0.0f;
+  std::memcpy(&bs, &bs_u, 4);
+
+  uint64_t mismatches = 0;
+  for (int i = 0; i < 32; ++i) {
+    const uint32_t u = blk[i];
+    const uint8_t sign = static_cast<uint8_t>((u >> 24) & 0x80u);
+    if ((u & 0x7FFFFFFFu) == 0u) {
+      out_fp8[i] = sign;
+      continue;
+    }
+    const int e_f32 = static_cast<int>((u >> 23) & 0xFFu);
+    const int e_fp8 = (e_f32 - sc) + 7;
+    uint32_t m3 = (u >> 20) & 7u;
+    uint8_t b = 0;
+    if (e_fp8 >= 1 && e_fp8 <= 15) {
+      if (e_fp8 == 15 && m3 == 7u) m3 = 6u;
+      b = static_cast<uint8_t>(sign | (static_cast<uint32_t>(e_fp8) << 3) | m3);
+    } else if (e_fp8 <= 0) {
+      const int shift = 1 - e_fp8;
+      const uint32_t sub_m = (shift < 4) ? ((8u + m3) >> shift) : 0u;
+      b = static_cast<uint8_t>(sign | (sub_m & 7u));
+    } else {
+      b = static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    out_fp8[i] = b;
+
+    // Exact roundtrip verification (matches fp8.hip GPU decode bit-for-bit)
+    const uint32_t mag = b & 0x7Fu;
+    float unscaled = 0.0f;
+    if (mag >= 8u) {
+      const uint32_t uu = (static_cast<uint32_t>(b & 0x80u) << 24) | ((mag << 20) + 0x3C000000u);
+      std::memcpy(&unscaled, &uu, 4);
+    } else {
+      const uint32_t su = 0x3C800000u | (mag << 20);
+      float sf = 0.0f;
+      std::memcpy(&sf, &su, 4);
+      const float sub_abs = sf - 0.015625f;
+      uint32_t sub_u = 0;
+      std::memcpy(&sub_u, &sub_abs, 4);
+      sub_u |= static_cast<uint32_t>(b & 0x80u) << 24;
+      std::memcpy(&unscaled, &sub_u, 4);
+    }
+    const float recon = unscaled * bs;
+    uint32_t ru = 0;
+    std::memcpy(&ru, &recon, 4);
+    if (ru != u && !((ru & 0x7FFFFFFFu) == 0u && (u & 0x7FFFFFFFu) == 0u)) {
+      ++mismatches;
+    }
+  }
+  return mismatches;
+}
+
+// Convert exact F32 matrix slice [r0, r1) x [c0, c1) -> 0-bit lossless FP8 E4M3fn + UE8M0 (block 32).
+static Fp8Ue8m0Matrix ReadExactToFp8Ue8m0(
+    const FitqIndex& fx, const TensorRec& rec, const std::string& label,
+    uint32_t r0, uint32_t r1, uint32_t c0, uint32_t c1, unsigned threads) {
+  if (rec.dtype != "F32") {
+    throw std::runtime_error("ReadExactToFp8Ue8m0 requires F32 on " + label + " (got " + rec.dtype + ")");
+  }
+  const uint32_t K = static_cast<uint32_t>(rec.shape.at(1));
+  const uint32_t rn = r1 - r0;
+  const uint32_t cn = c1 - c0;
+  if (cn % 32u != 0u || c0 % 32u != 0u) {
+    throw std::runtime_error("ReadExactToFp8Ue8m0 requires 32-aligned K slice on " + label);
+  }
+  const uint32_t nb = cn / 32u;
+  const auto& sp = fx.Part(rec, "data");
+  std::vector<uint32_t> raw(static_cast<size_t>(rn) * K);
+  PreadAll(fx.fd, raw.data(), raw.size() * 4ULL,
+           sp.offset + static_cast<uint64_t>(r0) * K * 4ULL);
+
+  Fp8Ue8m0Matrix out;
+  out.data.resize(static_cast<size_t>(rn) * cn);
+  out.scales.resize(static_cast<size_t>(rn) * nb);
+
+  const unsigned workers = std::min<unsigned>(threads, std::max(1u, rn / 64u));
+  std::vector<uint64_t> errs(workers, 0);
+  RunParallel(workers, [&](unsigned wid) {
+    const uint32_t per = (rn + workers - 1u) / workers;
+    const uint32_t lo = wid * per;
+    const uint32_t hi = std::min(rn, lo + per);
+    uint64_t local_err = 0;
+    for (uint32_t r = lo; r < hi; ++r) {
+      const uint32_t* src = raw.data() + static_cast<size_t>(r) * K + c0;
+      uint8_t* dst_d = out.data.data() + static_cast<size_t>(r) * cn;
+      uint8_t* dst_s = out.scales.data() + static_cast<size_t>(r) * nb;
+      for (uint32_t b = 0; b < nb; ++b) {
+        local_err += PackFp8Ue8m0Block32Exact(src + b * 32u, dst_d + b * 32u, dst_s + b);
+      }
+    }
+    errs[wid] = local_err;
+  });
+  uint64_t total_err = 0;
+  for (uint64_t e : errs) total_err += e;
+  if (total_err != 0) {
+    throw std::runtime_error("ReadExactToFp8Ue8m0 bit-exact roundtrip failed on " + label +
+                             " (" + std::to_string(total_err) + " mismatches)");
+  }
+  return out;
+}
+
 static std::vector<float> ReadExactBf16ToF32(const FitqIndex& fx, const TensorRec& rec) {
   auto raw = fx.ReadPart(rec, "data");
   size_t n = raw.size() / 2;
@@ -745,6 +880,17 @@ static void SelfTest(const FitqIndex& fx, unsigned threads) {
     double nrmse = std::sqrt(sq_err / std::max(sq_ref, 1e-30));
     std::cout << "  head.weight (plain8 [0:16, 5120]): nrmse=" << nrmse << " max_diff=" << max_err << "\n";
     if (nrmse > 1e-4) throw std::runtime_error("self-test failed on head.weight");
+  }
+  // Test 0-bit exact FP8 E4M3fn + UE8M0 roundtrip on protected F32 linears
+  {
+    const auto& wq = fx.Get("layers.0.attn.wq_a.weight");
+    auto fp8_wq = ReadExactToFp8Ue8m0(fx, wq, "layers.0.attn.wq_a.weight", 0, 1280, 0, 5120, threads);
+    std::cout << "  layers.0.attn.wq_a.weight (fp8_e4m3+ue8m0 [1280,5120]): 0 bit mismatches ("
+              << fp8_wq.data.size() << " B + " << fp8_wq.scales.size() << " B)\n";
+    const auto& ew = fx.Get("layers.1.engram.wkv.weight");
+    auto fp8_ew = ReadExactToFp8Ue8m0(fx, ew, "layers.1.engram.wkv.weight", 0, 1024, 0, 3072, threads);
+    std::cout << "  layers.1.engram.wkv.weight (fp8_e4m3+ue8m0 [0:1024,0:3072]): 0 bit mismatches ("
+              << fp8_ew.data.size() << " B + " << fp8_ew.scales.size() << " B)\n";
   }
   std::cout << "SELF-TEST PASSED!\n";
 }
@@ -958,11 +1104,12 @@ static void BuildRankCache(const FitqIndex& fx, uint32_t rank, uint32_t world,
       w.WriteEntry(full + "|None", "bfloat16", rec.shape, raw.data(), raw.size());
     }
 
-    // attn.wq_a (exact F32 -> dense BF16)
+    // attn.wq_a (exact F32 -> 0-bit lossless FP8 E4M3fn + UE8M0)
     {
       const auto& rec = fx.Get(p + ".attn.wq_a.weight");
-      auto bf = ReadExactToBf16(fx, rec, 0, kQLora, 0, kHidden, threads);
-      w.WriteEntry(p + ".attn.wq_a|None|None|dense", "bfloat16", {kQLora, kHidden}, bf.data(), bf.size() * 2ULL);
+      auto fp8 = ReadExactToFp8Ue8m0(fx, rec, p + ".attn.wq_a.weight", 0, kQLora, 0, kHidden, threads);
+      w.WriteEntry(p + ".attn.wq_a|None|None|fp8_data", "float8_e4m3fn", {kQLora, kHidden}, fp8.data.data(), fp8.data.size());
+      w.WriteEntry(p + ".attn.wq_a|None|None|fp8_scales", "uint8", {kQLora, kHidden / 32u}, fp8.scales.data(), fp8.scales.size());
     }
 
     // attn.q_norm.weight (exact BF16)
@@ -978,11 +1125,12 @@ static void BuildRankCache(const FitqIndex& fx, uint32_t rank, uint32_t world,
       WriteNativeFitqT4Slice(fx, w, rec, p + ".attn.wq_b|" + TupleStr(qb0, qb1) + "|None|", qb0, qb1, 0, kQLora);
     }
 
-    // attn.wkv (exact F32 -> dense BF16)
+    // attn.wkv (exact F32 -> 0-bit lossless FP8 E4M3fn + UE8M0)
     {
       const auto& rec = fx.Get(p + ".attn.wkv.weight");
-      auto bf = ReadExactToBf16(fx, rec, 0, kHeadDim, 0, kHidden, threads);
-      w.WriteEntry(p + ".attn.wkv|None|None|dense", "bfloat16", {kHeadDim, kHidden}, bf.data(), bf.size() * 2ULL);
+      auto fp8 = ReadExactToFp8Ue8m0(fx, rec, p + ".attn.wkv.weight", 0, kHeadDim, 0, kHidden, threads);
+      w.WriteEntry(p + ".attn.wkv|None|None|fp8_data", "float8_e4m3fn", {kHeadDim, kHidden}, fp8.data.data(), fp8.data.size());
+      w.WriteEntry(p + ".attn.wkv|None|None|fp8_scales", "uint8", {kHeadDim, kHidden / 32u}, fp8.scales.data(), fp8.scales.size());
     }
 
     // attn.kv_norm.weight (exact BF16)
@@ -1040,8 +1188,9 @@ static void BuildRankCache(const FitqIndex& fx, uint32_t rank, uint32_t world,
     if (InList(static_cast<int>(i), {2, 8, 14, 20, 24, 28, 32, 36})) {
       {
         const auto& rec = fx.Get(p + ".attn.indexer.wq_b.weight");
-        auto bf = ReadExactToBf16(fx, rec, 0, 4096, 0, kQLora, threads);
-        w.WriteEntry(p + ".attn.indexer.wq_b|None|None|dense", "bfloat16", {4096, kQLora}, bf.data(), bf.size() * 2ULL);
+        auto fp8 = ReadExactToFp8Ue8m0(fx, rec, p + ".attn.indexer.wq_b.weight", 0, 4096, 0, kQLora, threads);
+        w.WriteEntry(p + ".attn.indexer.wq_b|None|None|fp8_data", "float8_e4m3fn", {4096, kQLora}, fp8.data.data(), fp8.data.size());
+        w.WriteEntry(p + ".attn.indexer.wq_b|None|None|fp8_scales", "uint8", {4096, kQLora / 32u}, fp8.scales.data(), fp8.scales.size());
       }
       {
         const auto& rec = fx.Get(p + ".attn.indexer.weights_proj.weight");
@@ -1194,30 +1343,38 @@ static void BuildRankCache(const FitqIndex& fx, uint32_t rank, uint32_t world,
       }
     }
 
-    // Shared expert (exact F32 -> dense BF16 TP2 split)
+    // Shared expert (exact F32 -> 0-bit lossless FP8 E4M3fn + UE8M0 TP2 split)
     {
       const auto& w1 = fx.Get(p + ".ffn.shared_experts.w1.weight");
-      auto b1 = ReadExactToBf16(fx, w1, sh0, sh1, 0, kHidden, threads);
-      w.WriteEntry(p + ".ffn.shared_experts.w1|" + TupleStr(sh0, sh1) + "|None|dense",
-                   "bfloat16", {sh1 - sh0, kHidden}, b1.data(), b1.size() * 2ULL);
+      auto f1 = ReadExactToFp8Ue8m0(fx, w1, p + ".ffn.shared_experts.w1.weight", sh0, sh1, 0, kHidden, threads);
+      w.WriteEntry(p + ".ffn.shared_experts.w1|" + TupleStr(sh0, sh1) + "|None|fp8_data",
+                   "float8_e4m3fn", {sh1 - sh0, kHidden}, f1.data.data(), f1.data.size());
+      w.WriteEntry(p + ".ffn.shared_experts.w1|" + TupleStr(sh0, sh1) + "|None|fp8_scales",
+                   "uint8", {sh1 - sh0, kHidden / 32u}, f1.scales.data(), f1.scales.size());
 
       const auto& w3 = fx.Get(p + ".ffn.shared_experts.w3.weight");
-      auto b3 = ReadExactToBf16(fx, w3, sh0, sh1, 0, kHidden, threads);
-      w.WriteEntry(p + ".ffn.shared_experts.w3|" + TupleStr(sh0, sh1) + "|None|dense",
-                   "bfloat16", {sh1 - sh0, kHidden}, b3.data(), b3.size() * 2ULL);
+      auto f3 = ReadExactToFp8Ue8m0(fx, w3, p + ".ffn.shared_experts.w3.weight", sh0, sh1, 0, kHidden, threads);
+      w.WriteEntry(p + ".ffn.shared_experts.w3|" + TupleStr(sh0, sh1) + "|None|fp8_data",
+                   "float8_e4m3fn", {sh1 - sh0, kHidden}, f3.data.data(), f3.data.size());
+      w.WriteEntry(p + ".ffn.shared_experts.w3|" + TupleStr(sh0, sh1) + "|None|fp8_scales",
+                   "uint8", {sh1 - sh0, kHidden / 32u}, f3.scales.data(), f3.scales.size());
 
       const auto& w2 = fx.Get(p + ".ffn.shared_experts.w2.weight");
-      auto b2 = ReadExactToBf16(fx, w2, 0, kHidden, sh0, sh1, threads);
-      w.WriteEntry(p + ".ffn.shared_experts.w2|None|" + TupleStr(sh0, sh1) + "|dense",
-                   "bfloat16", {kHidden, sh1 - sh0}, b2.data(), b2.size() * 2ULL);
+      auto f2 = ReadExactToFp8Ue8m0(fx, w2, p + ".ffn.shared_experts.w2.weight", 0, kHidden, sh0, sh1, threads);
+      w.WriteEntry(p + ".ffn.shared_experts.w2|None|" + TupleStr(sh0, sh1) + "|fp8_data",
+                   "float8_e4m3fn", {kHidden, sh1 - sh0}, f2.data.data(), f2.data.size());
+      w.WriteEntry(p + ".ffn.shared_experts.w2|None|" + TupleStr(sh0, sh1) + "|fp8_scales",
+                   "uint8", {kHidden, (sh1 - sh0) / 32u}, f2.scales.data(), f2.scales.size());
     }
 
     // Engram layers 1, 14
     if (InList(static_cast<int>(i), {1, 14})) {
       const auto& ew = fx.Get(p + ".engram.wkv.weight");
-      auto bf = ReadExactToBf16(fx, ew, 0, 25600, eng_k0, eng_k1, threads);
-      w.WriteEntry(p + ".engram.wkv|None|" + TupleStr(eng_k0, eng_k1) + "|dense",
-                   "bfloat16", {25600, eng_k1 - eng_k0}, bf.data(), bf.size() * 2ULL);
+      auto few = ReadExactToFp8Ue8m0(fx, ew, p + ".engram.wkv.weight", 0, 25600, eng_k0, eng_k1, threads);
+      w.WriteEntry(p + ".engram.wkv|None|" + TupleStr(eng_k0, eng_k1) + "|fp8_data",
+                   "float8_e4m3fn", {25600, eng_k1 - eng_k0}, few.data.data(), few.data.size());
+      w.WriteEntry(p + ".engram.wkv|None|" + TupleStr(eng_k0, eng_k1) + "|fp8_scales",
+                   "uint8", {25600, (eng_k1 - eng_k0) / 32u}, few.scales.data(), few.scales.size());
 
       const auto& eq = fx.Get(p + ".engram.q_weight");
       auto fq = ReadExactBf16ToF32(fx, eq);

@@ -35,9 +35,10 @@ pub const FitqLinear = struct {
 /// plan_n: the N its decode plan is made for, when not n: a 2D node's column part of a TP2 slice keeps that slice's
 /// plan (linear.py pinned plans), so its columns sum in the slice's K order.
 /// dense: a projection the checkpoint stores as a bf16 weight [N, K] (a fine-tuned pack's wo_b and shared
-/// w2; checkpoint.zig part "dense"): its rows on the device, words / suh / svh / k2 zero; dense.zig runs it.
+/// w2; checkpoint.zig part "dense") or, when fp8_scales != 0, an exact FP8 E4M3fn [N, K] weight with UE8M0
+/// block-32 scales [N, K/32] (parts "fp8_data" and "fp8_scales"): words / suh / svh / k2 zero; dense.zig runs it.
 /// fitq: a native FITQ t4 or plain8 projection (checkpoint part "fitq_meta_i32"); fitq_linear.zig runs it.
-pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, dense: u64 = 0, fitq: ?FitqLinear = null };
+pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, dense: u64 = 0, fp8_scales: u64 = 0, fitq: ?FitqLinear = null };
 
 /// A block's shared expert run alone (its w2 dense, or EXL3 with an edit of its output: not in the grouped experts'
 /// table): gate and up EXL3 by output columns as the table's entries are split, down by input rows.
@@ -417,9 +418,10 @@ const Loader = struct {
         };
     }
 
-    /// linear(prefix, cols, rows): dense bf16 when "dense", native FITQ when "fitq_meta_i32", else Exl3Linear in strips.
+    /// linear(prefix, cols, rows): native FP8 E4M3+UE8M0 when "fp8_data", dense bf16 when "dense", native FITQ when "fitq_meta_i32", else Exl3Linear in strips.
     fn linear(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
         var kb: [256]u8 = undefined;
+        if (L.has(try plan.partKey(&kb, prefix, cols, rows, "fp8_data"))) return L.fp8(prefix, cols, rows);
         if (L.has(try plan.partKey(&kb, prefix, cols, rows, "dense"))) return L.dense(prefix, cols, rows);
         if (L.has(try plan.partKey(&kb, prefix, cols, rows, "fitq_meta_i32"))) return L.fitqLinear(prefix, cols, rows);
         var nb: [256]u8 = undefined;
@@ -464,6 +466,40 @@ const Loader = struct {
         };
         const ptr = try L.upload(try std.fmt.bufPrint(&nb, "{s}.dense", .{prefix}), try L.entry(key));
         return .{ .words = 0, .suh = 0, .svh = 0, .k = @intCast(nk[1]), .n = @intCast(nk[0]), .k2 = 0, .dense = ptr };
+    }
+
+    /// A native FP8 E4M3fn + UE8M0 (block-32) projection: `prefix|cols|rows|fp8_data` (f8e4m3/u8 [N, K]) and `fp8_scales` (u8 [N, K/32]).
+    fn fp8(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
+        var kb_d: [256]u8 = undefined;
+        var kb_s: [256]u8 = undefined;
+        var nb: [256]u8 = undefined;
+        const dk = try plan.partKey(&kb_d, prefix, cols, rows, "fp8_data");
+        const sk = try plan.partKey(&kb_s, prefix, cols, rows, "fp8_scales");
+        const nk: [2]usize = switch (L.src) {
+            .cache => |c| blk: {
+                const ed = c.index.get(dk) orelse return error.MissingEntry;
+                const es = c.index.get(sk) orelse return error.MissingEntry;
+                if (ed.rank != 2 or (ed.dtype != .f8e4m3 and ed.dtype != .u8)) return error.UnexpectedTensor;
+                if (es.rank != 2 or es.dtype != .u8) return error.UnexpectedTensor;
+                if (ed.shape[1] % 32 != 0 or es.shape[0] != ed.shape[0] or es.shape[1] != ed.shape[1] / 32) return error.UnexpectedTensor;
+                break :blk .{ ed.shape[0], ed.shape[1] };
+            },
+            .shards => |sh| blk: {
+                const dd = try checkpoint.describe(sh, dk);
+                const ds = try checkpoint.describe(sh, sk);
+                if (dd.rank != 2 or (dd.dtype != .f8e4m3 and dd.dtype != .u8)) return error.UnexpectedTensor;
+                if (ds.rank != 2 or ds.dtype != .u8) return error.UnexpectedTensor;
+                if (dd.shape[1] % 32 != 0 or ds.shape[0] != dd.shape[0] or ds.shape[1] != dd.shape[1] / 32) return error.UnexpectedTensor;
+                break :blk .{ dd.shape[0], dd.shape[1] };
+            },
+        };
+        const d_bytes = try L.src.size(dk);
+        const data_ptr = if (d_bytes >= (64 << 20))
+            try L.uploadLargeCache(try std.fmt.bufPrint(&nb, "{s}.fp8_data", .{prefix}), dk)
+        else
+            try L.upload(try std.fmt.bufPrint(&nb, "{s}.fp8_data", .{prefix}), try L.entry(dk));
+        const sc_ptr = try L.upload(try std.fmt.bufPrint(&nb, "{s}.fp8_scales", .{prefix}), try L.entry(sk));
+        return .{ .words = 0, .suh = 0, .svh = 0, .k = @intCast(nk[1]), .n = @intCast(nk[0]), .k2 = 0, .dense = data_ptr, .fp8_scales = sc_ptr };
     }
 
     /// A native FITQ projection (`t4` packed or `plain8`): `prefix|cols|rows|fitq_*`.
@@ -728,11 +764,12 @@ const Loader = struct {
         var kb2: [256]u8 = undefined;
         var sb: [256]u8 = undefined;
         const dense_w2 = L.has(try plan.partKey(&kb2, try std.fmt.bufPrint(&sb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half, "dense"));
+        const fp8_w2 = L.has(try plan.partKey(&kb2, try std.fmt.bufPrint(&sb, "{s}.ffn.shared_experts.w2", .{p}), xp.dcols, xp.half, "fp8_data"));
         const has_fitq = L.has(try std.fmt.bufPrint(&kb2, "{s}.ffn.fitq.meta_i32|None", .{p}));
         // an edited down runs apart from the table too, as its EXL3 linear, its output edited before it is added
         const w2_edit = if (i < c.layers) try L.edit(i, .shared_w2, c.hidden) else null;
-        if (w2_edit != null and dense_w2) return error.EditOfDenseProjection;
-        const shared_alone = has_fitq or dense_w2 or w2_edit != null;
+        if (w2_edit != null and (dense_w2 or fp8_w2)) return error.EditOfDenseProjection;
+        const shared_alone = has_fitq or dense_w2 or fp8_w2 or w2_edit != null;
         if (has_fitq) {
             lay.fitq_experts = try L.fitqExperts(p);
             lay.experts = .{

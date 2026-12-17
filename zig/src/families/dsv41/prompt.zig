@@ -1360,7 +1360,8 @@ pub fn sharedExpert(e: *const Engine, ch: *const Chunk, sh: weights.SharedFfn, x
     const d = e.c.hidden;
     const iw: usize = sh.w1.n;
     const dk = e.dk orelse return error.NoDenseKernels;
-    if (n <= 16 and sh.w1.dense != 0 and sh.w3.dense != 0 and dk.shared_swiglu != null) {
+    const has_fused_sh = if (sh.w1.fp8_scales != 0) (sh.w3.fp8_scales != 0 and dk.fp8_shared_swiglu != null) else (sh.w3.fp8_scales == 0 and dk.shared_swiglu != null);
+    if (n <= 16 and sh.w1.dense != 0 and sh.w3.dense != 0 and has_fused_sh) {
         try dense.sharedSwiglu(dk, e.s, sh.w1, sh.w3, x, d, b.h, iw, n, e.c.swiglu_limit);
     } else {
         if (n <= 128) {
@@ -1711,16 +1712,25 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
         const ew = e.w.layers[li].engram_wkv orelse continue;
         if (ew.fitq != null) continue; // FITQ engram_wkv keeps the projections exchange
         const is_dense = ew.dense != 0;
+        const is_fp8 = is_dense and ew.fp8_scales != 0;
         const mine = colHalf(ew, 1 - r); // the peer's columns, as the peer projects this rank's rows with them
-        const raw_wb: usize = if (is_dense) @as(usize, mine.n) * @as(usize, ew.k) * 2 else (mine.n / 128) * @as(usize, @intCast(exl3_linear.strides(ew)[1])) * 4;
+        const raw_wb: usize = if (is_fp8)
+            @as(usize, mine.n) * @as(usize, ew.k)
+        else if (is_dense)
+            @as(usize, mine.n) * @as(usize, ew.k) * 2
+        else
+            (mine.n / 128) * @as(usize, @intCast(exl3_linear.strides(ew)[1])) * 4;
+        const raw_sb: usize = if (is_fp8) @as(usize, mine.n) * (@as(usize, ew.k) / 32) else 0;
         const wb = std.mem.alignForward(usize, raw_wb, 256);
+        const sb = std.mem.alignForward(usize, raw_sb, 256);
         const vb: usize = if (is_dense) 0 else std.mem.alignForward(usize, @as(usize, mine.n) * 2, 256);
         const ub: usize = if (is_dense) 0 else std.mem.alignForward(usize, @as(usize, ew.k) * 2, 256);
-        // the headers first: k, n, k2, plan_n, dense, the block's bytes
+        // the headers first: k, n, k2, plan_n, dense (0=exl3, 1=bf16, 2=fp8), the block's bytes
         const Hdr = extern struct { k: u32, n: u32, k2: u32, plan_n: u32, dense: u32, bytes: u32, pad: [58]u32 = @splat(0) };
         const hb = @sizeOf(Hdr);
-        const bytes: usize = if (is_dense) raw_wb else hb + wb + vb + ub;
-        const hdr: Hdr = .{ .k = ew.k, .n = mine.n, .k2 = ew.k2, .plan_n = mine.plan_n, .dense = @intFromBool(is_dense), .bytes = @intCast(bytes) };
+        const dense_tag: u32 = if (is_fp8) 2 else if (is_dense) 1 else 0;
+        const bytes: usize = if (is_fp8) raw_wb + raw_sb else if (is_dense) raw_wb else hb + wb + vb + ub;
+        const hdr: Hdr = .{ .k = ew.k, .n = mine.n, .k2 = ew.k2, .plan_n = mine.plan_n, .dense = dense_tag, .bytes = @intCast(bytes) };
         const hbuf = try a.take(2 * hb);
         try upload(e, hbuf + r * hb, &hdr, hb);
         try e.comm.allGather(.at(.prompt_engram, li), hbuf + r * hb, hbuf, hb / 4, .u32, e.s);
@@ -1734,9 +1744,11 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
         if (2 * @as(usize, ew.k) * 2 + @as(usize, ew.n) / 2 * 4 + 256 > @as(usize, ew.n) * 4) continue;
         if (is_dense) {
             if (raw_wb % 4 != 0 or mine.dense % 16 != 0) continue;
+            if (is_fp8 and (raw_sb % 4 != 0 or mine.fp8_scales == 0)) continue;
             const peer_dst = try a.take(wb);
+            const peer_sc: u64 = if (is_fp8) try a.take(sb) else 0;
             // Exchange in <=4 MiB chunks (fits tcp_proxy slots: dual-cable GPU-direct, 0 MiB tcp_host pinned growth)
-            // with send == own inside a temporary 8 MiB staging buffer so only the peer half (75 MiB/layer) stays in the arena.
+            // with send == own inside a temporary 8 MiB staging buffer so only the peer half stays in the arena.
             const chunk_cap: usize = 4 * 1024 * 1024;
             var stage = try gpu.DeviceBuffer.alloc(e.d, 2 * chunk_cap);
             defer {
@@ -1753,8 +1765,20 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
                 try e.s.synchronize();
                 off += len;
             }
-            e.engram_peer[j] = .{ .words = 0, .suh = 0, .svh = 0, .k = ph.k, .n = ph.n, .k2 = 0, .dense = peer_dst };
-            std.log.info("dsv41: engramPeerLoad layer {d}: dense peer half ({d}x{d}, {d} MiB)", .{ li, ph.n, ph.k, wb / (1024 * 1024) });
+            if (is_fp8) {
+                var soff: usize = 0;
+                while (soff < raw_sb) {
+                    const len: usize = @min(chunk_cap, raw_sb - soff);
+                    const own = stage.ptr + r * len;
+                    try gpu.copyD2DAsync(e.d, e.s.handle, own, mine.fp8_scales + soff, len);
+                    try e.comm.allGather(.at(.prompt_engram, li), own, stage.ptr, len / 4, .u32, e.s);
+                    try gpu.copyD2DAsync(e.d, e.s.handle, peer_sc + soff, stage.ptr + (1 - r) * len, len);
+                    try e.s.synchronize();
+                    soff += len;
+                }
+            }
+            e.engram_peer[j] = .{ .words = 0, .suh = 0, .svh = 0, .k = ph.k, .n = ph.n, .k2 = 0, .dense = peer_dst, .fp8_scales = peer_sc };
+            std.log.info("dsv41: engramPeerLoad layer {d}: {s} peer half ({d}x{d}, {d} MiB)", .{ li, if (is_fp8) "fp8" else "dense", ph.n, ph.k, (wb + sb) / (1024 * 1024) });
             continue;
         }
         const buf = try a.take(2 * bytes);
@@ -1776,7 +1800,12 @@ fn colHalf(l: weights.Linear, half: usize) weights.Linear {
     const hn = l.n / 2;
     var p = l;
     if (l.dense != 0) {
-        p.dense = l.dense + half * hn * @as(u64, l.k) * 2;
+        if (l.fp8_scales != 0) {
+            p.dense = l.dense + half * hn * @as(u64, l.k);
+            p.fp8_scales = l.fp8_scales + half * hn * @as(u64, l.k / 32);
+        } else {
+            p.dense = l.dense + half * hn * @as(u64, l.k) * 2;
+        }
         p.n = hn;
         return p;
     }

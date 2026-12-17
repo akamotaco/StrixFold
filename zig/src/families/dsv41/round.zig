@@ -913,10 +913,10 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget);
 }
 
-/// An EXL3 linear's words, a dense BF16 weight, or a FITQ native stream buffer (first byte and length).
+/// An EXL3 linear's words, a dense BF16/FP8 weight, or a FITQ native stream buffer (first byte and length).
 fn linearBytes(l: weights.Linear) [2]u64 {
     if (l.fitq) |fl| return .{ fl.streams, fl.stream_bytes };
-    if (l.dense != 0) return .{ l.dense, @as(u64, l.k) * l.n * 2 };
+    if (l.dense != 0) return .{ l.dense, @as(u64, l.k) * l.n * (if (l.fp8_scales != 0) @as(u64, 1) else 2) };
     return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };
 }
 

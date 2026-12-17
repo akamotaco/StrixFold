@@ -458,12 +458,17 @@ pub const Model = struct {
         for (m.w.layers) |lay| {
             const any_dense = lay.wq_a.dense != 0 or lay.wq_b.dense != 0 or lay.wkv.dense != 0 or lay.wo_a[0].dense != 0 or lay.wo_b.dense != 0 or (lay.shared != null and (lay.shared.?.w1.dense != 0 or lay.shared.?.w2.dense != 0));
             const any_bf16_dense = lay.wq_a.dense != 0 or lay.wq_b.dense != 0 or lay.wkv.dense != 0 or lay.wo_a[0].dense != 0;
+            const any_fp8 = lay.wq_a.fp8_scales != 0 or lay.wq_b.fp8_scales != 0 or lay.wkv.fp8_scales != 0 or lay.wo_a[0].fp8_scales != 0 or lay.wo_b.fp8_scales != 0 or (lay.idx_wq_b != null and lay.idx_wq_b.?.fp8_scales != 0) or (lay.engram_wkv != null and lay.engram_wkv.?.fp8_scales != 0) or (lay.shared != null and (lay.shared.?.w1.fp8_scales != 0 or lay.shared.?.w2.fp8_scales != 0));
             if (any_dense and m.dk == null) {
                 std.log.err("layer {d} has a dense projection and the kit has no dense.gemv / dense.swiglu", .{lay.idx});
                 return error.MissingKernel;
             }
             if (any_bf16_dense and m.dk.?.gemv_bf16 == null) {
                 std.log.err("layer {d} has a bf16-output dense projection and the kit has no dense.gemv_bf16", .{lay.idx});
+                return error.MissingKernel;
+            }
+            if (any_fp8 and (m.dk == null or m.dk.?.fp8_gemv == null or m.dk.?.fp8_gemv_bf16 == null or m.dk.?.fp8_gemm_wmma_128_f32 == null or m.dk.?.fp8_gemm_wmma_128_bf16 == null or m.dk.?.fp8_gemm_wmma_64_f32 == null or m.dk.?.fp8_gemm_wmma_64_bf16 == null)) {
+                std.log.err("layer {d} has an FP8 projection and the kit is missing fp8.* kernels", .{lay.idx});
                 return error.MissingKernel;
             }
             if (lay.fitq_experts != null and m.fk == null) {
