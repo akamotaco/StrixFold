@@ -1,119 +1,81 @@
-# StrixFold
+# StrixFold (FITQ Edition)
 
-[![Discord](https://img.shields.io/badge/Discord-StrixFold-5865F2?logo=discord&logoColor=white)](https://discord.gg/D4FgAJnKd9)
-[![X](https://img.shields.io/badge/X-@Shoestring__Dev-000000?logo=x&logoColor=white)](https://x.com/Shoestring_Dev)
+**FITQ-only** DeepSeek-V4.1-Flash-1214 inference engine for **two AMD Strix Halo (`gfx1151`) boxes** connected over dual USB4 networking — with Pure `TP=2` FITQ `t3`/`t4`/`plain8` HIP kernels, 0-bit lossless native FP8 DSpark speculative decoding, multimodal Vision, 524K–1M context (`sf-disk`), and zero-overhead Unbound v2 weight-override support.
 
-TensorFold for AMD Strix Halo: DeepSeek-V4.1-Flash on two Strix Halo boxes, split across both over plain USB4
-networking.
+> This repository (`akamotaco/StrixFold`) is a **FITQ-only** fork of [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold) (originally forked from [TensorFold](https://github.com/ashhart/TensorFold) via [Bertholomus AI](https://github.com/bertholomus/TensorFold)). All legacy EXL3 kernels, loaders, locks, and conversion pipelines have been removed.
 
-This is a fork of [TensorFold](https://github.com/ashhart/TensorFold) by way of
-[Bertholomus AI's DeepSeek fork](https://github.com/bertholomus/TensorFold). It adds an AMD HIP backend, kernels
-written for Strix Halo (gfx1151), and tensor parallel across two boxes over their USB4 ports. On two Ryzen AI Max+ 395
-machines it runs DeepSeek-V4.1-Flash at about 72% of the speed of two NVIDIA DGX Sparks, with the same output quality.
+---
 
-![One chat: 52.8 tokens per second, against 13.3 for the previous engine and about 73 for two DGX Sparks](docs/img/one-chat.svg)
+## Models Used
 
-![Prompt reading: 1,543 tokens per second, against about 270 for the previous engine and 2,180 for two DGX Sparks](docs/img/prompt-reading.svg)
+| Role | Hugging Face Repository | Format & Notes |
+| --- | --- | --- |
+| **Base Quantized Model (Required)** | [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw) | Standalone `model.fitq` (**439.75 GiB** / 472.17 GB, SHA-256 `29d25450320eec702b5e39d417ff70cceb3676acf827a3e984d9eb8d7b288dc4`). Self-contained FITQ 1.0 (`t3` 3-bit routed MoE, `t4` 4-bit attention, `plain8` LM head, `int8row` Engram, `exact` shared/norms, `packed4` MTP) quantized with [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq) from [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214). |
+| **Uncensored Sidecar Source (Optional)** | [`nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`](https://huggingface.co/nokeepai/DeepSeek-V4.1-Flash-1214-Unbound) | Re-encoded into a `4.25 GiB`/node FITQ Q-bit override sidecar via [`tools/dsv41-hip/make_unbound_override.hip`](tools/dsv41-hip/make_unbound_override.hip) (`WEIGHT_OVERRIDE`): **0.0% speed loss**, **0 MiB extra VRAM**, base `model.fitq` and rank-caches untouched. |
 
-![Several chats at once: from 52.8 tokens per second for one chat to 108 for eight](docs/img/several-chats.svg)
+```bash
+hf download AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw --local-dir ~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw
+cd ~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw && sha256sum -c model.fitq.sha256
+```
 
-## Results
+---
 
-| | One chat | Prompt reading | Eight chats at once |
-|---|---:|---:|---:|
-| DwarfStar, the previous two-box engine (18 Oct 2026) | 13.3 tok/s | ~270 tok/s | |
-| This port, first run (19 Oct) | 20.6 tok/s | 829 tok/s | |
-| This port now | **52.8 tok/s** | **1,543 tok/s** | **108 tok/s** |
-| 2 × DGX Spark, same weights (reference) | ≈73 tok/s | 2,180 tok/s | |
+## Verified Performance & Production Spec
 
-- One chat is 72.3% of two DGX Sparks; prompt reading is 70.8%.
-- Writing speeds are with drafting on, the shipped default (`DRAFTS=1` in `serve.conf`). With it off, one chat writes
-  about 32 tok/s. Drafting gives exactly the same text either way.
-- Writing speed holds at long context: from an empty prompt to 48K tokens of context it drops about 4%
-  ([Speed at long context](docs/RESULTS.md#speed-at-long-context)).
-- Quality matches the Spark build: MMLU-Pro 84.8%, HumanEval+ 92%.
-- Context windows from 16K up to 1M tokens.
-- How each number was measured, with the raw tables: [docs/RESULTS.md](docs/RESULTS.md).
-- Numbers from other people's boxes: [docs/COMMUNITY-RESULTS.md](docs/COMMUNITY-RESULTS.md). Add yours.
+Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X each, dual USB4 `thunderbolt_net`, ROCm 10.0 / HIP 7.15, Linux 7.0 with `kho=off`, Zig 0.17.0):
 
-Setting up with an AI coding tool? Read [docs/AI-SETUP.md](docs/AI-SETUP.md) yourself first: it says what changes on your boxes and
-has the lines to give the tool. **New (November 2026):** tested on made-up boxes and on our own pair of Bosgame M5s, not yet on a
-fresh pair. Tell us where it gets stuck.
+| Metric | Measured (FITQ 3.0 bpw + Native FP8 DSpark) | Notes |
+| --- | ---: | --- |
+| **Code Decode (`DRAFTS=1`)** | **66.55 tok/s** | 0-bit lossless vs `DRAFTS=0` (`3,392/3,392` tokens bit-exact) |
+| **Prose Decode (`DRAFTS=1`)** | **36.78 tok/s** | Identical speed in Stock and Unbound v2 modes |
+| **Prompt Prefill (`~1.8K` cold)** | **1,344.8 tok/s** | Chunked `2048`-row prefill (`PREFILL_SPLIT=256`) |
+| **Context / KV Pool / Concurrency** | **524,288 / 1,048,576 pool / 4 streams** | `sf-disk` 64 GiB persistent prefix cache on both nodes |
+| **Multimodal Vision** | **Enabled (`MODALITIES=text_image`)** | Up to 4 simultaneous images (`MAX_IMAGE_TOKENS=4096`), HIP ViT tower on `node0` (`+1.24 GiB`) |
+| **Unbound v2 Weight Override** | **0.0% speed loss / +0 MiB VRAM** | `4.25 GiB`/node sidecar (`114` whole tensors + `1,856` sparse expert slices) |
+| **Per-node GPU Weight Footprint** | **`103.37 GiB` text** (`108.96 GiB` live w/ arena + vision on `node0`) | **`9.0–10.7 GiB`** host `MemAvailable` free (`CmaFree = 0.00 GiB`) |
 
-New boxes? [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md) goes step by step from two AMD Ryzen AI Halo boxes
-or two Bosgame M5s to a first answer and a benchmark. Owners also run it on Framework Desktops, Minisforum MS-S1 Maxes,
-GMKtec EVO-X2s and Beelink GTR9 Pros: [docs/HARDWARE.md](docs/HARDWARE.md) lists each and what to watch for.
+---
 
-## Tested on
+## Key FITQ Architecture Features
 
-| | |
-|---|---|
-| Boxes | 2 × AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB unified memory each |
-| Link | two USB4 cables (thunderbolt_net), MTU 1500 on both |
-| GPU stack | ROCm 10.0.0-4 (HIP 7.15, clang 23), Linux kernel 7.2.7 |
-| Toolchain | Zig 0.17.0, Python 3.13 |
-| Model | DeepSeek-V4.1-Flash-1017 as an EXL3 2.9 bpw pack (211 GB), plus its Engram shards (203 GB). Not included: download them yourself. 1214 runs too: [docs/DEEPSEEK-1214.md](docs/DEEPSEEK-1214.md). |
+- **Pure `TP=2` FITQ `t3` Routed MoE** ([`fitq_moe.hip`](zig/kernels/hip/dsv41/fitq_moe.hip), [`fitq_experts.zig`](zig/src/families/dsv41/fitq_experts.zig)): All 384 experts split across intermediate dim (`inter_local=1152`) with `gateup_dec_ks4` default, zero EP straggler imbalance.
+- **Native FITQ `t4` Attention & `plain8` LM Head** ([`fitq_linear.hip`](zig/kernels/hip/dsv41/fitq_linear.hip), [`fitq_linear.zig`](zig/src/families/dsv41/fitq_linear.zig)): Rotated-space WHT + A8 execution for `wq_b`, `wo_a`, `wo_b`, and `head.weight` (`231 GB/s`).
+- **0-Bit Lossless Native FP8 DSpark Drafter** ([`fp8.hip`](zig/kernels/hip/dsv41/fp8.hip), [`draft.zig`](zig/src/families/dsv41/draft.zig)): On-device FP8 MTP stages with zero output divergence vs greedy/seeded target decoding.
+- **On-Demand `int8row` Engram AIO** ([`engram_io.zig`](zig/src/families/dsv41/engram_io.zig), [`engram.zig`](zig/src/families/dsv41/engram.zig)): Linux `io_submit` `O_DIRECT` lookups with dense FP8 peer-half `engramPeerLoad` (`38 MiB` per layer).
+- **Zero-Overhead `WEIGHT_OVERRIDE` Sidecar** ([`rank_cache.zig`](zig/src/families/dsv41/rank_cache.zig), [`weights.zig`](zig/src/families/dsv41/weights.zig)): Overwrites whole tensors and sparse expert slices directly on rank-cache upload with SHA-256 verification and `sf-disk` namespace isolation.
+- **Linux 7.0 KHO OOM Guard**: Subtracts `CmaFree` from `MemAvailable` across load/arena guards; pair with `kho=off` in GRUB on Linux 7.0+ kernels to recover ~13.3 GiB/node.
 
-No NVIDIA driver, CUDA or NCCL is used. Text is the default; image input runs on the GPU with `MODALITIES=text_image`
-(the model's vision tower on the first box; setup and limits in
-[tools/dsv41-hip/ADAPTER.md](tools/dsv41-hip/ADAPTER.md) 8.1). Images can also go through a small local vision model:
-[docs/LOOK-AT-IMAGE.md](docs/LOOK-AT-IMAGE.md).
+---
 
-## What this fork adds
+## Documentation & Guides
 
-- An AMD HIP backend for the DeepSeek-V4.1 family. The branch this fork started from had no HIP code; TensorFold's main
-  line has its own HIP backend, and the DeepSeek and two-box USB4 changes are being moved onto it as small pull requests
-  ([#2065](https://github.com/ashhart/TensorFold/issues/2065), [#2066](https://github.com/ashhart/TensorFold/issues/2066)).
-- Strix Halo kernels for the EXL3 weights, sparse attention, top-k and the routed experts.
-- Tensor parallel across two boxes over plain USB4 networking, with prompt reading running while data moves between
-  them, and the traffic split over both cables.
-- Drafting that gives exactly the same text with drafts on or off, and switches itself off when six or more chats are
-  running.
-- Long context up to 1M tokens, and a fix for a crash between the two boxes on long prompts.
-- Output checks (logits hashes and decode receipts) and the benchmark tools, so you can verify your own build.
+- **[`docs/DEEPSEEK-1214.md`](docs/DEEPSEEK-1214.md)** — Full FITQ-1214 setup: downloading `AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`, building rank-caches (`prepare_fitq_inputs.cpp`), generating 524K/1M RoPE tables, extracting Vision sidecars (`extract_fitq_vision.py`), deploying, and recommended agent sampling settings.
+- **[`docs/UNCENSORED.md`](docs/UNCENSORED.md)** — Generating and running the zero-overhead FITQ Q-bit Unbound v2 override from `nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`.
+- **[`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md)** — Bringing up two fresh Strix Halo boxes (OS, ROCm, USB4 dual-link, build, FITQ bundle, deploy, serve).
+- **[`docs/AGENTS.md`](docs/AGENTS.md)** — Recommended agent sampling (`TEMPERATURE=0.6`, `TOP_K_MAX=56`, `SEED_RANDOM=1`, `DRAFT_TEMPERATURE=1.0`, `MAX_TOKENS=65536`, `LOOP_GUARD=1`) to prevent coding/tool-call repeat loops.
+- **[`docs/api.md`](docs/api.md)** — OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`), Vision, structured outputs, and reasoning effort fields.
+- **[`docs/HARDWARE.md`](docs/HARDWARE.md)** & **[`docs/TUNING.md`](docs/TUNING.md)** — Box-specific BIOS, USB4, and ROCm tuning notes.
 
-The full list, file by file, is in [CHANGES.md](CHANGES.md).
+---
 
-## Build and run
+## Serving & Operations Tooling (`tools/dsv41-hip/`)
 
-The commands this port runs, in order (build, prepare the inputs, serve, check, benchmark), are in
-[tools/dsv41-hip/BUILD_AND_RUN.md](tools/dsv41-hip/BUILD_AND_RUN.md). From new boxes, start with
-[docs/GETTING-STARTED.md](docs/GETTING-STARTED.md): it puts the setup guides and these commands in order.
+| Tool | Purpose |
+| --- | --- |
+| [`prepare_fitq_inputs.cpp`](tools/dsv41-hip/prepare_fitq_inputs.cpp) | Converts `model.fitq` into TP2 `rank0`/`rank1` caches (`100.4 GiB`/rank), `engram_fitq.json`, and FP8 DSpark weights |
+| [`extract_fitq_vision.py`](tools/dsv41-hip/extract_fitq_vision.py) | Extracts HIP ViT vision sidecar (`SHA256SUMS`) and `vision/gate_bias_vl.safetensors` from `model.fitq` |
+| [`make_unbound_override.hip`](tools/dsv41-hip/make_unbound_override.hip) | HIP GPU Sign-Damped Dual-Lagrange FITQ Q-bit re-encoder for `nokeepai/DeepSeek-V4.1-Flash-1214-Unbound` |
+| [`strixfold_https_proxy.py`](tools/dsv41-hip/strixfold_https_proxy.py) | Zero-dependency dual-port API-Key streaming reverse proxy (LAN HTTP `:8080` + TLS 1.3 HTTPS `:8443` → `127.0.0.1:18080`) |
+| [`llm.sh`](tools/dsv41-hip/llm.sh) | Reboot-safe interactive 2-node cluster launcher (`start [unbound\|stock]`, `stop`, `status`, `test`, `info`) with OOM & USB4 guards |
+| [`pi_models.template.json`](tools/dsv41-hip/pi_models.template.json) | Ready-to-use `pi agent` provider configuration (`64K` output, `524K` context, Vision + Reasoning) |
+| [`searxng.sh`](tools/dsv41-hip/searxng.sh) | Auto-updating rootless Podman/Docker SearXNG helper pinned to idle CPU cores (`22-23`) with `1 GiB` RAM cap |
 
-On a Bosgame M5 (same chip, ships with Windows), first follow [docs/BOSGAME-M5.md](docs/BOSGAME-M5.md): BIOS, Debian
-13, the 7.2.7 kernel with Secure Boot on, ROCm 10.0, and the fans for long loads.
+---
 
-Driving it from an agent harness (tool calls, and keeping agents out of repeat loops):
-[docs/AGENTS.md](docs/AGENTS.md).
+## Credits & License
 
-Images: natively with `MODALITIES=text_image` (tools/dsv41-hip/ADAPTER.md 8.1), or for a text-only server through a
-small local vision model that describes them and answers follow-up questions:
-[docs/LOOK-AT-IMAGE.md](docs/LOOK-AT-IMAGE.md).
-
-## Tuning the two boxes
-
-What made the link between the boxes fast and steady (MTU, which traffic goes on which cable, TCP retransmit floors,
-power settings) is in [docs/TUNING.md](docs/TUNING.md). Most of it applies to any two-box Strix Halo setup.
-
-## Known limits
-
-- Our numbers come from this exact setup. Other Strix Halo boxes, ROCm versions and cables may behave differently;
-  what owners have found so far is in [docs/HARDWARE.md](docs/HARDWARE.md).
-- Images are off unless `MODALITIES=text_image` is set. A request then takes at most 32 images (`MAX_IMAGES`),
-  134,217,728 decoded pixels and 4,096 image tokens in all (`MAX_IMAGE_TOKENS` raises the last, up to 65,536); past
-  any of them it is refused with a 400.
-- Provided as-is. Issues are welcome; support is best effort.
-
-## Community
-
-Setup help, benchmarks, model recipes and two-box tuning are on the [StrixFold Discord](https://discord.gg/D4FgAJnKd9).
-Bug reports are welcome there or as GitHub issues. Measured StrixFold on your own boxes? Send the numbers with the
-**Results from your hardware** issue form and they go on [docs/COMMUNITY-RESULTS.md](docs/COMMUNITY-RESULTS.md).
-News and releases are also posted on X as [@Shoestring_Dev](https://x.com/Shoestring_Dev).
-
-## Credits and licence
-
-Apache-2.0, as upstream. TensorFold is by Ash Hart and the TensorFold contributors. The DeepSeek-V4.1 family this
-builds on is by Bertholomus AI (Albert Lee). The EXL3 weight format follows ExLlamaV3 (MIT), credited in the kernel
-files. Upstream's LICENSE and notices are unchanged; this fork's changes are listed in [CHANGES.md](CHANGES.md) and
-the NOTICE file. Upstream's own README is kept at [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md).
+- **Base Model**: [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (MIT)
+- **FITQ Quantization**: [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw) (MIT), quantized with [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)
+- **Unbound Override Source**: [`nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`](https://huggingface.co/nokeepai/DeepSeek-V4.1-Flash-1214-Unbound)
+- **Upstream Engine**: [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold), [ashhart/TensorFold](https://github.com/ashhart/TensorFold), [bertholomus/TensorFold](https://github.com/bertholomus/TensorFold)
+- See [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

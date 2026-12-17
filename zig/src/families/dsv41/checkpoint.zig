@@ -86,14 +86,13 @@ pub fn denseOf(sh: *const Shards, c: Config, dspark: bool) !plan.Dense {
     return dn;
 }
 
-/// A loader key split into its fields: "name|dtype" (plain) or "prefix|cols|rows|part" (an EXL3 part).
+/// A loader key split into its fields: "name|dtype" (plain) or "prefix|cols|rows|dense" (dense bf16 weight slice).
 const Key = struct {
     name: []const u8,
     dtype: ?DType = null,
-    exl3: bool = false,
+    dense: bool = false,
     cols: ?[2]usize = null,
     rows: ?[2]usize = null,
-    part: []const u8 = "",
 
     fn parse(key: []const u8) !Key {
         var f: [4][]const u8 = undefined;
@@ -107,8 +106,8 @@ const Key = struct {
             const d: ?DType = if (std.mem.eql(u8, f[1], "None")) null else if (std.mem.eql(u8, f[1], "torch.float32")) .f32 else if (std.mem.eql(u8, f[1], "torch.float16")) .f16 else return error.BadKey;
             return .{ .name = f[0], .dtype = d };
         }
-        if (n != 4) return error.BadKey;
-        return .{ .name = f[0], .exl3 = true, .cols = try range(f[1]), .rows = try range(f[2]), .part = f[3] };
+        if (n != 4 or !std.mem.eql(u8, f[3], "dense")) return error.BadKey;
+        return .{ .name = f[0], .dense = true, .cols = try range(f[1]), .rows = try range(f[2]) };
     }
 
     /// "None" or Python's "(a, b)".
@@ -139,10 +138,7 @@ fn dtypeOf(d: st.DType) !DType {
 const Source = struct { t: st.Tensor, name: []const u8 };
 
 fn source(sh: *const Shards, k: Key, buf: []u8) !Source {
-    const name = if (!k.exl3) k.name else blk: {
-        const tail = if (std.mem.eql(u8, k.part, "tr")) "trellis" else if (std.mem.eql(u8, k.part, "suh")) "suh" else if (std.mem.eql(u8, k.part, "svh")) "svh" else if (std.mem.eql(u8, k.part, "dense")) "weight" else return error.BadKey;
-        break :blk try std.fmt.bufPrint(buf, "{s}.{s}", .{ k.name, tail });
-    };
+    const name = if (!k.dense) k.name else try std.fmt.bufPrint(buf, "{s}.weight", .{k.name});
     return .{ .t = sh.get(name) orelse return error.MissingTensor, .name = name };
 }
 
@@ -153,18 +149,11 @@ pub fn describe(sh: *const Shards, key: []const u8) !Slice {
     const s = try source(sh, k, &buf);
     var out: Slice = .{ .dtype = try dtypeOf(s.t.dtype), .rank = s.t.rank, .shape = s.t.shape, .bytes = 0 };
     if (k.dtype) |d| out.dtype = d;
-    if (k.exl3) {
-        if (std.mem.eql(u8, k.part, "dense")) {
-            // [N, K]: output columns are the weight's rows, input rows its columns
-            if (s.t.rank != 2) return error.UnexpectedTensor;
-            if (k.cols) |c| out.shape[0] = c[1] - c[0];
-            if (k.rows) |r| out.shape[1] = r[1] - r[0];
-        } else if (std.mem.eql(u8, k.part, "tr")) {
-            if (k.rows) |r| out.shape[0] = (r[1] - r[0]) / 16;
-            if (k.cols) |c| out.shape[1] = (c[1] - c[0]) / 16;
-        } else if (std.mem.eql(u8, k.part, "suh")) {
-            if (k.rows) |r| out.shape[0] = r[1] - r[0];
-        } else if (k.cols) |c| out.shape[0] = c[1] - c[0];
+    if (k.dense) {
+        // [N, K]: output columns are the weight's rows, input rows its columns
+        if (s.t.rank != 2) return error.UnexpectedTensor;
+        if (k.cols) |c| out.shape[0] = c[1] - c[0];
+        if (k.rows) |r| out.shape[1] = r[1] - r[0];
     }
     var n: usize = out.dtype.size();
     for (out.shape[0..out.rank]) |d| n *= d;
@@ -201,40 +190,20 @@ pub fn readFrom(sh: *const Shards, key: []const u8, bytes: ?[]const u8, out: []u
     }
     const want = try describe(sh, key);
     if (out.len != want.bytes) return error.BadSize;
-    if (!k.exl3) {
+    if (!k.dense) {
         const from = try dtypeOf(t.dtype);
         if (k.dtype == null or k.dtype.? == from) return @memcpy(out, t.bytes);
         if (from == .f16 and k.dtype.? == .f32) return widenHalf(t.bytes, out);
         return error.UnsupportedConversion;
     }
     const es = (try dtypeOf(t.dtype)).size();
-    if (std.mem.eql(u8, k.part, "dense")) {
-        // weight [N, K]: rows n of the output columns, each its input rows' span
-        const kk = t.dim(1);
-        const n0 = if (k.cols) |c| c[0] else 0;
-        const k0 = if (k.rows) |r| r[0] else 0;
-        const w = want.shape[1] * es;
-        if (n0 + want.shape[0] > t.dim(0) or k0 * es + w > kk * es) return error.BadSlice;
-        for (0..want.shape[0]) |i| @memcpy(out[i * w ..][0..w], t.bytes[((n0 + i) * kk + k0) * es ..][0..w]);
-        return;
-    }
-    if (std.mem.eql(u8, k.part, "tr")) {
-        const row = t.dim(1) * t.dim(2) * es; // one K tile row: every N tile's words
-        const k0 = if (k.rows) |r| r[0] / 16 else 0;
-        if (k.cols) |c| { // output columns, of the given input rows when both are set (the 2D split's wo_b, down, Engram)
-            const tile = t.dim(2) * es;
-            const lo = c[0] / 16 * tile;
-            const w = (c[1] - c[0]) / 16 * tile;
-            const kt = if (k.rows) |r| (r[1] - r[0]) / 16 else t.dim(0);
-            for (0..kt) |i| @memcpy(out[i * w ..][0..w], t.bytes[(k0 + i) * row + lo ..][0..w]);
-            return;
-        }
-        if (k.rows != null) return @memcpy(out, t.bytes[k0 * row ..][0..out.len]);
-        return @memcpy(out, t.bytes);
-    }
-    const sel: ?[2]usize = if (std.mem.eql(u8, k.part, "suh")) k.rows else k.cols;
-    if (sel) |r| return @memcpy(out, t.bytes[r[0] * es ..][0..out.len]);
-    @memcpy(out, t.bytes);
+    // weight [N, K]: rows n of the output columns, each its input rows' span
+    const kk = t.dim(1);
+    const n0 = if (k.cols) |c| c[0] else 0;
+    const k0 = if (k.rows) |r| r[0] else 0;
+    const w = want.shape[1] * es;
+    if (n0 + want.shape[0] > t.dim(0) or k0 * es + w > kk * es) return error.BadSlice;
+    for (0..want.shape[0]) |i| @memcpy(out[i * w ..][0..w], t.bytes[((n0 + i) * kk + k0) * es ..][0..w]);
 }
 
 /// f16 -> f32, exact (the loader's .to(torch.float32) of an f16 tensor).
@@ -246,75 +215,14 @@ fn widenHalf(src: []const u8, out: []u8) void {
     }
 }
 
-test "loader keys parse as Python prints them" {
-    const p = try Key.parse("layers.3.ffn.experts.17.w2|None|(1152, 2304)|tr");
-    try std.testing.expect(p.exl3 and p.cols == null and p.rows.?[0] == 1152 and p.rows.?[1] == 2304);
+test "loader keys parse plain and dense slices and reject legacy trellis parts" {
+    const p = try Key.parse("layers.3.ffn.shared_experts.w2|None|(1152, 2304)|dense");
+    try std.testing.expect(p.dense and p.cols == null and p.rows.?[0] == 1152 and p.rows.?[1] == 2304);
     const q = try Key.parse("layers.0.ffn.gate.bias|torch.float32");
-    try std.testing.expect(!q.exl3 and q.dtype.? == .f32);
+    try std.testing.expect(!q.dense and q.dtype.? == .f32);
     try std.testing.expectError(error.BadKey, Key.parse("a|b|c"));
-    try std.testing.expectError(error.BadKey, Key.parse("a|(2, 1)|None|tr"));
-}
-
-test "column, row and whole slices of a toy trellis and its scales" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    // a trellis [2, 4, 2] i16 (K 32, N 64, two words a tile), its suh [32] f16 and svh [64] f16, a bias in f16
-    var body: [16 * 2 + 32 * 2 + 64 * 2 + 4 * 2]u8 = undefined;
-    for (&body, 0..) |*x, i| x.* = @truncate(i);
-    const json = "{\"w.trellis\":{\"dtype\":\"I16\",\"shape\":[2,4,2],\"data_offsets\":[0,32]}," ++
-        "\"w.suh\":{\"dtype\":\"F16\",\"shape\":[32],\"data_offsets\":[32,96]}," ++
-        "\"w.svh\":{\"dtype\":\"F16\",\"shape\":[64],\"data_offsets\":[96,224]}," ++
-        "\"g.bias\":{\"dtype\":\"F16\",\"shape\":[4],\"data_offsets\":[224,232]}}";
-    var file: std.ArrayList(u8) = .empty;
-    defer file.deinit(a);
-    var len: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len, json.len, .little);
-    try file.appendSlice(a, &len);
-    try file.appendSlice(a, json);
-    try file.appendSlice(a, &body);
-    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = file.items });
-    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer a.free(dir);
-    var sh = try Shards.open(a, io, dir);
-    defer sh.close(io);
-    // output columns 32..64 of the trellis: tiles 2 and 3 of each K row (bytes 8..16 and 24..32)
-    var cols: [16]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 16), (try describe(&sh, "w|(32, 64)|None|tr")).bytes);
-    try read(&sh, "w|(32, 64)|None|tr", &cols);
-    var expect: [16]u8 = undefined;
-    @memcpy(expect[0..8], body[8..16]);
-    @memcpy(expect[8..16], body[24..32]);
-    try std.testing.expectEqualSlices(u8, &expect, &cols);
-    var rows: [16]u8 = undefined;
-    try read(&sh, "w|None|(16, 32)|tr", &rows);
-    try std.testing.expectEqualSlices(u8, body[16..32], &rows);
-    // both: K tile row 1, its tiles 2 and 3 (the 2D split's down and wo_b keys)
-    var both: [8]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 8), (try describe(&sh, "w|(32, 64)|(16, 32)|tr")).bytes);
-    try read(&sh, "w|(32, 64)|(16, 32)|tr", &both);
-    try std.testing.expectEqualSlices(u8, body[24..32], &both);
-    var suh: [32]u8 = undefined;
-    try read(&sh, "w|None|(16, 32)|suh", &suh);
-    try std.testing.expectEqualSlices(u8, body[32 + 32 .. 96], &suh);
-    var svh: [64]u8 = undefined;
-    try read(&sh, "w|(32, 64)|None|svh", &svh);
-    try std.testing.expectEqualSlices(u8, body[96 + 64 .. 224], &svh);
-    // the same from a copy of the tensor's span, as tf-dsv41-rank-cache reads it
-    const sp = try span(&sh, "w|(32, 64)|(16, 32)|tr");
-    try std.testing.expectEqual(@as(usize, 8 + json.len), sp.offset);
-    try std.testing.expectEqual(@as(usize, 32), sp.len);
-    var copy: [32]u8 = undefined;
-    @memcpy(&copy, file.items[sp.offset..][0..sp.len]);
-    var both2: [8]u8 = undefined;
-    try readFrom(&sh, "w|(32, 64)|(16, 32)|tr", &copy, &both2);
-    try std.testing.expectEqualSlices(u8, &both, &both2);
-    try std.testing.expectError(error.BadSize, readFrom(&sh, "w|(32, 64)|(16, 32)|tr", copy[0..16], &both2));
-    var wide: [16]u8 = undefined;
-    try read(&sh, "g.bias|torch.float32", &wide);
-    const h0: f16 = @bitCast(std.mem.readInt(u16, body[224..226], .little));
-    try std.testing.expectEqual(@as(f32, h0), @as(f32, @bitCast(std.mem.readInt(u32, wide[0..4], .little))));
+    try std.testing.expectError(error.BadKey, Key.parse("a|(2, 1)|None|dense"));
+    try std.testing.expectError(error.BadKey, Key.parse("layers.0.attn.wq_b|(0, 16384)|None|tr"));
 }
 
 test "a dense weight's slices: input rows are its columns, output columns its rows" {

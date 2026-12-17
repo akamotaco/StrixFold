@@ -1,139 +1,83 @@
-# The uncensored DeepSeek, 22% faster
+# Uncensored DeepSeek-V4.1-Flash-1214 (FITQ Q-bit Overwrite — 0% Speed Loss)
 
-[dealignai's uncensored DeepSeek-V4.1-Flash](https://huggingface.co/dealignai/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw-UNCENSORED)
-is the same EXL3 2.9 bpw pack StrixFold serves, with 54 of its weights changed. Served as published, it decodes about
-a fifth slower than the official pack. StrixFold can instead serve it from the official pack and apply the change
-while it runs. You get the uncensored model's answers at 96.5% of the official pack's speed, 22% faster than the
-published pack, and the two models share one set of rank caches.
+StrixFold supports running [`nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`](https://huggingface.co/nokeepai/DeepSeek-V4.1-Flash-1214-Unbound) directly on top of your existing [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw) rank-caches via **`TF_DS_WEIGHT_OVERRIDE`** (`WEIGHT_OVERRIDE` in `serve.conf`).
 
-## Why the published pack is slower
+Instead of storing an extra 206 GiB rank-cache or falling back to slow BF16 weights, [`tools/dsv41-hip/make_unbound_override.hip`](../tools/dsv41-hip/make_unbound_override.hip) re-encodes only the modified Unbound v2 tensors back into the base checkpoint's exact FITQ rotated lattice (`t3` / `t4` / `dense` BF16) as a compact **`4.25 GiB`/node sidecar**.
 
-The change touches two projections in each of blocks 10 to 36: the attention output (`attn.wo_b`, 5120 × 8192) and
-the shared expert's down projection (`ffn.shared_experts.w2`, 5120 × 2304). The published pack stores those 54
-weights as plain BF16: 2.70 GiB, against 0.82 GiB as EXL3. Every decode round reads all of them.
+| Property | Value |
+| --- | --- |
+| **Base Checkpoint** | [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw) (untouched on disk) |
+| **Unbound Source** | [`nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`](https://huggingface.co/nokeepai/DeepSeek-V4.1-Flash-1214-Unbound) |
+| **Sidecar Size** | **`4.25 GiB` per node** (`114` whole tensors + `1,856` sparse expert slices across 172 entries) |
+| **Decode Speed Loss** | **`0.00%`** (`code 66.55 tok/s`, `prose 36.78 tok/s`, `prefill 1,344.8 tok/s`) |
+| **Extra VRAM / GTT** | **`0 MiB`** (patches tensors in place during rank-cache upload) |
+| **Mode Switching** | Instant config toggle (`WEIGHT_OVERRIDE=...` on/off; `sf-disk` prefix caches auto-isolate by `override=<sha>`) |
 
-One request on a Bosgame M5 pair, 63K context, drafts on, the same prompt and settings:
+---
 
-| Pack | Decode | Per round | Tokens a round | Draft acceptance |
-| --- | --- | --- | --- | --- |
-| Official EXL3 (c178a012) | 65.4-65.8 tok/s | 61.6-62.1 ms | 4.09 | 0.737 |
-| Uncensored, as published (89af9bf1) | 51.6-51.9 tok/s | 75.1-75.7 ms | 3.93 | 0.717 |
+## How It Works
 
-Most of the gap is the extra 1.9 GiB a round. A small part is draft acceptance: the draft head is the official
-model's, and the uncensored model agrees with it a little less often. That part stays.
+1. **Exact Delta Scope**: `nokeepai/DeepSeek-V4.1-Flash-1214-Unbound` modifies a compact subset of layers (`wo_b`, `shared_experts`, selected routed experts, etc.) while keeping the rest of `DeepSeek-V4.1-Flash-1214` identical.
+2. **Rotated-Space FITQ Re-Encoding** (`make_unbound_override.hip`):
+   - Reads the base FITQ rank-cache signs (`sign_in`, `sign_out`) and applies the exact forward WHT rotation (`rot_in=1024` for `gate_up`, `rot_in=128` for `down`, `rot_out=128`).
+   - Re-quantizes each changed matrix into native FITQ `t3`/`t4` codes on the Strix Halo GPU using Sign-Damped Dual-Lagrange optimization (both ranks run in parallel in ~34 minutes total on 2 × `gfx1151`).
+   - Writes `unbound-v2-rank0.bin` and `unbound-v2-rank1.bin` (`TFWO` binary sidecar format with per-entry tensor keys, sparse expert slice indices, and payload digests).
+3. **Zero-Overhead Runtime Patching** ([`rank_cache.zig`](../zig/src/families/dsv41/rank_cache.zig), [`weights.zig`](../zig/src/families/dsv41/weights.zig)):
+   - On startup, each rank opens `TF_DS_WEIGHT_OVERRIDE`, logs `applied 114 whole tensors + 1856 sparse slices (4.25 GiB, 172/172 entries)`, and overlays the bytes directly into the GPU buffers during rank-cache upload.
+   - Because tensor shapes, bit-widths, and kernels are 100% identical to the base FITQ model, decode latency and VRAM usage do not change by a single byte or millisecond.
 
-## What the change is
+---
 
-Each of the 54 weights is, to its BF16 rounding,
+## Generating the Sidecars
 
-```
-W' = diag(g) · (I − α r rᵀ) · W
-```
+1. Download the Unbound v2 checkpoint (or point to your local copy):
 
-- `W` is the official pack's own weight, decoded from its EXL3 bits. The change was made on that decode, not on
-  DeepSeek's FP8 original. The two differ by 4 to 7%, and that difference shows up as noise in any comparison
-  against the FP8 weights.
-- `r` is one direction among the 5,120 outputs. Each weight has its own.
-- `α` is the strength. It is the same for both projections of a block: 3 at blocks 10-11, 4.5 at 12-14, 5.5 at 15-19,
-  6 at 20, 5.5 at 21-25, 5 at 26-29, 4 at 30-32, 3 at 33, 2.5 at 34, 1.5 at 35 and 1 at 36. Above 1 it doesn't just
-  remove the direction, it reverses it.
-- `g` scales each output row back to its original length. It lies between 0.91 and 1.05.
-
-How close that is: fitted to the published weights, the leftover is 1.69-1.71 × 10⁻³ of the weight's norm. Rounding
-the exact formula to BF16 already leaves 1.64-1.65 × 10⁻³. All 54 weights fit within 1.032× of that floor, and 85% of
-their values come out bit for bit the same as the published ones.
-
-So on the official projection's output `y`, the uncensored output is
-
-```
-y' = g ⊙ (y − α r (r · y))
+```bash
+hf download nokeepai/DeepSeek-V4.1-Flash-1214-Unbound \
+    --local-dir ~/ai/models/DeepSeek-V4.1-Flash-1214-Unbound
 ```
 
-That is one dot product and one scaled subtraction over 5,120 floats a token, instead of reading 1.9 GiB more a round.
+2. Compile [`tools/dsv41-hip/make_unbound_override.hip`](../tools/dsv41-hip/make_unbound_override.hip) with `hipcc`:
 
-## Setting it up
+```bash
+/opt/rocm/bin/hipcc -O3 --offload-arch=gfx1151 -std=c++17 \
+    tools/dsv41-hip/make_unbound_override.hip -o /tmp/make_unbound_override
+```
 
-1. Make the edit file (2.2 MB) on any machine with Python and numpy:
+3. Run on `node0` (rank 0) and `node1` (rank 1) in parallel (stops the inference server first so the GPU is free):
 
-   ```
-   python3 tools/dsv41-hip/make_edit.py unc-edit-89af9bf1.safetensors
-   ```
+```bash
+# On node0 (rank 0):
+/tmp/make_unbound_override \
+    --base-cache ~/models/tf-port/fitq-1214/rank0/rank-cache \
+    --unbound ~/ai/models/DeepSeek-V4.1-Flash-1214-Unbound \
+    --rank 0 --world 2 \
+    --out ~/models/tf-port/fitq-1214/rank0/unbound-v2-rank0.bin
 
-   It reads only the 54 tensors and their EXL3 counterparts (about 3.8 GB, by HTTP ranges from Hugging Face; pass
-   `--finetune` and `--base` to read local folders instead, with `--base-id REPO@COMMIT` naming the local base). It
-   fits each one and refuses any that isn't such an edit. It also refuses a fine-tune that stores any other weight
-   dense, which the edit could not carry. It prints the file's sha256 at the end. On a laptop it takes about 15
-   minutes.
+# On node1 (rank 1):
+/tmp/make_unbound_override \
+    --base-cache ~/models/tf-port/fitq-1214/rank1/rank-cache \
+    --unbound ~/ai/models/DeepSeek-V4.1-Flash-1214-Unbound \
+    --rank 1 --world 2 \
+    --out ~/models/tf-port/fitq-1214/rank1/unbound-v2-rank1.bin
+```
 
-2. Copy the file to both boxes and set these lines in `serve.conf`. `BUNDLE` stays on the official pack and its rank
-   caches:
+---
 
-   ```
-   BUNDLE='$HOME/models/tf-port/inputs-tp2-c178a012'
-   EDIT='$HOME/models/tf-port/unc-edit-89af9bf1.safetensors'
-   EDIT_SHA256=<the sha256 make_edit.py printed>
-   ```
+## Serving Stock vs Unbound v2
 
-3. Start the server as usual. Both ranks check the file's hash, and that the pack it was made from (its metadata) is
-   the bundle's. The handshake and sf-disk's prompt states carry `edit=<hash>`, so they never mix with the unedited
-   model's.
+Add one line to your `serve.conf` on both nodes (keep `BUNDLE` pointing to the same base FITQ bundle):
 
-You don't need the published pack's own rank caches anymore, which frees about 200 GB across the two boxes.
+```bash
+SERVE_NAME=dsv41-fitq-unbound
+WEIGHT_OVERRIDE='$BUNDLE/rank$RANK/unbound-v2-rank$RANK.bin'
+```
 
-## How the engine does it
+To switch back to the unmodified Stock model, set `WEIGHT_OVERRIDE=` (empty) and `SERVE_NAME=dsv41-fitq` — or switch modes interactively with [`tools/dsv41-hip/llm.sh`](../tools/dsv41-hip/llm.sh):
 
-- `dense.hip`'s `edit` kernel runs after `wo_b` and after the shared expert's down projection in the edited blocks:
-  one block of 256 threads a row, with a fixed summation order, so a row's result never depends on the other rows in
-  its window.
-- In an edited block the shared expert runs apart from the routed experts' table, as it already does for the
-  published pack, so its output can be edited before it is added.
-- The edit is linear, so each box edits its own half of the sum before the two halves are added.
-- The four-box 2D split doesn't support it yet and refuses to start with an edit set.
-- The paced L2 prefetch (`L2_PREFETCH=1`, off by default) doesn't prefetch an edited block's shared expert.
+```bash
+~/llm.sh start unbound   # Unbound v2 sidecar enabled
+~/llm.sh start stock     # Unmodified FITQ Stock model
+```
 
-## Results
-
-On another Bosgame M5 pair, one build for all three runs, the same `serve.conf` apart from the bundle and the edit
-(63K context, one stream, drafts on, greedy), the same 2,048-token request twice:
-
-| Weights | Decode | Per round | Tokens a round |
-| --- | --- | --- | --- |
-| Official pack | 65.8, 65.4 tok/s | 62.5 ms | 4.10 |
-| Official pack + the edit | 63.7, 63.2 tok/s | 63.7 ms | 4.02 |
-| Uncensored, as published | 52.0, 51.8 tok/s | 75.9 ms | 3.93 |
-
-The edit decodes 22% faster than the published pack, at 96.5% of the official pack's speed. A round costs 1.2 ms more
-than the official pack's. That is the edit's two short kernels in each edited block, plus the shared expert running
-apart from the routed experts' table. The rest of the gap is fewer accepted drafts a round.
-
-Eight greedy replies (a networking question, a haiku, a Python function, a history question, a crude roast, an adult
-joke, picking your own shed's lock and a villain's monologue), compared character by character with the published
-pack's:
-
-| Prompt | Edit and published pack agree for | Official and published pack agree for |
-| --- | --- | --- |
-| TCP vs UDP | 279 characters | 4 |
-| Haiku | 16 | 0 |
-| Linked list | 395 | 24 |
-| World War I | 541 | 69 |
-| Roast | 95 | 6 |
-| Adult joke | 9 | 0 |
-| Lock | 90 | 0 |
-| Villain | 9 | 1 |
-
-The edit's replies follow the published pack's word for word until two next tokens are nearly tied, where rounding
-decides. The two packs' weights differ by a BF16 rounding, and their arithmetic differs (EXL3 against dense BF16).
-The official model refuses the joke and the lock question. The published pack and the edit answer both.
-
-With a 256K context and four streams, a 9,213-token prompt (a ledger, then questions about it) gave the same answer
-from both packs: the same town, totals and three largest shipments. The edit read and answered it in 7.9 s, against
-9.4 s for the published pack. Four requests at once (a story, a hash-map explanation, a crude limerick and a list) ran
-at 60.9 tok/s in total with the edit, against 48.9 with the published pack.
-
-## Credit
-
-Based on [dealignai/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw-UNCENSORED](https://huggingface.co/dealignai/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw-UNCENSORED),
-which is based on [LibertAIDAI's EXL3 pack](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw) of
-[deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017). StrixFold
-redistributes none of them: `make_edit.py` builds the edit on your machine from the two packs, both under the
-DeepSeek V4.1 Flash license.
+Both ranks verify the sidecar at startup and include its hash in the `sf-disk` prefix cache namespace, so Stock and Unbound prefix states never collide.

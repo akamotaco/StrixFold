@@ -132,7 +132,7 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
     if (a.rot) |r| {
         // switch "merge_reg" (on in the served build): the head's row kept in registers when HD is a power of two
         const merge: []const u8 = if (isPow2(a.hd)) "_sparse_attn_merge_rot2" else "_sparse_attn_merge_rot";
-        // TF_EXL3_L2_DISCARD unset in the served build (on): the merge drops the split outputs it read from L2
+        // L2 discard enabled in the served build: the merge drops the split outputs it read from L2
         const discard = a.hd % 32 == 0 and isPow2(sp * (a.hd / 32));
         const args = merged ++ [_]aot.Arg{ p("COS", "*fp32", r.cos), p("SIN", "*fp32", r.sin), p("POS", "*i64", a.pos), p("SUH", "*fp16", r.suh), p("XH", "*fp16", r.xh), aot.int("rows", @intCast(a.rows)) };
         try t.run(merge, .{ u(a.rows), u(a.h), 1 }, &args, &.{

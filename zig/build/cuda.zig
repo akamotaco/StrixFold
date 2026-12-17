@@ -106,55 +106,48 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     runner.addImport("cuda", cuda);
     runner.addImport("lanes", mods.lanes);
     b.installArtifact(b.addExecutable(.{ .name = "tf-cuda-test", .root_module = runner }));
-    // DeepSeek-V4.1 (our port): the TP split plan against the lane's rank cache index, no GPU
-    const ds_check = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/check_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    ds_check.addImport("dsv41", engines(b, target, optimize, cuda, mods.lanes, mods.nemotron, mods.core).dsv41);
-    b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-check", .root_module = ds_check }));
-    // each rank's weight file (the lane's rank cache) from the checkpoint alone, no GPU and no Python
-    const ds_rank_cache = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/rank_cache_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    ds_rank_cache.addImport("dsv41", ds_check.import_table.get("dsv41").?);
-    b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-rank-cache", .root_module = ds_rank_cache }));
+    const dsv41_mod = engines(b, target, optimize, cuda, mods.lanes, mods.nemotron, mods.core).dsv41;
     const ds_load = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/load_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    ds_load.addImport("dsv41", ds_check.import_table.get("dsv41").?);
+    ds_load.addImport("dsv41", dsv41_mod);
     ds_load.addImport("cuda", cuda);
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-load", .root_module = ds_load }));
     const ds_comm = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/comm_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    ds_comm.addImport("dsv41", ds_check.import_table.get("dsv41").?);
+    ds_comm.addImport("dsv41", dsv41_mod);
     ds_comm.addImport("cuda", cuda);
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-comm", .root_module = ds_comm }));
     const ds_layer = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/layer_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    ds_layer.addImport("dsv41", ds_check.import_table.get("dsv41").?);
+    ds_layer.addImport("dsv41", dsv41_mod);
     ds_layer.addImport("cuda", cuda);
-    ds_layer.addImport("gpu", ds_check.import_table.get("dsv41").?.import_table.get("gpu").?);
+    ds_layer.addImport("gpu", dsv41_mod.import_table.get("gpu").?);
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-layer", .root_module = ds_layer }));
     // the RDMA ring across real nodes (rdma.zig): rendezvous, gathers at each row count, every float checked
     const ds_rdma = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/rdma_bench_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    ds_rdma.addImport("dsv41", ds_check.import_table.get("dsv41").?);
+    ds_rdma.addImport("dsv41", dsv41_mod);
     ds_rdma.addImport("cuda", cuda);
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-rdma-bench", .root_module = ds_rdma }));
     // the Engram reader's buffered, O_DIRECT and AIO paths on the real tables, every byte compared
     const ds_engram = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/engram_check_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    ds_engram.addImport("dsv41", ds_check.import_table.get("dsv41").?);
+    ds_engram.addImport("dsv41", dsv41_mod);
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-engram-check", .root_module = ds_engram }));
     // the vision tower's input of each image as the served lane makes it (picture.zig), by sha256 against the fixtures
     const ds_picture = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/picture_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    ds_picture.addImport("dsv41", ds_check.import_table.get("dsv41").?);
+    ds_picture.addImport("dsv41", dsv41_mod);
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-picture", .root_module = ds_picture }));
     // the vision tower on recorded patches, each step's bytes against the served lane's (vit.zig)
     const ds_vit = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/vit_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    ds_vit.addImport("dsv41", ds_check.import_table.get("dsv41").?);
+    ds_vit.addImport("dsv41", dsv41_mod);
     ds_vit.addImport("cuda", cuda);
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-vit", .root_module = ds_vit }));
     // the 2D split's decode-size exchanges over the RDMA rings on four nodes, word for word against Comm2D's layout
     const ds_ring2d = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/ring2d_check_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    ds_ring2d.addImport("dsv41", ds_check.import_table.get("dsv41").?);
+    ds_ring2d.addImport("dsv41", dsv41_mod);
     ds_ring2d.addImport("cuda", cuda);
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-ring2d-check", .root_module = ds_ring2d }));
     // the lane gate: TensorFold 1.0s round loop serving recorded requests through the ports Backend on both ranks
     const ds_lanes = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/lanes_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    ds_lanes.addImport("dsv41", ds_check.import_table.get("dsv41").?);
+    ds_lanes.addImport("dsv41", dsv41_mod);
     ds_lanes.addImport("cuda", cuda);
-    ds_lanes.addImport("gpu", ds_check.import_table.get("dsv41").?.import_table.get("gpu").?);
+    ds_lanes.addImport("gpu", dsv41_mod.import_table.get("gpu").?);
     ds_lanes.addImport("lanes", mods.lanes);
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-lanes", .root_module = ds_lanes }));
     _ = nativeServer(b, target, optimize, cuda, mods.lanes, mods.nemotron, mods.core, mods.tokenizer, build_options, true);
@@ -235,7 +228,7 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
     for ([_]*std.Build.Module{ cuda, mods.core, mods.lanes, mods.nemotron, eng.api, eng.engines, eng.dsv41, stagger(b, host, .debug) }) |m| step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
     // every dsv41 tool compiled (not run) against the kernel-less runtime, so a family change that breaks a CUDA-only
     // tool fails here too (the AMD hosts have no nvcc to build them for real)
-    for ([_][]const u8{ "check_main", "rank_cache_main", "load_main", "comm_main", "layer_main", "rdma_bench_main", "engram_check_main", "picture_main", "vit_main", "ring2d_check_main", "lanes_main" }) |name| {
+    for ([_][]const u8{ "load_main", "comm_main", "layer_main", "rdma_bench_main", "engram_check_main", "picture_main", "vit_main", "ring2d_check_main", "lanes_main" }) |name| {
         const m = b.createModule(.{ .root_source_file = b.path(b.fmt("zig/src/families/dsv41/{s}.zig", .{name})), .target = host, .optimize = .debug, .link_libc = true });
         m.addImport("dsv41", eng.dsv41);
         m.addImport("cuda", cuda);

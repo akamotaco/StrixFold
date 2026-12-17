@@ -6,7 +6,7 @@
 //! (ratio 1, 2): a kv source's compressor and index keys into the caches (kv_source_update), the indexer's top-k
 //! (prompt_keys: scored keys and the selection; from the candidate source on: fp32 scores and topk_indices), and the
 //! sparse attention over the window (a later chunk's first keys from the ring) and the selected latents. Decode-sized
-//! rows (1..128) take the grouped EXL3 linears. With replay (bounded replay prefill) the decoder's first layer cuts the
+//! rows (1..128) take the FITQ/dense linears. With replay (bounded replay prefill) the decoder's first layer cuts the
 //! chunk to its rows at or past replay (replayCut); DSpark taps (tap) and the head on the last row (head) end it.
 //! Not yet: ring mode (verify windows), a pool that leaves blocks out, a chunk starting inside a compressor group;
 //! those return error.NotPortedYet.

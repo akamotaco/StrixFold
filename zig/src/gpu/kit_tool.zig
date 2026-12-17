@@ -14,12 +14,12 @@
 //!   tf-hip-kit lint DIR...
 //!       device sources (.hip .h .hpp .cuh) must not use __builtin_bit_cast / std::bit_cast unless the line says
 //!       "bitcast-ok: <reason>": clang 23 / HIP 7.15 on gfx1151 returns lane 0 for __builtin_bit_cast(uint16_t,
-//!       f16x2[1]) at every -O level (found by w-exl3), so every use is reviewed by hand
+//!       f16x2[1]) at every -O level (found on gfx1151), so every use is reviewed by hand
 //!   tf-hip-kit isa-lint --registry FILE SOURCE=DISASSEMBLY...
 //!       the compiled native kernels (llvm-objdump -d of each source's code object) must not contain v_fma_mixlo_f16 /
 //!       v_fma_mixhi_f16 (v_mad_mix*_f16 on older targets) unless the kernel's registry entry sets allow_fma_mix:
 //!       clang 23 / HIP 7.15 compiles __float2half_rn(a * b) of fp32 a, b into one, a single rounding of the exact
-//!       product where the source rounds to fp32 and then to fp16 (found by w-exl3: 1-ulp differences on fp16 ties);
+//!       product where the source rounds to fp32 and then to fp16 (1-ulp differences on fp16 ties);
 //!       an fp32 value made opaque first (asm volatile("" : "+v"(x))) keeps both roundings
 
 const std = @import("std");

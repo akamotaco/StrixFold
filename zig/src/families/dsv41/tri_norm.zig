@@ -26,7 +26,7 @@ fn cb(name: []const u8, v: bool) aot.Const {
     return aot.ci(name, @intFromBool(v));
 }
 
-/// A rotation of rmsnorm_rot / q_kv_norm (an EXL3 linear reading the normed rows): its suh [D] and input rows h [R, D], fp16.
+/// Optional fused Hadamard rotation of rmsnorm_rot / q_kv_norm: its suh [D] and input rows h [R, D], fp16.
 pub const Rot = struct { suh: u64, h: u64 };
 
 /// S0, H0, S1, H1 as the wrappers pass them: each rotation's (suh, h), then out (bf16) for each missing one.

@@ -244,10 +244,10 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const triton_kit = b.option([]const u8, "hip-triton-kit", "w-tri's AOT Triton kit (aot.json, hsaco/) folded into the installed dsv41 kit");
     const host = b.graph.host;
     const tool = kitTool(b);
-    const cpu = b.step("dsv41-cpu", "dsv41 CPU tools with no GPU module in their graph: tf-hip-kit; tf-dsv41-check, tf-dsv41-rank-cache, tf-dsv41-engram-check into zig-out/dsv41-cpu/bin");
+    const cpu = b.step("dsv41-cpu", "dsv41 CPU tools with no GPU module in their graph: tf-hip-kit and tf-dsv41-engram-check into zig-out/dsv41-cpu/bin");
     cpu.dependOn(&b.addInstallArtifact(tool, .{}).step);
     const cpu_family = cpuFamilyModule(b, target, optimize);
-    for ([_][2][]const u8{ .{ "tf-dsv41-check", "check_main.zig" }, .{ "tf-dsv41-rank-cache", "rank_cache_main.zig" }, .{ "tf-dsv41-engram-check", "engram_check_main.zig" } }) |t| {
+    for ([_][2][]const u8{.{ "tf-dsv41-engram-check", "engram_check_main.zig" }}) |t| {
         const exe = b.addExecutable(.{ .name = t[0], .root_module = b.createModule(.{
             .root_source_file = b.path(b.fmt("zig/src/families/dsv41/{s}", .{t[1]})),
             .target = target,

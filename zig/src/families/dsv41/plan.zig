@@ -92,9 +92,8 @@ pub const Split = struct {
 
 pub const ExpertParts = struct { half: [2]usize, gu: [2]usize, dcols: ?[2]usize };
 
-/// The blocks whose attn.wo_b and ffn.shared_experts.w2 the checkpoint stores dense (a `.weight` tensor, bf16 [N, K],
-/// in place of the EXL3 parts: a dense pack's layers 10-36): bit i for block i (a DSpark stage j is
-/// block layers + j). checkpoint.denseOf reads it off the shards; the EXL3 pack has none.
+/// The blocks whose attn.wo_b and ffn.shared_experts.w2 are stored dense (a `.weight` tensor, bf16 [N, K]):
+/// bit i for block i (a DSpark stage j is block layers + j).
 pub const Dense = struct {
     wo_b: u64 = 0,
     shared_w2: u64 = 0,
@@ -102,15 +101,6 @@ pub const Dense = struct {
     pub fn has(set: u64, i: usize) bool {
         return i < 64 and (set >> @intCast(i)) & 1 != 0;
     }
-};
-
-/// One tensor a rank loads: the loader's key, the dtype it is stored in (null: the checkpoint's own), and for an EXL3
-/// trellis its K / 16 and N / 16 when the split fixes them.
-pub const Want = struct {
-    key: []const u8,
-    dtype: ?DType = null,
-    k16: ?usize = null,
-    n16: ?usize = null,
 };
 
 /// plain(name, dtype)'s key: f"{name}|{dtype}", the dtype as torch prints it.
@@ -123,148 +113,13 @@ pub fn plainKey(buf: []u8, tensor: []const u8, dtype: ?DType) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}|{s}", .{ tensor, t });
 }
 
-/// exl3_parts(prefix, cols, rows)'s key for one part ("tr", "suh" or "svh"); a range prints as Python's tuple.
+/// Partitioned tensor key for one part (e.g. "dense", "fitq_q", "fitq_s", "fitq_sign"); a range prints as Python's tuple.
 pub fn partKey(buf: []u8, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize, part: []const u8) ![]const u8 {
     var cb: [48]u8 = undefined;
     var rb: [48]u8 = undefined;
     const cs = if (cols) |c| try std.fmt.bufPrint(&cb, "({d}, {d})", .{ c[0], c[1] }) else "None";
     const rs = if (rows) |r| try std.fmt.bufPrint(&rb, "({d}, {d})", .{ r[0], r[1] }) else "None";
     return std.fmt.bufPrint(buf, "{s}|{s}|{s}|{s}", .{ prefix, cs, rs, part });
-}
-
-const Builder = struct {
-    a: std.mem.Allocator,
-    out: std.ArrayList(Want) = .empty,
-
-    fn plain(b: *Builder, tensor: []const u8, dtype: ?DType) !void {
-        var buf: [256]u8 = undefined;
-        try b.out.append(b.a, .{ .key = try b.a.dupe(u8, try plainKey(&buf, tensor, dtype)), .dtype = dtype });
-    }
-
-    fn exl3(b: *Builder, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize, k: ?usize, n: ?usize) !void {
-        const k16: ?usize = if (rows) |r| (r[1] - r[0]) / 16 else if (k) |x| x / 16 else null;
-        const n16: ?usize = if (cols) |c| (c[1] - c[0]) / 16 else if (n) |x| x / 16 else null;
-        for ([_][]const u8{ "tr", "suh", "svh" }) |part| {
-            var buf: [256]u8 = undefined;
-            const key = try b.a.dupe(u8, try partKey(&buf, prefix, cols, rows, part));
-            const is_tr = std.mem.eql(u8, part, "tr");
-            try b.out.append(b.a, .{ .key = key, .dtype = if (is_tr) .i16 else .f16, .k16 = if (is_tr) k16 else null, .n16 = if (is_tr) n16 else null });
-        }
-    }
-
-    /// A dense projection's slice: `prefix|cols|rows|dense`, bf16 [N, K] of its output columns (N) and input rows (K).
-    fn dense(b: *Builder, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !void {
-        var buf: [256]u8 = undefined;
-        try b.out.append(b.a, .{ .key = try b.a.dupe(u8, try partKey(&buf, prefix, cols, rows, "dense")), .dtype = .bf16 });
-    }
-
-    fn fmt(b: *Builder, comptime f: []const u8, args: anytype) ![]const u8 {
-        return std.fmt.allocPrint(b.a, f, args);
-    }
-};
-
-/// One block, a target layer (`layers.i`) or a DSpark stage (`mtp.j`, i = layers + j), as load_block takes it.
-fn block(b: *Builder, c: Config, s: Split, p: []const u8, i: usize, experts: usize, dn: Dense) !void {
-    const d = c.hidden;
-    const gl = s.groups(c);
-    for ([_][]const u8{ "hc_attn", "hc_ffn" }) |hc| for ([_][]const u8{ "fn", "scale", "base" }) |part| {
-        try b.plain(try b.fmt("{s}.{s}_{s}", .{ p, hc, part }), .f32);
-    };
-    try b.plain(try b.fmt("{s}.attn_norm.weight", .{p}), null);
-    try b.plain(try b.fmt("{s}.ffn_norm.weight", .{p}), null);
-    try b.exl3(try b.fmt("{s}.attn.wq_a", .{p}), null, null, d, c.q_lora);
-    try b.plain(try b.fmt("{s}.attn.q_norm.weight", .{p}), null);
-    try b.exl3(try b.fmt("{s}.attn.wq_b", .{p}), s.wqB(c), null, c.q_lora, null);
-    try b.exl3(try b.fmt("{s}.attn.wkv", .{p}), null, null, d, c.head_dim);
-    try b.plain(try b.fmt("{s}.attn.kv_norm.weight", .{p}), null);
-    try b.plain(try b.fmt("{s}.attn.attn_sink", .{p}), .f32);
-    // 2D: the pair's half of its rank's groups (split2d.py wo_a_groups)
-    const ga = s.woAGroups(c);
-    for (ga[0]..ga[0] + ga[1]) |g| {
-        try b.exl3(try b.fmt("{s}.attn.wo_a.slice.{d}", .{ p, g }), null, null, c.heads / c.o_groups * c.head_dim, c.o_lora);
-    }
-    if (Dense.has(dn.wo_b, i)) {
-        try b.dense(try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora));
-    } else try b.exl3(try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora), null, d);
-    if (c.kv_sources.has(i)) {
-        try b.exl3(try b.fmt("{s}.attn.compressor.wkv", .{p}), null, null, d, null);
-        try b.plain(try b.fmt("{s}.attn.compressor.norm.weight", .{p}), null);
-        if (c.ratios[i] > 1) try b.exl3(try b.fmt("{s}.attn.compressor.wgate", .{p}), null, null, d, null);
-    }
-    if (c.index_sources.has(i)) {
-        try b.exl3(try b.fmt("{s}.attn.indexer.wq_b", .{p}), null, null, c.q_lora, null);
-        try b.plain(try b.fmt("{s}.attn.indexer.weights_proj.weight", .{p}), .f32);
-        if (c.kv_sources.has(i)) {
-            try b.exl3(try b.fmt("{s}.attn.indexer.wk", .{p}), null, null, c.head_dim, c.index_head_dim);
-            try b.plain(try b.fmt("{s}.attn.indexer.k_norm.weight", .{p}), null);
-        }
-    }
-    try b.plain(try b.fmt("{s}.ffn.gate.weight", .{p}), .f16);
-    try b.plain(try b.fmt("{s}.ffn.gate.bias", .{p}), .f32);
-    // 2D: gate / up blocks 0-4 (pair 0) or 5-8 (pair 1) of the rank's 9 (TF_DS_2D_GU=first), down by output columns
-    const xp = s.expertParts(c);
-    for (0..experts + 1) |e| {
-        const ep = if (e < experts) try b.fmt("{s}.ffn.experts.{d}", .{ p, e }) else try b.fmt("{s}.ffn.shared_experts", .{p});
-        try b.exl3(try b.fmt("{s}.w1", .{ep}), xp.gu, null, d, null);
-        try b.exl3(try b.fmt("{s}.w3", .{ep}), xp.gu, null, d, null);
-        if (e == experts and Dense.has(dn.shared_w2, i)) {
-            try b.dense(try b.fmt("{s}.w2", .{ep}), xp.dcols, xp.half);
-        } else try b.exl3(try b.fmt("{s}.w2", .{ep}), xp.dcols, xp.half, null, d);
-    }
-    if (c.engram_layers.has(i)) {
-        try b.exl3(try b.fmt("{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)), null, null);
-        try b.plain(try b.fmt("{s}.engram.q_weight", .{p}), .f32);
-        try b.plain(try b.fmt("{s}.engram.k_weight", .{p}), .f32);
-    }
-}
-
-/// Every tensor rank `s` loads, in load order (`dspark`: the DSpark stages and heads too; `dn`: the blocks with dense
-/// projections). Keys live in `a`.
-pub fn wants(a: std.mem.Allocator, c: Config, s: Split, dspark: bool, dn: Dense) ![]Want {
-    var b: Builder = .{ .a = a };
-    try b.plain("embed.weight", null);
-    try b.plain("norm.weight", null);
-    try b.exl3("head", s.headCols(c), null, c.hidden, null);
-    for (0..c.layers) |i| try block(&b, c, s, try b.fmt("layers.{d}", .{i}), i, c.experts, dn);
-    if (dspark and c.dspark_block > 0) {
-        // DSpark stays TP2 inside the pair on a 2D split (weights.py _load_2d: load_block at world 2)
-        const tp2: Split = .{ .rank = s.rank, .world = s.world };
-        for (0..c.draft_layers) |j| try block(&b, c, tp2, try b.fmt("mtp.{d}", .{j}), c.layers + j, c.draft_experts, dn);
-        const last = try b.fmt("mtp.{d}", .{c.draft_layers - 1});
-        try b.exl3("mtp.0.main_proj", null, null, c.dspark_taps.len * c.hidden, c.hidden);
-        try b.plain("mtp.0.main_norm.weight", null);
-        try b.plain(try b.fmt("{s}.norm.weight", .{last}), null);
-        try b.plain(try b.fmt("{s}.markov_head.embed.weight", .{last}), null);
-        try b.plain(try b.fmt("{s}.markov_head.head.weight", .{last}), null);
-        try b.plain(try b.fmt("{s}.confidence_head.proj.weight", .{last}), null);
-    }
-    return b.out.items;
-}
-
-test "a rank's tensors in load order: the split's ranges, keys as Python prints them" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var why: @import("config.zig").Why = .{};
-    const c = try @import("config.zig").parse(a, @import("config.zig").test_config, &why);
-    const w = try wants(a, c, .{ .rank = 1, .world = 2 }, true, .{});
-    try std.testing.expectEqualStrings("embed.weight|None", w[0].key);
-    try std.testing.expectEqualStrings("head|(64640, 129280)|None|tr", w[2].key);
-    try std.testing.expectEqual(@as(?usize, 4040), w[2].n16);
-    try std.testing.expectEqualStrings("layers.0.hc_attn_fn|torch.float32", w[5].key);
-    var seen_wq_b = false;
-    var seen_down = false;
-    var seen_engram = false;
-    var wo_a: usize = 0;
-    for (w) |x| {
-        if (std.mem.eql(u8, x.key, "layers.0.attn.wq_b|(16384, 32768)|None|tr")) seen_wq_b = x.n16.? == 1024 and x.k16.? == 80;
-        if (std.mem.eql(u8, x.key, "layers.3.ffn.experts.383.w2|None|(1152, 2304)|tr")) seen_down = x.k16.? == 72 and x.n16.? == 320;
-        if (std.mem.eql(u8, x.key, "layers.14.engram.wkv|None|(3072, 6144)|tr")) seen_engram = x.k16.? == 192;
-        if (std.mem.startsWith(u8, x.key, "layers.0.attn.wo_a.slice.") and std.mem.endsWith(u8, x.key, "|tr")) wo_a += 1;
-    }
-    try std.testing.expect(seen_wq_b and seen_down and seen_engram);
-    try std.testing.expectEqual(@as(usize, 4), wo_a);
-    try std.testing.expectEqualStrings("mtp.2.confidence_head.proj.weight|None", w[w.len - 1].key);
 }
 
 test "each split tensor's ranges: TP2's slices, a 2D node's pair parts of them" {
@@ -294,69 +149,6 @@ test "each split tensor's ranges: TP2's slices, a 2D node's pair parts of them" 
     // its column partner, node 1
     try eq(ExpertParts{ .half = .{ 1152, 2304 }, .gu = .{ 1152, 1792 }, .dcols = .{ 0, 2560 } }, n3.atPair(0).expertParts(c));
     try eq([2]usize{ 4, 2 }, n3.atPair(0).woAGroups(c));
-}
-
-test "the 2D split: node 2 (rank 0 of pair 1) keeps pair 1's blocks, DSpark stays TP2" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var why: @import("config.zig").Why = .{};
-    const c = try @import("config.zig").parse(a, @import("config.zig").test_config, &why);
-    const w = try wants(a, c, .{ .rank = 0, .world = 2, .pair = 1 }, true, .{});
-    const tp2 = try wants(a, c, .{ .rank = 0, .world = 2 }, true, .{});
-    try std.testing.expectEqual(tp2.len - 2 * 3 * c.layers, w.len); // two wo_a groups a layer, not four
-    try std.testing.expectEqualStrings("head|(32384, 64640)|None|tr", w[2].key);
-    const expect = [_][]const u8{
-        "layers.0.attn.wq_b|(8192, 16384)|None|tr",
-        "layers.0.attn.wo_a.slice.2|None|None|tr",
-        "layers.0.attn.wo_a.slice.3|None|None|tr",
-        "layers.0.attn.wo_b|(2560, 5120)|(0, 4096)|tr",
-        "layers.0.ffn.experts.0.w1|(640, 1152)|None|tr",
-        "layers.0.ffn.experts.0.w2|(2560, 5120)|(0, 1152)|tr",
-        "layers.1.engram.wkv|(12800, 25600)|(0, 3072)|tr",
-        "mtp.0.attn.wq_b|(0, 16384)|None|tr",
-        "mtp.0.attn.wo_a.slice.3|None|None|tr",
-    };
-    for (expect) |k| {
-        var found = false;
-        for (w) |x| found = found or std.mem.eql(u8, x.key, k);
-        if (!found) std.debug.print("missing {s}\n", .{k});
-        try std.testing.expect(found);
-    }
-    for (w) |x| try std.testing.expect(!std.mem.eql(u8, x.key, "layers.0.attn.wo_a.slice.1|None|None|tr"));
-    const p0 = try wants(a, c, .{ .rank = 1, .world = 2, .pair = 0 }, false, .{});
-    var down0 = false;
-    for (p0) |x| down0 = down0 or std.mem.eql(u8, x.key, "layers.5.ffn.shared_experts.w2|(0, 2560)|(1152, 2304)|tr");
-    try std.testing.expect(down0);
-}
-
-test "dense blocks: wo_b and the shared expert's w2 as one bf16 slice each, by the same rows; the rest unchanged" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var why: @import("config.zig").Why = .{};
-    const c = try @import("config.zig").parse(a, @import("config.zig").test_config, &why);
-    const plain = try wants(a, c, .{ .rank = 1, .world = 2 }, true, .{});
     const dn: Dense = .{ .wo_b = 1 << 3, .shared_w2 = 1 << 3 };
-    const w = try wants(a, c, .{ .rank = 1, .world = 2 }, true, dn);
-    // each dense projection replaces its three parts with one entry
-    try std.testing.expectEqual(plain.len - 2 * 2, w.len);
-    var wo_b = false;
-    var w2 = false;
-    for (w) |x| {
-        if (std.mem.eql(u8, x.key, "layers.3.attn.wo_b|None|(4096, 8192)|dense")) wo_b = x.dtype.? == .bf16 and x.k16 == null;
-        if (std.mem.eql(u8, x.key, "layers.3.ffn.shared_experts.w2|None|(1152, 2304)|dense")) w2 = x.dtype.? == .bf16;
-        try std.testing.expect(!std.mem.startsWith(u8, x.key, "layers.3.attn.wo_b|None|(4096, 8192)|tr"));
-        try std.testing.expect(!std.mem.startsWith(u8, x.key, "layers.3.ffn.shared_experts.w2|None|(1152, 2304)|s"));
-    }
-    try std.testing.expect(wo_b and w2);
-    // other blocks keep their EXL3 parts, and the routed experts' down stays EXL3 in a dense block
-    var other = false;
-    var routed = false;
-    for (w) |x| {
-        other = other or std.mem.eql(u8, x.key, "layers.4.attn.wo_b|None|(4096, 8192)|tr");
-        routed = routed or std.mem.eql(u8, x.key, "layers.3.ffn.experts.0.w2|None|(1152, 2304)|tr");
-    }
-    try std.testing.expect(other and routed);
     try std.testing.expect(Dense.has(dn.wo_b, 3) and !Dense.has(dn.wo_b, 4) and !Dense.has(dn.wo_b, 70));
 }

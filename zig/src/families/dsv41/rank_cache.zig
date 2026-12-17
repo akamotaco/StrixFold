@@ -69,7 +69,7 @@ pub const Entry = struct {
     }
 };
 
-/// The index: entries by the loader's key ("name|dtype" for a plain tensor, "prefix|cols|rows|part" for an EXL3 part),
+/// The index: entries by the loader's key ("name|dtype" for a plain tensor, "prefix|cols|rows|part" for a FITQ/dense slice),
 /// in file order.
 pub const Index = struct {
     arena: std.heap.ArenaAllocator,

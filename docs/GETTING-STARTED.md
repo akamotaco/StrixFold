@@ -23,13 +23,9 @@ StrixFold's userspace in a rootless Podman container on Fedora instead, see [FED
 - **Two USB4 cables** between the boxes.
 - **For a Bosgame M5:** a USB stick of 1 GB or more, a monitor and a USB keyboard
   ([BOSGAME-M5.md](BOSGAME-M5.md)).
-- **Internet on both boxes,** for packages and for about 400 GB of model files (on node1; it copies them to node0).
-- **Free disk space:** about 660 GB on node1 and 550 GB on node0. Each box holds the checkpoint (211 GB) and the
-  Engram shards (203 GB). node1 also holds both ranks' caches (106 GB each), and node0 holds its own. The rest is room
-  to work in
-  ([BUILD_AND_RUN.md §1](../tools/dsv41-hip/BUILD_AND_RUN.md#1-what-you-need)).
-- **Time:** about 30 minutes per box for the Bosgame setup, plus the downloads. Preparing the inputs reads about 1 TB
-  and writes 212 GB, and checking them takes about 15 minutes per box.
+- **Internet on both boxes,** for packages and for the standalone ~440 GiB FITQ model file (`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`, downloaded on `node1`).
+- **Free disk space:** about 700 GB on `node1` (440 GiB `model.fitq` + 100 GiB `rank1` cache + 64 GiB `sf-disk`) and 360 GB on `node0` (100 GiB `rank0` cache + 185 GiB Engram + 64 GiB `sf-disk`).
+- **Time:** about 30 minutes per box for OS/ROCm/USB4 setup, plus model download and FITQ rank-cache conversion (`prepare_fitq_inputs.cpp`).
 
 ## 2a. AMD Ryzen AI Halo
 
@@ -243,160 +239,38 @@ cd ~/tfp/src/TensorFold
 You can skip steps 1 and 2 of that README. They regenerate files that are already committed: `tri_kernels.py`,
 `derived_launches.json`, and the recorded launches, which are byte-identical to the committed `launches.json`.
 
-### Build and GPU tests
-
-[BUILD_AND_RUN.md §2](../tools/dsv41-hip/BUILD_AND_RUN.md#2-build-node1-from-a-clean-committed-tree):
+### Build and tests
 
 ```bash
-tools/dsv41-hip/zig_build.sh install
-tools/dsv41-hip/zig_build.sh test test-dsv41-hip-host native-hip dsv41-hip-gpu-test -Dhip-triton-kit=$HOME/tfp/tri/kit/gfx1151
-tools/dsv41-hip/run_gpu_tests.sh
+tools/dsv41-hip/zig_build.sh test-dsv41-hip-host dsv41-cpu native-hip -Dhip-triton-kit=$HOME/tfp/tri/kit/gfx1151 -Doptimize=ReleaseFast
 ```
 
-A green build ends with `Build Summary: N/N steps succeeded`. On a Bosgame M5, one failing `clock` check in the glue
-tests is expected ([BOSGAME-M5.md step 7](BOSGAME-M5.md#7-rocm-100)).
+### Model files & FITQ Inputs
 
-### Model files
+This repository is **FITQ-only** and uses the standalone FITQ 1.0 (`t3`, 3.0 bpw) checkpoint:
 
-The two downloads are pinned in `tools/dsv41-hip/source_lock.json`:
-- the LibertAI EXL3 2.9 bpw checkpoint;
-- shards 47 and 48 of DeepSeek-V4.1-Flash-1017, which hold the Engram tables.
+- Base model: [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw) (`model.fitq`, 439.75 GiB, SHA-256 `29d25450320eec702b5e39d417ff70cceb3676acf827a3e984d9eb8d7b288dc4`)
+- Optional Unbound v2 sidecar source: [`nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`](https://huggingface.co/nokeepai/DeepSeek-V4.1-Flash-1214-Unbound) ([UNCENSORED.md](UNCENSORED.md))
 
-The input venv includes `huggingface_hub`, whose `hf` command downloads them:
-
-```bash
-~/venvs/tfp-inputs/bin/hf download LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw \
-    --revision c178a01284fc5c0e859d8668cffaac81ca8f4042 --local-dir ~/models/tf-port/libertai-2.9bpw
-~/venvs/tfp-inputs/bin/hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 \
-    model-00047-of-00048.safetensors model-00048-of-00048.safetensors \
-    --revision 1bae0e1088993b9b82de08f59de5be5a34e42170 --local-dir ~/models/tf-port/ds1017-1bae0e10
-```
-
-node0 needs both too, because it checks its own copy of the inputs against them. Copy them over the USB4 link:
-
-```bash
-ssh node0 mkdir -p models/tf-port
-rsync -a ~/models/tf-port/libertai-2.9bpw ~/models/tf-port/ds1017-1bae0e10 node0:models/tf-port/
-```
-
-dealignai's fine-tune of this pack runs from these same files: [UNCENSORED.md](UNCENSORED.md).
-DeepSeek-V4.1-Flash-1214 needs other files, its own lock and a new vision sidecar: [DEEPSEEK-1214.md](DEEPSEEK-1214.md).
-
-### Inputs
-
-[BUILD_AND_RUN.md §3](../tools/dsv41-hip/BUILD_AND_RUN.md#3-inputs-cpu-only-once-per-checkpoint-revision): this builds
-the token map, the Engram constants, the RoPE tables and both ranks' caches. It authenticates every checkpoint and
-Engram file first, so a wrong download stops it there.
-
-```bash
-tools/dsv41-hip/prepare_inputs.sh ~/models/tf-port/libertai-2.9bpw ~/models/tf-port/ds1017-1bae0e10 ~/models/tf-port/inputs-tp2-c178a012
-H=$(sha256sum ~/models/tf-port/inputs-tp2-c178a012/inputs_manifest.json | cut -d' ' -f1); echo $H
-```
-
-`$H` is your bundle's identity: keep this shell, or note the value, because the steps below use it. The manifest
-records where the files were read from, among other things, so `$H` will differ from the value in the shipped
-`serve.conf`. Use yours below.
-
-Copy node0's part of the bundle (everything except node1's cache), then check each box's copy:
-
-```bash
-rsync -a --exclude rank1/ ~/models/tf-port/inputs-tp2-c178a012 node0:models/tf-port/
-tools/dsv41-hip/verify_inputs.sh ~/models/tf-port/inputs-tp2-c178a012 1 \
-    ~/models/tf-port/libertai-2.9bpw ~/models/tf-port/ds1017-1bae0e10 $H
-```
-
-Rank 0's check runs on node0 after the deploy below, because it uses the deployed tools.
-
-### Deploy
-
-[BUILD_AND_RUN.md §4](../tools/dsv41-hip/BUILD_AND_RUN.md#4-deploy-both-boxes-run-one-commits-bytes): both boxes run
-one commit's bytes. The checkout must be clean and on `main`.
-
-```bash
-C=$(git rev-parse HEAD)
-tools/dsv41-hip/deploy_rank0.sh --native zig-out/native-hip --bin-commit $C --ds-kit ~/models/tf-port/inputs-tp2-c178a012/kit
-tools/dsv41-hip/deploy_rank0.sh --host local --native zig-out/native-hip --bin-commit $C --ds-kit ~/models/tf-port/inputs-tp2-c178a012/kit
-```
-
-Now check node0's copy of the inputs. The check needs `tf-dsv41-check`, which is in node1's build:
-
-```bash
-ssh node0 mkdir -p tfp/bin && scp zig-out/bin/tf-dsv41-check node0:tfp/bin/
-ssh node0 "TFP_BIN=\$HOME/tfp/bin ~/tfp/deploy/current/tools/dsv41-hip/verify_inputs.sh ~/models/tf-port/inputs-tp2-c178a012 0 \
-    ~/models/tf-port/libertai-2.9bpw ~/models/tf-port/ds1017-1bae0e10 $H"
-```
-
-Each check writes a report beside the bundle (`inputs-tp2-c178a012.verify-rank<R>-<host>.json`). A rank starts only
-if its box's report passed.
+Follow [DEEPSEEK-1214.md](DEEPSEEK-1214.md) step-by-step to:
+1. Download and verify `AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`.
+2. Convert `model.fitq` into TP2 `rank0`/`rank1` caches and `engram_fitq.json` with `tools/dsv41-hip/prepare_fitq_inputs.cpp`.
+3. Generate `dsv41_token_map.json` (`tools/dsv41-zig/inputs/make_token_map.py`) and 524K/1M RoPE tables (`tools/dsv41-zig/kit/make_rope.py`).
+4. Extract Vision weights (`tools/dsv41-hip/extract_fitq_vision.py`) if using `MODALITIES=text_image`.
+5. Sync `rank0` to `node0` and deploy both nodes with `tools/dsv41-hip/deploy_rank0.sh`.
 
 ### Serve
 
-[BUILD_AND_RUN.md §5](../tools/dsv41-hip/BUILD_AND_RUN.md#5-serve). Make your configuration from the shipped
-`serve.conf`, set your bundle's hash in it, and put the same file on both boxes:
+Start, stop, or inspect the 2-node cluster with `tools/dsv41-hip/llm.sh` (or `first_light.sh up` / `down` directly):
 
 ```bash
-mkdir -p ~/tfp/run/conf
-install -m 644 ~/tfp/deploy/current/tools/dsv41-hip/serve.conf ~/tfp/run/conf/my.conf
-sed -i "s/^BUNDLE_SHA256=[0-9a-f]*/BUNDLE_SHA256=$H/" ~/tfp/run/conf/my.conf
-ssh node0 mkdir -p tfp/run/conf && scp ~/tfp/run/conf/my.conf node0:tfp/run/conf/my.conf
-
-cd ~/tfp/deploy/current/tools/dsv41-hip
-TF_SERVE_CONF=$HOME/tfp/run/conf/my.conf ./first_light.sh up
+# Interactive menu or direct mode launch
+tools/dsv41-hip/llm.sh start unbound   # or: start stock
+tools/dsv41-hip/llm.sh status
+tools/dsv41-hip/llm.sh test
 ```
 
-`up` does the following, and takes everything down again if any step fails:
-- checks that both ranks use the same deployment, kit and configuration;
-- takes each box's GPU lock;
-- starts rank 1, then rank 0;
-- waits until the weights load and `/health` answers;
-- sends a probe question. The run is ready only when the reply contains "Paris".
-
-With `BENCH=1`, the shipped setting, `up` then times three requests and prints their speed: a code prompt, a prose
-prompt and a 1,818-token prompt. On our Ryzen AI Halo pair, the code prompt writes about 74.5 tok/s with drafting on
-([Settings that matter](../tools/dsv41-hip/BUILD_AND_RUN.md#settings-that-matter)).
-
-The server listens on node0 at `127.0.0.1:18080` and speaks the OpenAI chat API. Your first request, on node0 (or
-from node1 inside `ssh node0 '...'`):
-
-```bash
-curl -s http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application/json' -d '{"model": "dsv41",
-  "messages": [{"role": "user", "content": "What is the capital of France?"}], "max_tokens": 64, "temperature": 0}'
-```
-
-A good reply is a JSON chat completion whose `choices[0].message.content` names Paris. To reach the server from
-another machine, forward the port: `ssh -L 18080:127.0.0.1:18080 node0`. For agents and tool calls, see
-[AGENTS.md](AGENTS.md).
-
-`./first_light.sh status` shows both ranks and each box's GPU lock. `./first_light.sh down` stops them and releases
-the GPU locks; run it with the same `TF_SERVE_CONF` as `up`. A rank that dies without a `down` (the kernel's OOM
-killer, a crash) lets its box's lock go by itself, and the next `up` takes down whatever that run left (a rank 1 still
-waiting, a lock) before it starts: no `pkill` needed.
-
-### Longer context
-
-The inputs above hold RoPE tables for 65,536 positions, and `CONTEXT` can be at most the tables' rows minus 49. For a
-longer window, prepare the inputs again with more rows: `prepare_inputs.sh` takes the row count as a fourth argument.
-This repository keeps the tables' reference hashes for 65,536, 131,072, 262,144, 524,288, 1,048,576 and 1,114,112 rows,
-so with one of those `verify_inputs.sh` needs nothing extra. For a 1M-token window:
-
-```bash
-R=1048576   # CONTEXT up to R - 49 = 1,048,527
-tools/dsv41-hip/prepare_inputs.sh ~/models/tf-port/libertai-2.9bpw ~/models/tf-port/ds1017-1bae0e10 \
-    ~/models/tf-port/inputs-tp2-1m $R
-H=$(sha256sum ~/models/tf-port/inputs-tp2-1m/inputs_manifest.json | cut -d' ' -f1); echo $H
-rsync -a --exclude rank1/ ~/models/tf-port/inputs-tp2-1m node0:models/tf-port/
-tools/dsv41-hip/verify_inputs.sh ~/models/tf-port/inputs-tp2-1m 1 \
-    ~/models/tf-port/libertai-2.9bpw ~/models/tf-port/ds1017-1bae0e10 $H $((R - 49))
-```
-
-This is a full second prepare (about as long as the first), into a new directory, and `$H` is new. Then:
-- deploy with `--ds-kit ~/models/tf-port/inputs-tp2-1m/kit`: the deployment carries the tables the engine reads;
-- check node0's copy as in [Deploy](#deploy), with the new directory, `$H` and the same last argument, `$((R - 49))`;
-- in your configuration, set `BUNDLE` to the new directory, `BUNDLE_SHA256=$H` and `CONTEXT` (at most `R - 49`).
-
-For any other row count up to 1,114,112, `prepare_inputs.sh` writes the reference beside the bundle
-(`inputs-tp2-1m.rope-reference.json`) and `verify_inputs.sh` finds it there: copy that file to node0 too, beside its
-bundle. A full 1M window read cold takes about 16 minutes ([RESULTS.md](RESULTS.md)).
+The backend listens on `node0` at `127.0.0.1:18080` and can be exposed safely on your LAN with API-Key authentication via `tools/dsv41-hip/strixfold_https_proxy.py` (HTTP `:8080` + TLS 1.3 HTTPS `:8443`). For coding agents (`pi agent`, OpenCode) and recommended sampling (`TEMPERATURE=0.6`, `TOP_K_MAX=56`, `SEED_RANDOM=1`, `DRAFT_TEMPERATURE=1.0`, `MAX_TOKENS=65536`), see [DEEPSEEK-1214.md](DEEPSEEK-1214.md#6-recommended-production-serveconf-settings-524k--1m-pool--4-streams--agents) and [AGENTS.md](AGENTS.md).
 
 ### Benchmark
 

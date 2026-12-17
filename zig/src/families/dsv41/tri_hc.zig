@@ -56,8 +56,7 @@ pub const Posted = struct { gathered: u64, world: usize, h_out: u64 };
 pub const Sink = struct { s: gpu.Stream, fork: gpu.Event, cnt: u64 = 0 };
 
 /// TF_HC_FUSE=1 (read by Round.init, every rank alike; default off): on hc_dots' path the finish's collapse + RMSNorm, the
-/// mixes of the stored streams and the Sinkhorn as one launch, _hc_fused (tools/dsv41-hip/exl3/kdec/hc_fuse.py: their
-/// own code, the same bits), on this stream; nothing goes to the side stream.
+/// mixes of the stored streams and the Sinkhorn as one launch (_hc_fused), on this stream; nothing goes to the side stream.
 pub var fuse = false;
 
 /// TF_DS_HC_INLINE=1 (set by Model.open before its plan text): round mixes take hcPre2 without sink, 2 launches a site.

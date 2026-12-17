@@ -13,7 +13,7 @@ pub const Isa = struct {
     sdot4: bool,
     sdot8: bool,
     matrix: Matrix,
-    /// v_wmma_f32_16x16x16_f16 (FP16 inputs, FP32 accumulate): what EXL3's reconstructed FP16 tiles need.
+    /// v_wmma_f32_16x16x16_f16 (FP16 inputs, FP32 accumulate).
     wmma_f16: bool,
     /// v_wmma_f32_16x16x16_bf16.
     wmma_bf16: bool,
