@@ -305,7 +305,8 @@ build_profile_conf() {
       sed -i \
         -e 's|^CONTEXT=.*|CONTEXT=524288|' \
         -e 's|^POOL=.*|POOL=1048576|' \
-        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=16384|' \
+        -e 's|^MAX_IMAGES=.*|MAX_IMAGES=128|' \
+        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=65536|' \
         -e 's|^PROMPT_CACHE_GIB=.*|PROMPT_CACHE_GIB=0.5|' \
         -e 's|^MEMORY_LIMIT_GB=.*|MEMORY_LIMIT_GB=111|' \
         -e 's|^MEMORY_RESERVE_GIB=.*|MEMORY_RESERVE_GIB=8|' \
@@ -316,7 +317,8 @@ build_profile_conf() {
       sed -i \
         -e 's|^CONTEXT=.*|CONTEXT=1046528|' \
         -e 's|^POOL=.*|POOL=2097152|' \
-        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=32768|' \
+        -e 's|^MAX_IMAGES=.*|MAX_IMAGES=128|' \
+        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=65536|' \
         -e 's|^PROMPT_CACHE_GIB=.*|PROMPT_CACHE_GIB=0.5|' \
         -e 's|^MEMORY_LIMIT_GB=.*|MEMORY_LIMIT_GB=113|' \
         -e 's|^MEMORY_RESERVE_GIB=.*|MEMORY_RESERVE_GIB=6|' \
@@ -327,7 +329,8 @@ build_profile_conf() {
       sed -i \
         -e 's|^CONTEXT=.*|CONTEXT=524288|' \
         -e 's|^POOL=.*|POOL=2097152|' \
-        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=32768|' \
+        -e 's|^MAX_IMAGES=.*|MAX_IMAGES=128|' \
+        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=65536|' \
         -e 's|^PROMPT_CACHE_GIB=.*|PROMPT_CACHE_GIB=1.0|' \
         -e 's|^MEMORY_LIMIT_GB=.*|MEMORY_LIMIT_GB=113|' \
         -e 's|^MEMORY_RESERVE_GIB=.*|MEMORY_RESERVE_GIB=6|' \
@@ -435,19 +438,19 @@ cmd_start() {
     case "$profile" in
       524k)
         conf="$base_conf"
-        desc="${v_label} · 524K 기본 (524K / 1M 풀 / 4동시성 / 이미지 16K(~16장) / 캐시 0.5G)"
+        desc="${v_label} · 524K 기본 (524K / 1M 풀 / 4동시성 / 이미지 128장·64K / 캐시 0.5G)"
         pi_ctx=524288
         ;;
       1m)
         conf="${CONF_DIR}/fitq1214-dspark-1m-2mcache-vision${suffix}.conf"
         build_profile_conf "$base_conf" "1m" "$conf"
-        desc="${v_label} · 1M 풀스펙 (1M / 2M 풀 / 4동시성 / 이미지 32K(~32장) / 캐시 0.5G)"
+        desc="${v_label} · 1M 풀스펙 (1M / 2M 풀 / 4동시성 / 이미지 128장·64K / 캐시 0.5G)"
         pi_ctx=1046528
         ;;
       wide)
         conf="${CONF_DIR}/fitq1214-dspark-wide-2mcache-vision${suffix}.conf"
         build_profile_conf "$base_conf" "wide" "$conf"
-        desc="${v_label} · 넓게 4세션 (524K / 2M 풀 / 3~4명 최적화 / 이미지 32K(~32장) / 캐시 1.0G)"
+        desc="${v_label} · 넓게 4세션 (524K / 2M 풀 / 3~4명 최적화 / 이미지 128장·64K / 캐시 1.0G)"
         pi_ctx=524288
         ;;
     esac
@@ -624,9 +627,9 @@ interactive_menu() {
   echo "============================================================"
   echo "  StrixFold DeepSeek-V4.1-Flash-1214 제어 메뉴"
   echo "============================================================"
-  echo "  1) 시작 - 비검열 524K 기본  (524K / 1M 풀 / 이미지 16K) [기본]"
-  echo "  2) 시작 - 비검열 1M 풀스펙  (1M   / 2M 풀 / 이미지 32K)"
-  echo "  3) 시작 - 비검열 넓게(4세션) (524K / 2M 풀 / 이미지 32K / 캐시 1G)"
+  echo "  1) 시작 - 비검열 524K 기본  (524K / 1M 풀 / 이미지 128장·64K) [기본]"
+  echo "  2) 시작 - 비검열 1M 풀스펙  (1M   / 2M 풀 / 이미지 128장·64K)"
+  echo "  3) 시작 - 비검열 넓게(4세션) (524K / 2M 풀 / 이미지 128장·64K / 캐시 1G)"
   echo "  4) 시작 - 원본 Stock        (프로필 선택: 524k / 1m / wide)"
   echo "  5) 시작 - 빠른 테스트       (Unbound v2, 16K 텍스트 전용)"
   echo "  6) 상태 확인 (USB4 · 메모리 · GPU · HTTPS)"
