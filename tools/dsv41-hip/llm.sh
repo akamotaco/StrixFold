@@ -2,15 +2,16 @@
 # llm.sh — 초보자용 StrixFold 2노드 DeepSeek-V4.1-Flash-1214 클러스터 원클릭 제어 스크립트
 #
 # 사용법:
-#   ~/llm.sh                                         (대화형 제어판 — searxng.sh 스타일)
-#   ~/llm.sh start [524k|1m|wide|16k] [--unbound]    (프로필 + 선택적 --unbound 옵션; 기본 원본 Stock)
-#   ~/llm.sh start [stock|unbound] [524k|1m|wide|16k] (기존 순서도 호환)
-#   ~/llm.sh stop                                    (안전 종료)
-#   ~/llm.sh status                                  (USB4 · 메모리 · GPU · HTTPS 상태 확인)
-#   ~/llm.sh test                                    (HTTPS + API Key + 실시간 스트리밍 응답 테스트)
-#   ~/llm.sh info                                    (접속 URL, API Key, CA 인증서, pi models.json 안내)
-#   ~/llm.sh ip [wired|lan|<IP>|status]              (node0 IP / 유선 Standalone 전환)
-#   ~/llm.sh poweroff | reboot [-y]                  (양쪽 노드 동시 안전 종료 / 재부팅)
+#   ~/llm.sh                                                        (대화형 제어판 — searxng.sh 스타일)
+#   ~/llm.sh start [524k|1m|wide|16k] [--unbound] [--thermal=MODE]  (프로필 + 선택적 --unbound / --thermal)
+#   ~/llm.sh start [stock|unbound] [524k|1m|wide|16k]               (기존 순서도 호환)
+#   ~/llm.sh stop                                                   (안전 종료)
+#   ~/llm.sh status                                                 (USB4 · 메모리 · GPU · HTTPS · 전력/팬 상태)
+#   ~/llm.sh test                                                   (HTTPS + API Key + 실시간 스트리밍 응답 테스트)
+#   ~/llm.sh info                                                   (접속 URL, API Key, CA 인증서, pi models.json 안내)
+#   ~/llm.sh ip [wired|lan|<IP>|status]                             (node0 IP / 유선 Standalone 전환)
+#   ~/llm.sh thermal [off|boost-140w|summer-120w|summer-140w|status](GTR9 Pro 전용 전력/팬 동적 제어)
+#   ~/llm.sh poweroff | reboot [-y]                                 (양쪽 노드 동시 안전 종료 / 재부팅)
 set -euo pipefail
 
 NODE0_SSH="node0-lan"
@@ -19,6 +20,7 @@ NODE0_IP_FILE="${STATE_DIR}/node0_ip"
 SCRIPT_REAL_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SET_NODE0_IP_SCRIPT="${SCRIPT_REAL_DIR}/set_node0_ip.sh"
 CLUSTER_POWER_SCRIPT="${SCRIPT_REAL_DIR}/cluster_power.sh"
+THERMAL_CTL_SCRIPT="${SCRIPT_REAL_DIR}/../thermal/thermal_ctl.sh"
 HTTP_PORT="8080"
 HTTPS_PORT="8443"
 
@@ -286,6 +288,12 @@ cmd_status() {
   awk '/^MemAvailable:/ {a=$2} /^CmaFree:/ {c=$2} END {printf "  node1: 실가용 %6.2f GiB (CmaFree %.2f GiB)\n", (a-c)/1048576, c/1048576}' /proc/meminfo
   cat /sys/class/drm/card*/device/mem_info_gtt_used 2>/dev/null | awk '{printf "  node1 GTT: %6.2f GiB\n", $1/1073741824}'
   ssh "$NODE0_SSH" "awk '/^MemAvailable:/ {a=\$2} /^CmaFree:/ {c=\$2} END {printf \"  node0: 실가용 %6.2f GiB (CmaFree %.2f GiB)\\n\", (a-c)/1048576, c/1048576}' /proc/meminfo; cat /sys/class/drm/card*/device/mem_info_gtt_used 2>/dev/null | awk '{printf \"  node0 GTT: %6.2f GiB\\n\", \$1/1073741824}'"
+  echo "[5] 전력/팬 동적 제어 (Beelink GTR9 Pro 전용):"
+  if [ -x "$THERMAL_CTL_SCRIPT" ]; then
+    echo "  상태: $("$THERMAL_CTL_SCRIPT" brief 2>/dev/null || echo '확인 불가')"
+  else
+    echo "  미설치"
+  fi
   echo "============================================================"
 }
 
@@ -394,6 +402,7 @@ PY
 cmd_start() {
   local variant="stock"
   local profile="524k"
+  local thermal_mode="off"
   local conf=""
   local base_conf=""
   local model_id=""
@@ -401,7 +410,7 @@ cmd_start() {
   local pi_ctx=524288
   local arg
 
-  # 유연한 인자 파싱: 프로필(524k|1m|wide|16k)과 옵션(--unbound|--stock|unbound|stock) 순서 무관
+  # 유연한 인자 파싱: 프로필(524k|1m|wide|16k), 가중치(--unbound|--stock), 열제어(--thermal=...) 순서 무관
   for arg in "$@"; do
     case "$arg" in
       --unbound|unbound|u)          variant="unbound" ;;
@@ -412,13 +421,30 @@ cmd_start() {
       16k|fast)                     profile="16k" ;;
       unbound-16k)                  variant="unbound"; profile="16k" ;;
       stock-16k)                    variant="stock"; profile="16k" ;;
+      --thermal=*)                  thermal_mode="${arg#--thermal=}" ;;
+      --thermal|--thermal-on|--boost-140w) thermal_mode="boost-140w" ;;
+      --thermal-off|--quiet)        thermal_mode="off" ;;
+      --summer|--summer-120w)       thermal_mode="summer-120w" ;;
+      --summer-140w|--summer-boost) thermal_mode="summer-140w" ;;
       "") ;;
       *)
-        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock])"
+        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w])"
         return 2
         ;;
     esac
   done
+
+  # 열 제어 모드 정규화 및 사전 검증 (ON 시 Beelink GTR9 Pro 전용 필터링 강제)
+  case "$thermal_mode" in
+    off|quiet|120w|default|stock|disable|disabled|0) thermal_mode="off" ;;
+    on|boost|boost-140w|140w|perf|performance|1)     thermal_mode="boost-140w" ;;
+    summer|summer-120w|cool|2)                       thermal_mode="summer-120w" ;;
+    summer-140w|summer-boost|max|3)                  thermal_mode="summer-140w" ;;
+    *)
+      err "알 수 없는 --thermal 모드: '${thermal_mode}' (사용 가능: off | boost-140w | summer-120w | summer-140w)"
+      return 2
+      ;;
+  esac
 
   local v_label suffix
   if [ "$variant" = "unbound" ]; then
@@ -464,7 +490,17 @@ cmd_start() {
   [ -x "$FIRST_LIGHT" ] || { err "first_light.sh가 없습니다: $FIRST_LIGHT"; return 1; }
 
   info "시작 모드: ${desc}"
+  info "전력/팬 제어: $([ "$thermal_mode" = "off" ] && echo "OFF (기본 정숙 120W)" || echo "ON (${thermal_mode} — GTR9 Pro 전용)")"
   wait_node0 || return 1
+
+  # 0. 동적 전력/팬 제어 ON 요청 시 Beelink GTR9 Pro 하드웨어 필터링 + 데몬 준비 사전 검증
+  if [ "$thermal_mode" != "off" ]; then
+    if [ ! -x "$THERMAL_CTL_SCRIPT" ]; then
+      err "thermal_ctl.sh가 없습니다: $THERMAL_CTL_SCRIPT"
+      return 1
+    fi
+    "$THERMAL_CTL_SCRIPT" preflight || return 1
+  fi
 
   if check_running; then
     warn "이미 클러스터가 실행 중입니다!"
@@ -532,7 +568,16 @@ cmd_start() {
   ensure_https_proxy
   ok "node0 HTTPS 프록시 대기 완료 (${HTTPS_BASE})"
 
-  # 5. 2노드 클러스터 기동 (~90~110초 소요)
+  # 5. 동적 전력/팬 제어 적용 (OFF: 설치된 경우 정숙 복원 / ON: GTR9 Pro 검증 후 활성화)
+  if [ -x "$THERMAL_CTL_SCRIPT" ]; then
+    if [ "$thermal_mode" = "off" ]; then
+      "$THERMAL_CTL_SCRIPT" off --if-installed
+    else
+      "$THERMAL_CTL_SCRIPT" set "$thermal_mode" || return 1
+    fi
+  fi
+
+  # 6. 2노드 클러스터 기동 (~90~110초 소요)
   info "2노드 클러스터 기동 중... (가중치 로딩 약 90~110초 소요, 잠시만 기다려 주세요)"
   sync_pi_models_context "$pi_ctx"
   echo "$conf" > "$ACTIVE_FILE"
@@ -561,7 +606,10 @@ cmd_stop() {
   info "클러스터 안전 종료 중..."
   TF_SERVE_CONF="$conf" "$FIRST_LIGHT" down || true
   rm -f "$ACTIVE_FILE"
-  ok "클러스터 종료 완료 (HTTPS 프록시는 대기 상태로 유지)"
+  if [ -x "$THERMAL_CTL_SCRIPT" ]; then
+    "$THERMAL_CTL_SCRIPT" off --if-installed || true
+  fi
+  ok "클러스터 종료 완료 (HTTPS 프록시는 대기 상태로 유지, 전력/팬 기본 정숙 복원)"
   cmd_status
 }
 
@@ -656,6 +704,9 @@ menu_status_summary() {
   echo -e "  현재 상태 : ${run_str}"
   echo -e "  node0 IP  : ${NODE0_LAN_IP} (SSH: ${NODE0_SSH})"
   echo -e "  USB4 링크 : ${tr_mode^^} | 40G 링크 ${loc_ok40}/2 | ${iommu_str}"
+  if [ -x "$THERMAL_CTL_SCRIPT" ]; then
+    echo -e "  전력/팬   : $("$THERMAL_CTL_SCRIPT" brief 2>/dev/null || echo '확인 불가')"
+  fi
   if [ "$loc_ok40" -lt 2 ]; then
     warn "USB4 링크가 정상 40G + 40G (80 Gbps) 상태가 아닙니다! (케이블 불량/접촉 이슈 또는 HW 점검 필요)"
   fi
@@ -681,16 +732,42 @@ menu_start_profile() {
     *) warn "잘못된 선택입니다: $vchoice"; return 0 ;;
   esac
 
+  echo ""
+  echo "  전력/팬 동적 제어 선택 (Beelink GTR9 Pro 전용 — 타 보드 선택 시 오류):"
+  echo "    1) OFF — 기본 정숙 (120W + BIOS 자동 팬)                     [기본]"
+  echo "    2) ON  — 140W 프리필 부스트 (유휴 정숙 ↔ 부하 시 140W + 능동 팬)"
+  echo "    3) ON  — 여름 냉각 120W    (유휴 정숙 ↔ 부하/고온 시 120W + 강력 팬)"
+  echo "    4) ON  — 여름 + 140W 부스트 (유휴 정숙 ↔ 부하 시 140W + 강력 팬)"
+  echo "    0) 취소 (메뉴로 돌아가기)"
+  local tchoice tmode
+  read -r -p "  전력/팬 선택 [1-4, 기본 1(OFF)]: " tchoice || return 0
+  tchoice="${tchoice:-1}"
+  case "$tchoice" in
+    1|off|quiet)         tmode="off" ;;
+    2|on|boost)          tmode="boost-140w" ;;
+    3|summer)            tmode="summer-120w" ;;
+    4|summer-boost|max)  tmode="summer-140w" ;;
+    0|q|c)               return 0 ;;
+    *) warn "잘못된 선택입니다: $tchoice"; return 0 ;;
+  esac
+
+  if [ "$tmode" != "off" ]; then
+    if [ ! -x "$THERMAL_CTL_SCRIPT" ] || ! "$THERMAL_CTL_SCRIPT" preflight; then
+      err "전력/팬 동적 제어(${tmode})를 활성화할 수 없습니다 (Beelink GTR9 Pro 전용 · 데몬 설치 필요)."
+      return 0
+    fi
+  fi
+
   if check_running; then
     local yn
-    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof})으로 전환할까요? [y/N]: " yn || return 0
+    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof}/thermal=${tmode})으로 전환할까요? [y/N]: " yn || return 0
     case "$yn" in
       y|Y|yes|YES) cmd_stop || return 0 ;;
       *) info "전환을 취소했습니다."; return 0 ;;
     esac
   fi
 
-  cmd_start "$prof" "--${variant}" || true
+  cmd_start "$prof" "--${variant}" "--thermal=${tmode}" || true
 }
 
 interactive_menu() {
@@ -709,10 +786,11 @@ interactive_menu() {
     echo "  7) 접속 정보 & pi agent 설정 보기                     (info)"
     echo "  8) 안전 종료 (LLM 서버만 중지)                         (stop)"
     echo "  9) node0 IP / Standalone 전환 (유선 10.42.0.1 ↔ LAN) (ip)"
-    echo " 10) 양쪽 노드 동시 종료 / 재부팅 (장비 전원)            (poweroff/reboot)"
+    echo " 10) 전력/팬 동적 제어 (GTR9 Pro 전용: off/140W/여름)   (thermal)"
+    echo " 11) 양쪽 노드 동시 종료 / 재부팅 (장비 전원)            (poweroff/reboot)"
     echo "  0) 나가기"
     echo "============================================================"
-    read -r -p "번호를 선택하세요 [0-10]: " choice || exit 0
+    read -r -p "번호를 선택하세요 [0-11]: " choice || exit 0
     case "${choice:-}" in
       1) menu_start_profile 524k ;;
       2) menu_start_profile 1m ;;
@@ -723,9 +801,10 @@ interactive_menu() {
       7) cmd_info || true ;;
       8) cmd_stop || true ;;
       9) "$SET_NODE0_IP_SCRIPT" || true; refresh_node0_urls ;;
-      10) "$CLUSTER_POWER_SCRIPT" || true ;;
+      10) "$THERMAL_CTL_SCRIPT" || true ;;
+      11) "$CLUSTER_POWER_SCRIPT" || true ;;
       0) exit 0 ;;
-      *) warn "0~10 중에서 선택해 주세요." ;;
+      *) warn "0~11 중에서 선택해 주세요." ;;
     esac
   done
 }
@@ -738,10 +817,11 @@ case "${1:-menu}" in
   test)    cmd_test ;;
   info)    cmd_info ;;
   ip)      shift; exec "$SET_NODE0_IP_SCRIPT" "$@" ;;
+  thermal) shift; exec "$THERMAL_CTL_SCRIPT" "$@" ;;
   poweroff|off|shutdown) shift; exec "$CLUSTER_POWER_SCRIPT" off "$@" ;;
   reboot)  shift; exec "$CLUSTER_POWER_SCRIPT" reboot "$@" ;;
   *)
-    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] | stop | status | test | info | ip [wired|lan|<IP>|status] | poweroff | reboot]"
+    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] | stop | status | test | info | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | poweroff | reboot]"
     exit 2
     ;;
 esac

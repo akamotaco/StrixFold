@@ -2,7 +2,7 @@
 
 > **대상 모델**: `DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw` (`model.fitq`, 439.75 GiB, 48,660 레코드)
 > **하드웨어**: 2× Beelink GTR9 Pro (AMD Ryzen AI Max+ 395 / Strix Halo `gfx1151`, 각 128 GiB 통합 LPDDR5X 256 GB/s, 40 CU, 32 MB MALL, Dual USB4 40 Gbps + H2H 활성화)
-> **브랜치 / 최종 커밋**: `main` @ `51fedb52d732` (`origin/main` 푸시 완료, [StrixFold](../))
+> **브랜치 / 최종 커밋**: `main` @ `51fedb52d732` (`origin/main` 푸시 완료, [/home/ubuntu/ai/StrixFold](file:///home/ubuntu/ai/StrixFold))
 > **배포 경로 (양 노드 동일)**: `~/tfp/deploy/current -> 51fedb52d732` (kit `a5a0c45b6e56`, 173 objects / 289 kernels, `isa-lint` 0건, 네이티브 레지스터 스필 0건, `1M` YaRN `ds-kit` + `gate_bias_vl` + FITQ Vision 사이드카 + Engram `ScalePin`/`RowCache` 탑재)
 > **OS 메모리 상태**: 양 노드 `kho=off` 적용 완료 (`CmaFree 0 kB`, 유휴 `TrueNonCmaAvail ~120.8 GiB`, 풀스펙 기동 시 `node0 8.95 GiB` / `node1 9.84 GiB`), USB4 `systemd-networkd` 전담 분리 완료
 
@@ -34,7 +34,7 @@
   - 총 384개 라우티드 엑스퍼트를 `node0` (Rank 0: `0..191`, 192개) / `node1` (Rank 1: `192..383`, 192개)로 전문가 병렬(EP=2) 분할.
   - 입력 회전(`rot_in=1024`, WHT-1024 + 동적 A8 양자화) → EP 로컬 라우팅 → `t3` 3-bit 그룹드 Gate+Up + SwiGLU(clamp ±10) → 중간 회전(`rot_in=128`, WHT-128 + A8) → `t3` Down → 가중치 결합 → Dual USB4 All-Gather 합산.
 - **Dense Linear & Shared Expert (TP2, BF16)**:
-  - 오프라인 변환기([prepare_fitq_inputs.cpp](../tools/dsv41-hip/prepare_fitq_inputs.cpp))에서 FITQ 비-MoE 투영(`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`, `comp_wkv/wgate`, `idx_wq_b/wk`, `engram_wkv`, `shared.w1/w3/w2`, `head`)을 `UnrotateMatrix`로 역회전 후 TP2 샤딩하여 랭크 캐시(`104.003 GiB`/노드)로 사전 패키징.
+  - 오프라인 변환기([prepare_fitq_inputs.cpp](file:///home/ubuntu/ai/StrixFold/tools/dsv41-hip/prepare_fitq_inputs.cpp))에서 FITQ 비-MoE 투영(`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`, `comp_wkv/wgate`, `idx_wq_b/wk`, `engram_wkv`, `shared.w1/w3/w2`, `head`)을 `UnrotateMatrix`로 역회전 후 TP2 샤딩하여 랭크 캐시(`104.003 GiB`/노드)로 사전 패키징.
   - 통합 메모리(UMA) 환경에서 페이지 캐시 스래싱을 방지하기 위해 `weights.zig`에 64 MiB `O_DIRECT` 스트리밍 업로드 경로 적용.
 - **Engram 테이블 (`int8row` 온디맨드 AIO)**:
   - `node1`은 원본 `model.fitq` 파일 내 `int8row` 오프셋을 직접 읽어 추가 디스크 점유 **0 GiB** 유지 (`308 GiB` 여유).
@@ -53,10 +53,10 @@
 | `6bf67c0db` | `perf(dsv41-hip): K-staggered dense GEMVs, fused shared_swiglu/woa_bf16, and native gfx1151 WMMA BF16->FP32 GEMMs` |
 
 ### 주요 추가·수정 파일
-- **FITQ MoE HIP 커널 (10개, wave32, 스필 0)**: [fitq_moe.hip](../zig/kernels/hip/dsv41/fitq_moe.hip), [abi.h](../zig/kernels/hip/dsv41/abi.h)
-- **최적화 Dense BF16 GEMV / 융합 / 네이티브 WMMA 커널 (10개, 스필 0)**: [dense.hip](../zig/kernels/hip/dsv41/dense.hip), [registry.json](../zig/kernels/hip/dsv41/registry.json)
-- **오프라인 FITQ 랭크 캐시 빌더**: [prepare_fitq_inputs.cpp](../tools/dsv41-hip/prepare_fitq_inputs.cpp)
-- **Zig 추론 엔진 통합**: [fitq_experts.zig](../zig/src/families/dsv41/fitq_experts.zig), [dense.zig](../zig/src/families/dsv41/dense.zig), [hip_load.zig](../zig/src/families/dsv41/hip_load.zig), [hipblas.zig](../zig/src/families/dsv41/hipblas.zig), [weights.zig](../zig/src/families/dsv41/weights.zig), [engram_io.zig](../zig/src/families/dsv41/engram_io.zig), [engram.zig](../zig/src/families/dsv41/engram.zig), [prompt.zig](../zig/src/families/dsv41/prompt.zig), [round.zig](../zig/src/families/dsv41/round.zig), [model.zig](../zig/src/families/dsv41/model.zig), [config.zig](../zig/src/families/dsv41/config.zig), [serve_lib.sh](../tools/dsv41-hip/serve_lib.sh)
+- **FITQ MoE HIP 커널 (10개, wave32, 스필 0)**: [fitq_moe.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fitq_moe.hip), [abi.h](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/abi.h)
+- **최적화 Dense BF16 GEMV / 융합 / 네이티브 WMMA 커널 (10개, 스필 0)**: [dense.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/dense.hip), [registry.json](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/registry.json)
+- **오프라인 FITQ 랭크 캐시 빌더**: [prepare_fitq_inputs.cpp](file:///home/ubuntu/ai/StrixFold/tools/dsv41-hip/prepare_fitq_inputs.cpp)
+- **Zig 추론 엔진 통합**: [fitq_experts.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/fitq_experts.zig), [dense.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/dense.zig), [hip_load.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/hip_load.zig), [hipblas.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/hipblas.zig), [weights.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/weights.zig), [engram_io.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/engram_io.zig), [engram.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/engram.zig), [prompt.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/prompt.zig), [round.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/round.zig), [model.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/model.zig), [config.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/config.zig), [serve_lib.sh](file:///home/ubuntu/ai/StrixFold/tools/dsv41-hip/serve_lib.sh)
 
 ---
 
@@ -94,7 +94,7 @@
 #### 병목 A — 프리필 39.7% 점유: `rocBLAS` BF16→FP32 (`BSS`) 스칼라 폴백
 - **관측**: Baseline 1,818-tok 프리필(`2,372.3 ms` GPU busy)에서 `Cijk_Alik_Bljk_BSS_BH_MT64x32x8`가 **260회 호출, `978.52 ms` (평균 `3,763.5 µs`)**를 차지. 동일 입력을 BF16으로 출력하는 `BBS_MT128x128x32_MI16x16x16`은 평균 `389~507 µs`로 6배 이상 빨랐음.
 - **원인**: ROCm 10.1의 `rocBLAS` Tensile 라이브러리에 `gfx1151`용 `BSS` (BF16 in → FP32 out) WMMA 커널이 누락되어 스칼라 8-wide FMA로 폴백.
-- **해결**: [dense.hip](../zig/kernels/hip/dsv41/dense.hip)에 네이티브 `gfx1151` `WMMA_F32_16x16x16_BF16` GEMM 2종(`tf_ds_dense_gemm_wmma_128_f32` [144 VGPR, 20 KB LDS, 스필 0] + 소형 타일용 `tf_ds_dense_gemm_wmma_64_f32` [112 VGPR, 10 KB LDS, 스필 0]) 구현. 8-row L2/MALL 타일 스위즐, K-staggered 시작 오프셋, 레지스터 프리페치, 직접 FP32 `accumulate` 지원.
+- **해결**: [dense.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/dense.hip)에 네이티브 `gfx1151` `WMMA_F32_16x16x16_BF16` GEMM 2종(`tf_ds_dense_gemm_wmma_128_f32` [144 VGPR, 20 KB LDS, 스필 0] + 소형 타일용 `tf_ds_dense_gemm_wmma_64_f32` [112 VGPR, 10 KB LDS, 스필 0]) 구현. 8-row L2/MALL 타일 스위즐, K-staggered 시작 오프셋, 레지스터 프리페치, 직접 FP32 `accumulate` 지원.
 - **효과**: `Dense_WMMA_F32` 260회 합계 **`174.22 ms` (평균 `670.1 µs`, `5.62×` 가속)** → 1.8K 프리필 GPU 시간 `2,372.3 ms → 1,468.6 ms` (`-903.7 ms`), 7.9K 프리필 **`841.4 → 1,576.6 tok/s` (+87.4%)**.
 
 #### 병목 B — 디코드 67.4% 점유: `K=4096` (8 KB) 2의 거듭제곱 채널/캐시셋 충돌 + 높은 VGPR 점유율 저하
@@ -106,7 +106,7 @@
   1. **K-staggered packed-`uint4` GEMV (+ 128-elem `uint2` tail)**, `Pass=4` 저-VGPR 설계(`WCols=1` **43 VGPR**, `WCols=2` **64 VGPR**, 100% 행 불변성 유지). `K < 5120 || N < 1024`는 `WCols=1`, `K >= 5120 && N >= 1024`는 `WCols=2` 자동 분기.
   2. **4-그룹 `wo_a` 융합 (`tf_ds_dense_woa_bf16`, 43 VGPR)**: 레이어당 4회 → 1회 런치(토큰당 120런치 절감, `317.6 µs → 145.9 µs`, **`230 GB/s`**).
   3. **Shared Expert `w1+w3+SwiGLU` 융합 (`tf_ds_dense_shared_swiglu`, 70 VGPR)**: `w3` 타일 인덱스를 `+7` 오프셋으로 스태거링해 256 KB 채널 충돌 제거 + 중간 FP32 `sh_g`/`sh_u` 트래픽 제거 + 토큰당 80런치 절감(`141 µs → 106.4 µs`, **`222 GB/s`**).
-  4. **런타임 튜닝 (`HC_INLINE=1` + `L2_PREFETCH=1`)**: `HC_INLINE=1`로 mHC 사이드 런치 제거(토큰당 160런치 절감), [round.zig](../zig/src/families/dsv41/round.zig#L838-L841)의 `L2_PREFETCH`가 Dense Shared Expert 가중치까지 포함하도록 수정하여 Dual USB4 통신 대기 시간(`~4.8 ms/tok`) 동안 32 MB MALL에 다음 레이어 가중치를 비동기 프리페치.
+  4. **런타임 튜닝 (`HC_INLINE=1` + `L2_PREFETCH=1`)**: `HC_INLINE=1`로 mHC 사이드 런치 제거(토큰당 160런치 절감), [round.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/round.zig#L838-L841)의 `L2_PREFETCH`가 Dense Shared Expert 가중치까지 포함하도록 수정하여 Dual USB4 통신 대기 시간(`~4.8 ms/tok`) 동안 32 MB MALL에 다음 레이어 가중치를 비동기 프리페치.
 
 ### 5.2 `rocprofv3` 커널별 실측 비교 (rank 0, `node0`)
 
@@ -153,11 +153,11 @@
 
 - **디스크 여유 공간**: `node1` `311 GiB` 여유 (`66%` 사용), `node0` `1.5 TiB` 여유 (`18%` 사용).
 - **현재 서버 상태**: 모든 벤치마크 완료 후 안전하게 종료(`first_light.sh down`)되어 양 노드 GPU 락 해제 상태.
-- **최종 설정 파일 (양 노드 동기화 완료)**: `~/tfp/run/conf/fitq1214.conf` (`WORLD=2, DRAFTS=0, CONTEXT=16384, STREAMS=4, PARALLEL=4, GRAPHS=1, HC_INLINE=1, L2_PREFETCH=1, PREFILL_SPLIT=256, ENGRAM_AIO=1, SPAWN_UNIT=1`)
+- **최종 설정 파일 (양 노드 동기화 완료)**: [fitq1214.conf](file:///home/ubuntu/tfp/run/conf/fitq1214.conf) (`WORLD=2, DRAFTS=0, CONTEXT=16384, STREAMS=4, PARALLEL=4, GRAPHS=1, HC_INLINE=1, L2_PREFETCH=1, PREFILL_SPLIT=256, ENGRAM_AIO=1, SPAWN_UNIT=1`)
 
 ### 서버 시작 (`node1`에서 실행)
 ```bash
-cd ~/ai/StrixFold
+cd /home/ubuntu/ai/StrixFold
 TF_SERVE_CONF="$HOME/tfp/run/conf/fitq1214.conf" ./tools/dsv41-hip/first_light.sh up
 ```
 - 기동 소요 시간: 약 `95~100초` (자동 프로브 통과 후 `node0`의 `http://127.0.0.1:18080/v1/chat/completions`, 모델명 `dsv41-fitq`로 OpenAI 호환 API 제공).
@@ -193,16 +193,16 @@ TF_SERVE_CONF="$HOME/tfp/run/conf/fitq1214.conf" ./tools/dsv41-hip/first_light.s
 ## 9. Phase 2 구현·검증 및 2차 `rocprofv3` 병목 분석 (`3ea7085746a0`)
 
 ### 9.1 Phase 2 핵심 변경 내역
-1. **Pure `TP=2` FITQ `t3` Routed MoE** ([fitq_moe.hip](../zig/kernels/hip/dsv41/fitq_moe.hip), [fitq_experts.zig](../zig/src/families/dsv41/fitq_experts.zig)):
+1. **Pure `TP=2` FITQ `t3` Routed MoE** ([fitq_moe.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fitq_moe.hip), [fitq_experts.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/fitq_experts.zig)):
    - `tf_ds_fitq_rot_quant_mid_f32`의 중간 차원(`inter`) 하드코딩(`2304`)을 동적 `a.inter` (`1152` 1패스 / `2304` 2패스)로 일반화.
    - `tf_ds_fitq_decode_route` 및 `tf_ds_fitq_prefill_route` 블록 크기를 `256 → 512`로 확장해 `e_local = 384` (최대 512) 지원.
-   - [prepare_fitq_inputs.cpp](../tools/dsv41-hip/prepare_fitq_inputs.cpp)에서 384개 전체 엑스퍼트의 `gate_up` 행 절반(`inter_local=1152`)과 `down` 열 절반(`K=1152`)을 무손실 분할(`exp_lo=0, e_local=384, inter=1152`)하여 `R=1` straggler 불균형(`+31.25%`) 완전 제거.
-2. **네이티브 FITQ `t4` (`wq_b`, `wo_a`, `wo_b`) + `plain8` (`head.weight`) 커널 10종 신규 구현** ([fitq_linear.hip](../zig/kernels/hip/dsv41/fitq_linear.hip), [fitq_linear.zig](../zig/src/families/dsv41/fitq_linear.zig)):
+   - [prepare_fitq_inputs.cpp](file:///home/ubuntu/ai/StrixFold/tools/dsv41-hip/prepare_fitq_inputs.cpp)에서 384개 전체 엑스퍼트의 `gate_up` 행 절반(`inter_local=1152`)과 `down` 열 절반(`K=1152`)을 무손실 분할(`exp_lo=0, e_local=384, inter=1152`)하여 `R=1` straggler 불균형(`+31.25%`) 완전 제거.
+2. **네이티브 FITQ `t4` (`wq_b`, `wo_a`, `wo_b`) + `plain8` (`head.weight`) 커널 10종 신규 구현** ([fitq_linear.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fitq_linear.hip), [fitq_linear.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/fitq_linear.zig)):
    - 입력 회전+A8 양자화 3종(`rot_q_128`, `rot_q_256`, 다중그룹 `rot_q_1024`) + `head`용 무양자화 FP32 입력 회전(`rot_f32_1024`).
    - 디코드 `t4` GEMV 3종(`dec_t4_f32`, `dec_t4_bf16`, 4-그룹 융합 `woa_dec_t4_bf16`): `KSplit=4`, `Pass=4`, **K-staggered 타일 순회**(`tj_start = (blk*3)%nt_k`)로 `K=4096` `32 KB` 채널 충돌 제거, 100% 행 불변성, 스필 0.
    - 프리필 `t4` INT8-WMMA GEMM 2종(`pre_t4_f32`, `pre_t4_bf16`): `BM=64, BN=128, BK=128`, `v_wmma_i32_16x16x16_iu8_w32`, 8-row L2 스위즐 + K-stagger, 70 VGPR, 9.2 KB LDS, 스필 0.
    - 네이티브 `plain8` LM Head GEMV(`head_plain8`): 사전 `XOR 0x80` 부호화 `int8` × 정확한 FP32 `x_rot` (A8 양자화 오차 **0**, 실측 `NRMSE = 2.31e-7`, **`231.4 GB/s`** / `1.43 ms`).
-   - 엔진 통합: [weights.zig](../zig/src/families/dsv41/weights.zig), [rank_cache.zig](../zig/src/families/dsv41/rank_cache.zig), [hip_load.zig](../zig/src/families/dsv41/hip_load.zig), [model.zig](../zig/src/families/dsv41/model.zig), [prompt.zig](../zig/src/families/dsv41/prompt.zig), [round.zig](../zig/src/families/dsv41/round.zig), [registry.json](../zig/kernels/hip/dsv41/registry.json), [hip_dsv41.zig](../zig/build/hip_dsv41.zig).
+   - 엔진 통합: [weights.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/weights.zig), [rank_cache.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/rank_cache.zig), [hip_load.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/hip_load.zig), [model.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/model.zig), [prompt.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/prompt.zig), [round.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/round.zig), [registry.json](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/registry.json), [hip_dsv41.zig](file:///home/ubuntu/ai/StrixFold/zig/build/hip_dsv41.zig).
 3. **실제 `model.fitq` 가중치 기반 수치 검증 — 10/10 PASS**:
    - `t4 wo_b TP=2` (`R0+R1` vs full CPU ref): `M=1` `8.42e-3`, `M=7` `8.75e-3` (0-bit 행 불변성 통과), `M=64` `8.59e-3`.
    - `t4 wq_b` (`7.80e-3 ~ 8.17e-3`), `t4 wo_a` 4-그룹 융합 (`8.65e-3`), `plain8 head` (**`2.31e-7`**), `t3 MoE Pure TP=2` (`R0+R1` vs `inter=2304` CPU ref: `M=1/4/64` `1.40e-2 ~ 1.57e-2`).
@@ -267,18 +267,18 @@ TF_SERVE_CONF="$HOME/tfp/run/conf/fitq1214.conf" ./tools/dsv41-hip/first_light.s
 랭크 캐시 재빌드 및 수학적 양자화 손실 **0%** 조건에서 Phase 2 프로파일링 결과를 토대로 3가지 무손실 SW 최적화를 적용하고, 실측 커널 마이크로벤치마크(로테이팅 콜드 LPDDR5X 버퍼)와 2노드 실측 벤치마크로 검증했습니다.
 
 ### 10.1 구현 내역 (5개 파일 수정, `+54 / -21`줄)
-1. **`engram.wkv` `WCols=2` GEMV 분기 활성화** ([dense.zig](../zig/src/families/dsv41/dense.zig#L28-L30)):
+1. **`engram.wkv` `WCols=2` GEMV 분기 활성화** ([dense.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/dense.zig#L28-L30)):
    - `useW2(l)` 조건을 `(l.k >= 5120 and l.n >= 1024) or (l.k >= 2048 and l.n >= 8192)`로 확장해 `engram.wkv [25600, 3072]`만 정확히 `gemv_w2`로 분기 (`shared.w2 [5120, 1152]`는 `WCols=1`이 1.7× 유리하므로 유지).
    - 콜드 LPDDR5X 실측: `R=1` **`1,002.3 µs (156.9 GB/s) → 661.3 µs (237.9 GB/s, 1.52× 가속, -0.68 ms/tok)`**, `R=4` **`990.6 µs → 777.3 µs (1.27×, -0.43 ms/round)`**.
-2. **FITQ `t3` MoE `gateup_dec_ks4` 기본화** ([fitq_experts.zig](../zig/src/families/dsv41/fitq_experts.zig#L100-L108)):
+2. **FITQ `t3` MoE `gateup_dec_ks4` 기본화** ([fitq_experts.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/fitq_experts.zig#L100-L108)):
    - `TF_DS_FITQ_DEC_KS4` 기본값을 `true`로 전환(`=0`으로 비활성화 가능, 스필 0).
    - 콜드 LPDDR5X 실측(96개 로테이팅 엑스퍼트): `R=1` **`144.1 µs (184.2 GB/s) → 137.1 µs (193.7 GB/s, -0.28 ms/tok)`**, `R=4` **`516.8 µs → 496.7 µs (213.7 GB/s, -0.80 ms/round)`**.
    - *(기각된 실험안)* `block=256` 8-wave 변형(`179~198 µs`)과 gate/up `z=2` 분할 변형(`155.9 µs`)은 웨이브 지연 은닉 감소 및 입력 재로딩으로 `ks4`보다 느려 채택 제외. (`wq_b`는 전 40레이어 중앙값 `52.1~53.2 µs` / `200 GB/s`로 정상 확인, 1회성 38 ms 프로파일러 스파이크가 평균만 왜곡했던 것으로 판명.)
-3. **Dense `engramPeerLoad` 활성화** ([prompt.zig](../zig/src/families/dsv41/prompt.zig#L1701-L1769)):
+3. **Dense `engramPeerLoad` 활성화** ([prompt.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/prompt.zig#L1701-L1769)):
    - 기동 시 레이어 1·14의 상대 랭크 `engram.wkv` 열 절반(`12800 × 3072` BF16, 각 `75 MiB`, 총 `150 MiB`/랭크)을 `4 MiB` 청크(`tcp_proxy` 슬롯 이내, 듀얼 USB4 GPU-직결 전송, `tcp_host` 핀드 버퍼 팽창 `0 MiB`)로 1회 교환해 `e.engram_peer`에 보관.
    - 스플릿 프리필 Phase 0에서 `46.5 MB/chunk` FP32 프로젝션 대신 `5.58 MB/chunk` BF16 행만 교환(**Phase 0 USB4 트래픽 `-88%`**, `engramSum`에서 동일 가중치·동일 커널로 계산해 **비트 단위 100% 동일 결과**).
-   - *(버그 교정 기록)* 초기 `2 * @min(raw_wb, chunk_cap)` 식에서 Zig 컴파일러가 `@min` 결과를 `u23`으로 축소해 `2 * 0x400000`이 `0`으로 절삭(`and $0x7ffff8`)되는 문제를 디스어셈블리로 포착, `2 * chunk_cap`(`usize`, `0x800000`)으로 수정 및 [memory.zig](../zig/src/gpu/hip/memory.zig#L186-L194) 진단 로그 보강.
-4. **호스트 테스트 갱신** ([hip_load.zig](../zig/src/families/dsv41/hip_load.zig)): `engram.wkv [25600, 3072]` `gemv_w2` 및 `fitq_experts.decode` `gateup_dec_ks4` 패킹 검증 추가.
+   - *(버그 교정 기록)* 초기 `2 * @min(raw_wb, chunk_cap)` 식에서 Zig 컴파일러가 `@min` 결과를 `u23`으로 축소해 `2 * 0x400000`이 `0`으로 절삭(`and $0x7ffff8`)되는 문제를 디스어셈블리로 포착, `2 * chunk_cap`(`usize`, `0x800000`)으로 수정 및 [memory.zig](file:///home/ubuntu/ai/StrixFold/zig/src/gpu/hip/memory.zig#L186-L194) 진단 로그 보강.
+4. **호스트 테스트 갱신** ([hip_load.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/hip_load.zig)): `engram.wkv [25600, 3072]` `gemv_w2` 및 `fitq_experts.decode` `gateup_dec_ks4` 패킹 검증 추가.
 
 ### 10.2 2노드 클러스터 A/B 실측 및 무손실 검증 (`0bcbdfbcce95`, `HC_INLINE=1, L2_PREFETCH=1, PREFILL_SPLIT=256`)
 - **기동 확인**: 양 노드 로그 `dsv41: engramPeerLoad layer 1/14: dense peer half (12800x3072, 75 MiB)`, `host 0`, `cable1 40 / cable2 38`, GTT `103.49 GiB` (`+150 MiB`), 여유 RAM `15~16 GiB`.
@@ -298,7 +298,7 @@ TF_SERVE_CONF="$HOME/tfp/run/conf/fitq1214.conf" ./tools/dsv41-hip/first_light.s
 
 ## 11. FITQ 원안·의도 정합성 감사, EXL3 레거시 감사 및 0-bit 무손실 FP8 발견
 
-Phase 3 착수 전 `Morrowmake/fitq` 스펙(`~/ai/gufo_win/include/fitq_common/format.hpp`), `model.fitq` 실제 바이너리 헤더·페이로드, StrixFold 실행 코드 및 Phase 2 `rocprofv3` 트레이스를 전수 대조해 감사했습니다.
+Phase 3 착수 전 `Morrowmake/fitq` 스펙([format.hpp](file:///home/ubuntu/ai/gufo_win/include/fitq_common/format.hpp)), `model.fitq` 실제 바이너리 헤더·페이로드, StrixFold 실행 코드 및 Phase 2 `rocprofv3` 트레이스를 전수 대조해 감사했습니다.
 
 ### 11.1 FITQ 제작자 의도 vs 현재 구현 정합성
 - **완벽 일치**:
@@ -326,14 +326,14 @@ Phase 3 착수 전 `Morrowmake/fitq` 스펙(`~/ai/gufo_win/include/fitq_common/f
 ### 12.1 전수 무손실 증명 및 커널 튜닝
 1. **210개 보호 선형 텐서 전수 0-bit 증명**:
    - 대상 210개 `exact:F32` 텐서 전 원소(`2,139,095,040`개 = `7.96875 GiB` F32)에 대해 `PackFp8Ue8m0Block32Exact` 왕복 검증을 수행한 결과 **`exact_bit_mismatches = 0`, `value_mismatches = 0`, `max_abs_err = 0`**, 스케일 범위 `UE8M0 ∈ [107, 121]`(100% 정규 FP32 범위)을 확인.
-   - 오프라인 캐시 빌더([prepare_fitq_inputs.cpp](../tools/dsv41-hip/prepare_fitq_inputs.cpp))의 `ReadExactToFp8Ue8m0`에 원소 단위 비트 일치 어서션을 상시 내장해 `rank0`/`rank1` 양쪽 캐시(`99.3442 GiB`, `-1.15 GiB`)를 0 mismatch로 생성하고 USB4(`10.40.0.1`)로 `46 s`(`2.32 GB/s`) 만에 동기화 완료.
-2. **네이티브 `gfx1151` FP8 커널 설계 및 튜닝** ([fp8.hip](../zig/kernels/hip/dsv41/fp8.hip)):
+   - 오프라인 캐시 빌더([prepare_fitq_inputs.cpp](file:///home/ubuntu/ai/StrixFold/tools/dsv41-hip/prepare_fitq_inputs.cpp))의 `ReadExactToFp8Ue8m0`에 원소 단위 비트 일치 어서션을 상시 내장해 `rank0`/`rank1` 양쪽 캐시(`99.3442 GiB`, `-1.15 GiB`)를 0 mismatch로 생성하고 USB4(`10.40.0.1`)로 `46 s`(`2.32 GB/s`) 만에 동기화 완료.
+2. **네이티브 `gfx1151` FP8 커널 설계 및 튜닝** ([fp8.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fp8.hip)):
    - **GEMV (`tf_ds_fp8_gemv`, `tf_ds_fp8_gemv_bf16`)**: 분기 없는 Sterbenz 서브노멀 디코드(`(mag<<20 | 0x3C800000) - 0.015625f`) + `WCols=1` 8-wave + `R=1`/`R=2..4` 분기 최적화 + K-staggered 512-elem `uint4` 주 루프(`256`/`128` tail 포함), 100% 행 불변성 보장, **0 spill**.
      - 콜드 256 MB 풀 실측: `wq_a` `33.7 µs` (`200.6 GB/s`, 순수 메모리 천장 대비 **98%**), `wkv` `15.1 µs`, `sh_w2` `31.1 µs`, `engram.wkv` `362.7 µs` (`223.6 GB/s`, 천장 **104%**, Phase 2.5 대비 **1.82×**), `idx_wq_b` `27.0 µs`.
      - 실가중치(`model.fitq`) GPU 검증: FP64 CPU 레퍼런스 대비 **`NRMSE = 5.12e-8 ~ 6.64e-8`**(IEEE-754 FP32 머신 엡실론), `rows=1` vs `rows=6` **비트 단위 100% 행 불변**.
    - **융합 Shared Expert (`tf_ds_fp8_shared_swiglu`)**: `w1`+스태거드 `w3`+FP32 SwiGLU→BF16 단일 런치 (`58.8 µs`, `206.9 GB/s`, Phase 2.5 BF16 `116.3 µs` 대비 **1.98×**).
    - **프리필 WMMA (`tf_ds_fp8_gemm_wmma_{128,64}_{f32,bf16}`)**: `BK=32`를 UE8M0 블록 32에 1:1 정렬, `sc_norm`/`sc_sub` 기반 **무곱셈(zero-mul) E4M3→BF16 디코드** + `a_frag` 스트리밍으로 VGPR `162 → 138`(Occupancy `9 → 10`, **0 spill**) 최적화. `M=1024` 실측 `wq_a 27.5~33.3 TF`, `sh_w2 29.3~30.8 TF`, `engram 27.4~28.2 TF`(Phase 2.5 BF16 `dense.hip` 대비 `engram`/`sh_w2`가 더 빠름).
-3. **엔진 통합** ([weights.zig](../zig/src/families/dsv41/weights.zig), [dense.zig](../zig/src/families/dsv41/dense.zig), [hip_load.zig](../zig/src/families/dsv41/hip_load.zig), [prompt.zig](../zig/src/families/dsv41/prompt.zig), [round.zig](../zig/src/families/dsv41/round.zig), [model.zig](../zig/src/families/dsv41/model.zig)):
+3. **엔진 통합** ([weights.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/weights.zig), [dense.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/dense.zig), [hip_load.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/hip_load.zig), [prompt.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/prompt.zig), [round.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/round.zig), [model.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/model.zig)):
    - `weights.Linear`에 `fp8_scales: u64 = 0` 추가, `dense.zig`에서 `fp8_scales != 0` 자동 디스패치, `round.zig:linearBytes` 프리페치 크기 절반화, `prompt.zig:colHalf` 및 `engramPeerLoad` FP8 피어 반쪽 교환(`38 MiB × 2` = `76 MiB`/랭크, Phase 2.5 `150 MiB` 대비 절반).
    - 전체 호스트 테스트 + `lint`(0건) + `isa-lint`(148 함수 0건) + `verify` + GPU 테스트 스위트 3종(`smoke`, `abi`, `glue`) **전량 PASS**.
 
@@ -370,7 +370,7 @@ Phase 3 착수 전 `Morrowmake/fitq` 스펙(`~/ai/gufo_win/include/fitq_common/f
   - 구현 범위: `fp8.hip`에 Native FP8 Grouped MoE 2커널(`tf_ds_fp8_moe_gateup`, `tf_ds_fp8_moe_down`, `fitq_moe.hip`의 `decode_route`/`combine` 재사용) 추가 + `draft.zig`/`weights.zig`/`hip_load.zig`/`model.zig` 연동 + `prepare_fitq_inputs.cpp` 확장(`markov_head.head`·`confidence_head.proj` FP16 변환 주의).
   - 목표 성능: StrixFold `RESULTS.md` 기준(`31.97 → 56.55 tok/s`, 코딩 `76 tok/s`, 산문 `41 tok/s`) 수준 달성.
 - **2단계 (선택)**: Gufo `prompt_lookup.hpp` CPU n-gram 매칭 결합 + 어텐션 split(`E138`)/장문 indexer(`#1990`)/`fitq_moe` 프리필 미세 튜닝.
-- **3단계 (커널 7.2+ 업그레이드 시)**: `donnerkeule` USB4 RDMA 모듈을 StrixFold 기존 `TRANSPORT=rdma`([rdma_proxy.zig](../zig/src/families/dsv41/rdma_proxy.zig), 단일 RC QP `IBV_WR_RDMA_WRITE_WITH_IMM`)에 직결(USB4 지연 `~5 ms → ~1 ms/tok`, AR `31.3 → ~35~36 tok/s`, 프리필 `~2,000+ tok/s`).
+- **3단계 (커널 7.2+ 업그레이드 시)**: `donnerkeule` USB4 RDMA 모듈을 StrixFold 기존 `TRANSPORT=rdma`([rdma_proxy.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/rdma_proxy.zig), 단일 RC QP `IBV_WR_RDMA_WRITE_WITH_IMM`)에 직결(USB4 지연 `~5 ms → ~1 ms/tok`, AR `31.3 → ~35~36 tok/s`, 프리필 `~2,000+ tok/s`).
 
 ---
 
@@ -389,7 +389,7 @@ Phase 3 착수 전 `Morrowmake/fitq` 스펙(`~/ai/gufo_win/include/fitq_common/f
 
 ### 14.2 3가지 근본 원인
 1. **원인 ① — StrixFold 자체 메모리 안전 상한(`110 GiB`)을 임의로 해제 (`MEMORY_LIMIT_GB=116`, `MEMORY_RESERVE_GIB=4`)**:
-   - StrixFold 기본값([serve.conf](../tools/dsv41-hip/serve.conf#L161), [hip.zig](../zig/src/native/hip.zig#L8))은 128 GB Strix Halo(가용 RAM **`122 GiB`**, GTT 한도 `118.69 GiB`)에서 **`MEMORY_LIMIT_GB=110`**, **`MEMORY_RESERVE_GIB=10% (~12 GiB)`**입니다.
+   - StrixFold 기본값([serve.conf](file:///home/ubuntu/ai/StrixFold/tools/dsv41-hip/serve.conf#L161), [hip.zig](file:///home/ubuntu/ai/StrixFold/zig/src/native/hip.zig#L8))은 128 GB Strix Halo(가용 RAM **`122 GiB`**, GTT 한도 `118.69 GiB`)에서 **`MEMORY_LIMIT_GB=110`**, **`MEMORY_RESERVE_GIB=10% (~12 GiB)`**입니다.
    - 이를 `MEMORY_LIMIT_GB=116`, `MEMORY_RESERVE_GIB=4`로 임의 완화하는 바람에 엔진이 사전 거부(에러 종료)하지 못하고 커널 물리 메모리 바닥까지 할당해 버렸습니다.
    - 설상가상으로 `rank 1`(`tf-dsv41-lanes`)은 `tensorfold-native`(`hip.zig`)와 달리 `Arena` 증가 시점에 `TENSORFOLD_HIP_MEMORY_LIMIT_GB` 사전 게이트가 적용되지 않습니다.
 2. **원인 ② — 가용 RAM(`122 GiB`) 대비 실제 피크 메모리 과소평가**:
@@ -417,9 +417,9 @@ Phase 3 착수 전 `Morrowmake/fitq` 스펙(`~/ai/gufo_win/include/fitq_common/f
    - `Drafter.init` 버퍼를 `max_rows=80` 고정 대신 실제 `streams * dspark_block` (`4×5=20`)으로 축소 (**`-225 MiB`**).
    - `embed.weight`(`1.23 GiB`) 등 대형 `plain` 텐서도 `uploadLargeCache`(`O_DIRECT`)로 적재해 로딩 중 페이지캐시/호스트 RSS 피크 제거.
 4. **USB4 IP 유실 시 복구 절차 (`node1`)**:
-   - *(레거시 NM 환경)* `sudo nmcli con up usb4-a && sudo nmcli con up usb4-b`. *(권장)* `~/ai/scripts/migrate_usb4_to_networkd.sh`로 `systemd-networkd`로 분리한 뒤 `sudo networkctl reconfigure thunderbolt0 thunderbolt1` 사용.
+   - *(레거시 NM 환경)* `sudo nmcli con up usb4-a && sudo nmcli con up usb4-b`. *(권장)* [migrate_usb4_to_networkd.sh](file:///home/ubuntu/ai/scripts/migrate_usb4_to_networkd.sh)로 `systemd-networkd`로 분리한 뒤 `sudo networkctl reconfigure thunderbolt0 thunderbolt1` 사용.
 5. **[2026-12-17 추가 보강 — 20절 필수 참조] Linux 7.0 KHO(`13.3 GiB` 유령 CMA) 착시 금지**:
-   - Ubuntu `7.0.0-48-generic` 커널의 기본 KHO(`CmaFree ~13.3 GiB`)가 `MemAvailable`에 합산되어 `12~13 GiB` 허위 여유를 만든다. 모든 메모리 판정은 반드시 **`TrueNonCmaAvail = MemAvailable - CmaFree`** 기준으로 수행하며, `~/ai/scripts/apply_kho_off.sh`로 `kho=off`를 적용해 `CmaFree: 0 kB`를 확인하기 전에는 `gpu_active > 106.2 GiB` 구성(`524K` 등)을 절대 기동하지 않는다.
+   - Ubuntu `7.0.0-48-generic` 커널의 기본 KHO(`CmaFree ~13.3 GiB`)가 `MemAvailable`에 합산되어 `12~13 GiB` 허위 여유를 만든다. 모든 메모리 판정은 반드시 **`TrueNonCmaAvail = MemAvailable - CmaFree`** 기준으로 수행하며, [apply_kho_off.sh](file:///home/ubuntu/ai/scripts/apply_kho_off.sh)로 `kho=off`를 적용해 `CmaFree: 0 kB`를 확인하기 전에는 `gpu_active > 106.2 GiB` 구성(`524K` 등)을 절대 기동하지 않는다.
 
 ---
 
@@ -429,12 +429,12 @@ Phase 3 착수 전 `Morrowmake/fitq` 스펙(`~/ai/gufo_win/include/fitq_common/f
 
 ### 15.1 구현 및 메모리 안전성 설계 (`e420dce98` → `b10a33aec` → `c63a751d0`)
 1. **드래프터 Routed Experts 4-bit 대칭 블록-32(`Q4_0`) 양자화 + 네이티브 HIP 커널**:
-   - [prepare_fitq_inputs.cpp](../tools/dsv41-hip/prepare_fitq_inputs.cpp): `mtp.{0,1,2}.ffn.experts` (3×128개)를 `ReadExactToQ4Block32`(signed `[-7, +7]` 4-bit packed nibble + FP16 block-32 scale)로 변환하여 랭크당 **2.97 GiB 절감**(`106.33 GiB → 103.364 GiB`, 상한 `104 GiB` 충족). 어텐션/공유 전문가/`main_proj`는 0-bit 무손실 FP8 유지, `markov_head.head` 및 `confidence_head.proj`는 `FP16` 변환.
-   - [fp8.hip](../zig/kernels/hip/dsv41/fp8.hip): `tf_ds_fp8_moe_q4_gateup` (`119 VGPR`, 스필 0) / `tf_ds_fp8_moe_q4_down` (`65 VGPR`, 스필 0) 추가 — `R=1/5/20` 완전 행-불변(`bit_diffs=0`), FP64 레퍼런스 대비 `NRMSE=1.32e-6`, `isa-lint` 152개 함수 0건 위반.
+   - [prepare_fitq_inputs.cpp](file:///home/ubuntu/ai/StrixFold/tools/dsv41-hip/prepare_fitq_inputs.cpp): `mtp.{0,1,2}.ffn.experts` (3×128개)를 `ReadExactToQ4Block32`(signed `[-7, +7]` 4-bit packed nibble + FP16 block-32 scale)로 변환하여 랭크당 **2.97 GiB 절감**(`106.33 GiB → 103.364 GiB`, 상한 `104 GiB` 충족). 어텐션/공유 전문가/`main_proj`는 0-bit 무손실 FP8 유지, `markov_head.head` 및 `confidence_head.proj`는 `FP16` 변환.
+   - [fp8.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fp8.hip): `tf_ds_fp8_moe_q4_gateup` (`119 VGPR`, 스필 0) / `tf_ds_fp8_moe_q4_down` (`65 VGPR`, 스필 0) 추가 — `R=1/5/20` 완전 행-불변(`bit_diffs=0`), FP64 레퍼런스 대비 `NRMSE=1.32e-6`, `isa-lint` 152개 함수 0건 위반.
 2. **아레나·로딩 피크 최적화 및 `/proc/meminfo` 하드 OOM 가드**:
-   - [draft.zig](../zig/src/families/dsv41/draft.zig): `Drafter.initMax(e, a, sp, m.streams)`로 드래프터 아레나를 `max_rows=80` → `streams*5=20` 축소 (`-195 MiB`).
-   - [weights.zig](../zig/src/families/dsv41/weights.zig): `>= 32 MiB` 대형 `plain` 텐서(`embed.weight` 1.23 GiB, `markov_head` 63 MiB×2)를 `O_DIRECT` 64 MiB 청크로 스트리밍 적재해 호스트 페이지 캐시 피크 차단.
-   - [model.zig](../zig/src/families/dsv41/model.zig): 가중치 로드 직후(`MemAvailable < 6 GiB`) 및 DSpark 초기화 직전(`< 4 GiB`) 커널 OOM 전에 즉시 `OutOfDeviceMemory`로 안전 중단.
+   - [draft.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/draft.zig): `Drafter.initMax(e, a, sp, m.streams)`로 드래프터 아레나를 `max_rows=80` → `streams*5=20` 축소 (`-195 MiB`).
+   - [weights.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/weights.zig): `>= 32 MiB` 대형 `plain` 텐서(`embed.weight` 1.23 GiB, `markov_head` 63 MiB×2)를 `O_DIRECT` 64 MiB 청크로 스트리밍 적재해 호스트 페이지 캐시 피크 차단.
+   - [model.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/model.zig): 가중치 로드 직후(`MemAvailable < 6 GiB`) 및 DSpark 초기화 직전(`< 4 GiB`) 커널 OOM 전에 즉시 `OutOfDeviceMemory`로 안전 중단.
    - **실측 메모리 (`run 20261217T081918Z`)**: 양 노드 모두 가중치 `103.37 GiB`, 아레나 `used 2.43 / reserved 2.70 GiB`, 총 GTT **`106.07 GiB`** (`peak 106.08 GiB`), 전 벤치마크(4-스트림 동시 + 8.9K Needle 포함) 실행 내내 **`MemAvailable 12.8~13.0 GiB`** 안정 유지 (OOM 0건).
    - 참고: `node1`에서 실행 중인 `agy` 프로세스는 `495.6 MiB` (`0.3%`)에 불과하여 OOM과 무관함을 교차 검증(`node0`에 `agy`가 없었음에도 1차 OOM이 16초 먼저 발생)하고 그대로 `node1`에 유지.
 3. **Zig 0.16 `@min` 정수 범위 축소 버그 규명·수정 (`c63a751d0`)**:
@@ -474,14 +474,14 @@ Phase 3 착수 전 `Morrowmake/fitq` 스펙(`~/ai/gufo_win/include/fitq_common/f
 
 ### 16.2 동시 세션 (`STREAMS`/`POOL`) 및 컨텍스트 (`CONTEXT`) 한계
 - **압축 KV 비용**: DeepSeek-V4.1 압축 KV (`kv_sources=[2,8,14,20]`, 비율 2×3 + 비율 1×1)는 랭크당 **토큰당 `890 B`** (EXL3와 FITQ 100% 동일).
-- **`POOL` 미분리 주의**: [lanes.zig](../zig/src/families/dsv41/lanes.zig#L940-L942)에서 각 세션은 `alignUp(prompt + max_new + ROUND_ROWS + 2, 2048)` extent를 공유 `POOL`에서 선점. 현재 `POOL = CONTEXT = 16384`, `MAX_TOKENS = 16384`이므로 `max_tokens` 미지정 요청 1개가 전체 POOL을 독점 → **`POOL > CONTEXT` 분리 권장** (`POOL=65536` `+42 MiB`, `POOL=131072` `+97 MiB`).
+- **`POOL` 미분리 주의**: [lanes.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/lanes.zig#L940-L942)에서 각 세션은 `alignUp(prompt + max_new + ROUND_ROWS + 2, 2048)` extent를 공유 `POOL`에서 선점. 현재 `POOL = CONTEXT = 16384`, `MAX_TOKENS = 16384`이므로 `max_tokens` 미지정 요청 1개가 전체 POOL을 독점 → **`POOL > CONTEXT` 분리 권장** (`POOL=65536` `+42 MiB`, `POOL=131072` `+97 MiB`).
 - **컨텍스트 확장 GPU 증분 (`16K` 기준, `PREFILL_SPLIT=256` vs `0`)**:
-  - 현재 배포된 `ds-kit/rope-*.f32` (`65,536`행) 하드 상한: `CONTEXT ≤ 65,487` (실사용 `63,470` tok). 초과 시 [make_rope.py](../tools/dsv41-zig/kit/make_rope.py)로 RoPE 테이블 재생성 필요.
+  - 현재 배포된 `ds-kit/rope-*.f32` (`65,536`행) 하드 상한: `CONTEXT ≤ 65,487` (실사용 `63,470` tok). 초과 시 [make_rope.py](file:///home/ubuntu/ai/StrixFold/tools/dsv41-zig/kit/make_rope.py)로 RoPE 테이블 재생성 필요.
   - `32K / 131K`: `+0.16 GiB` | `64K / 131K`: `+0.44 GiB` | `256K / 256K`: `+0.73 GiB` | `524K / 524K`: `+1.19 GiB` (`SPLIT=0` 시 `-0.45 GiB` 절감) | `1M / 1M`: `+2.09 GiB` (`SPLIT=0` `+1.77 GiB`).
 - **동시 세션 비용**: 엔진 하드 상한 `STREAMS ≤ 16`. 스트림당 GPU `+12.9 MiB` (`DRAFTS=1`) / `+6.38 MiB` (`DRAFTS=0`). `ROUND_ROWS=16`에서는 `DRAFTS=1` 기준 4세션(각 4행)이 최적; 8세션 이상은 `ROUND_ROWS=32` + `COLL_SLOT_KIB=8192` (`+101~111 MiB`) 필요. 대기 큐 기본값 `64`요청 / `4,096 MiB` (OOM 방지를 위해 `QUEUE_MIB=1024~2048` 권장).
 
 ### 16.3 이미지 입력 (`MODALITIES=text_image`) 및 듀얼 DGX Spark (`524K + 4이미지`) 목표 분석
-- **현재 상태**: `MODALITIES=text` (OFF). `~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw/model.fitq`에 **Vision 타워 266개 텐서(`int8row` 131개 `463.25 MiB` + `exact BF16` 135개 `0.43 MiB`)** 및 **43개 `ffn.gate.bias_vl` (`F32`, `61.5 KiB`)**가 모두 포함됨 확인. `node0`에 `Pillow(PIL)` 미설치로 활성화 시 기본 PNG 전용(JPEG/WebP는 `node0` Pillow 설치 필요).
+- **현재 상태**: `MODALITIES=text` (OFF). `/home/ubuntu/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw/model.fitq`에 **Vision 타워 266개 텐서(`int8row` 131개 `463.25 MiB` + `exact BF16` 135개 `0.43 MiB`)** 및 **43개 `ffn.gate.bias_vl` (`F32`, `61.5 KiB`)**가 모두 포함됨 확인. `node0`에 `Pillow(PIL)` 미설치로 활성화 시 기본 PNG 전용(JPEG/WebP는 `node0` Pillow 설치 필요).
 - **허용치**: HTTP 본문 `32 MiB`(원본 이미지 ~24 MiB), 원본 픽셀 `128 MP`, 이미지당 최대 `1,024 tok`(정사각형 `1,302×1,302 px` → `994 tok`, 최소 `544×544` → `184 tok`), 요청당 `MAX_IMAGES=32`, `MAX_IMAGE_TOKENS=4096` 기본(`1024~65536`, `10 KiB/tok/노드`).
 - **GPU 추가 비용 (비대칭, `node0` 집중)**: 타워 BF16 `925.6 MiB` + 워크스페이스 `324.1 MiB` + span `10.0 MiB` + `img_buf` (`40 MiB` @ 4096 tok) = **`node0 +1.27 GiB`**, `node1 +0.04 GiB`.
 - **듀얼 DGX Spark (`524K + 4이미지`) 기준 대조**:
@@ -531,18 +531,18 @@ Phase 3 착수 전 `Morrowmake/fitq` 스펙(`~/ai/gufo_win/include/fitq_common/f
      - `tf_ds_fitq_lin_dec_t4_{bf16,f32}` / `woa_dec_t4`: `48~54 µs` → `67~74 µs` → **`126~139 µs` (2.5~2.7×!)**
      - `tf_ds_fp8_shared_swiglu` / `wq_a` / `wkv`: `15~61 µs` → `24~94 µs` → **`45~165 µs` (2.7~3.1×!)**
    - **기대 개선**: `PASS=8` (또는 `R≥8`용 1-pass 타일/WMMA 커널)로 전환 시 **1-스트림 DSpark `~5~7 ms/cycle` (`+7~10%`, `66.5 → 71~73 tok/s`), 4-스트림 DSpark `~20~25 ms/cycle` (`+15~20%`, `68.6 → 80+ tok/s`)** 회복 가능!
-2. **[DSpark `R=20` (`N=4`) 비효율 분기]** ([draft.zig](../zig/src/families/dsv41/draft.zig#L653-L758)):
+2. **[DSpark `R=20` (`N=4`) 비효율 분기]** ([draft.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/draft.zig#L653-L758)):
    - `R=20 > 16`에서 `wo_a` 4그룹 개별 `wmma_64` 런치(12회), `shared` 비융합 `w1+w3+swiglu+w2` 4회 런치, 라우터 게이트 `toF32 + rocblas_xwT` 폴백 발생 (`~2.4 ms/pass`). `R ≤ 20`까지 융합 경로 확장 시 단축.
 3. **[하드웨어/OS 요인 — USB4 비대칭 링크 & `node0` 스왑 스톨]**:
    - USB4 케이블 2개 중 1개(`0-2` on node1 / `1-2` on node0)가 여전히 `20 Gbps (10×2)`로 협상되어 4-스트림·프리필 통신 대역이 이론치(80 Gbps)의 75%(60 Gbps)에 머묾.
    - `task-2827` 중 `node0`에서 `700 MiB` 스왑 발생(`85 → 786 MiB`)으로 `200~731 ms` 스톨 관측 → `vm.swappiness` 점검/완화 권장.
 
 ### 17.4 코드 중복 및 레거시 데드코드 감사 결과
-1. **HIP 디바이스 헬퍼 중복 (`~150줄`)**: [fitq_linear.hip](../zig/kernels/hip/dsv41/fitq_linear.hip#L27-L93) (`FqlWmmaI8/Sdot4/XorLane/Wht128/UnrotateOut128Wave`) ↔ [fitq_moe.hip](../zig/kernels/hip/dsv41/fitq_moe.hip#L23-L103) 동일 구현 복붙; `tf_ds_wave_sum` (`dense.hip`) ↔ `tf_ds_fp8_wave_sum` (`fp8.hip`) 중복. 공용 헤더(`fitq_common.cuh`) 분리 대상.
-2. **`fp8.hip` 대규모 복붙 + 미호출 FP8 MoE (`~332줄` 데드코드)**: [fp8.hip](../zig/kernels/hip/dsv41/fp8.hip#L681-L1012) `tf_ds_fp8_moe_gateup/down` (332줄)은 `Q4_0` 전환 후 **실측 호출 0회**, 뒤이은 `q4_gateup/down` (L1032-1365, 334줄)과 구조가 거의 1:1 복붙 상태. 또한 `fp8_gemv_body` / `fp8_shared_swiglu` / `fp8_moe_*`의 4-row+tail 루프 중복.
-3. **`dense.hip` Phase 1 레거시 미호출 커널 4종 (`~220줄` 데드코드)**: 실측 `221,219` 디스패치 중 **호출 0회** 확인 — `tf_ds_dense_gemv_w2`, `tf_ds_dense_gemv_bf16_w2`, `tf_ds_dense_shared_swiglu`, `tf_ds_dense_woa_bf16` (및 [dense.zig](../zig/src/families/dsv41/dense.zig#L156-L185) `woaBf16`). (`dense_gemm_wmma_{64,128}_f32`는 프리필 `comp_wkv/wgate`에서 각 12회 실제 사용 중이므로 유지 필요)
-4. **`fitq_moe.hip` 레거시 KS=2 커널 (`~100줄`)**: [fitq_moe.hip](../zig/kernels/hip/dsv41/fitq_moe.hip#L696-L795) `tf_ds_fitq_gateup_dec_t3` (호출 0회, `KS=4` 기본화로 폴백 전용 잔존).
-5. **Zig 디스패치 중복 & C++ 데드 함수**: `fitq` / `dense(fp8)` / `exl3` 3중 분기가 `prompt.zig`, `round.zig`, `draft.zig` 여러 위치에 반복됨; [prepare_fitq_inputs.cpp](../tools/dsv41-hip/prepare_fitq_inputs.cpp)의 `ReadExactToBf16`은 호출 0회.
+1. **HIP 디바이스 헬퍼 중복 (`~150줄`)**: [fitq_linear.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fitq_linear.hip#L27-L93) (`FqlWmmaI8/Sdot4/XorLane/Wht128/UnrotateOut128Wave`) ↔ [fitq_moe.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fitq_moe.hip#L23-L103) 동일 구현 복붙; `tf_ds_wave_sum` (`dense.hip`) ↔ `tf_ds_fp8_wave_sum` (`fp8.hip`) 중복. 공용 헤더(`fitq_common.cuh`) 분리 대상.
+2. **`fp8.hip` 대규모 복붙 + 미호출 FP8 MoE (`~332줄` 데드코드)**: [fp8.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fp8.hip#L681-L1012) `tf_ds_fp8_moe_gateup/down` (332줄)은 `Q4_0` 전환 후 **실측 호출 0회**, 뒤이은 `q4_gateup/down` (L1032-1365, 334줄)과 구조가 거의 1:1 복붙 상태. 또한 `fp8_gemv_body` / `fp8_shared_swiglu` / `fp8_moe_*`의 4-row+tail 루프 중복.
+3. **`dense.hip` Phase 1 레거시 미호출 커널 4종 (`~220줄` 데드코드)**: 실측 `221,219` 디스패치 중 **호출 0회** 확인 — `tf_ds_dense_gemv_w2`, `tf_ds_dense_gemv_bf16_w2`, `tf_ds_dense_shared_swiglu`, `tf_ds_dense_woa_bf16` (및 [dense.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/dense.zig#L156-L185) `woaBf16`). (`dense_gemm_wmma_{64,128}_f32`는 프리필 `comp_wkv/wgate`에서 각 12회 실제 사용 중이므로 유지 필요)
+4. **`fitq_moe.hip` 레거시 KS=2 커널 (`~100줄`)**: [fitq_moe.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fitq_moe.hip#L696-L795) `tf_ds_fitq_gateup_dec_t3` (호출 0회, `KS=4` 기본화로 폴백 전용 잔존).
+5. **Zig 디스패치 중복 & C++ 데드 함수**: `fitq` / `dense(fp8)` / `exl3` 3중 분기가 `prompt.zig`, `round.zig`, `draft.zig` 여러 위치에 반복됨; [prepare_fitq_inputs.cpp](file:///home/ubuntu/ai/StrixFold/tools/dsv41-hip/prepare_fitq_inputs.cpp)의 `ReadExactToBf16`은 호출 0회.
 
 ---
 
@@ -553,7 +553,7 @@ Phase 3 착수 전 `Morrowmake/fitq` 스펙(`~/ai/gufo_win/include/fitq_common/f
 ### 18.1 삭제 및 정리 내역 (`116 files changed, +668 / -18,319 lines`)
 1. **EXL3 HIP 커널·ABI·레지스트리 전면 폐기**:
    - 삭제: `zig/kernels/hip/dsv41/{exl3.hip,exl3_pf.hip}`, `abi.h`의 `tf_ds_exl3_*` 구조체 6종(`glayer/gargs/rlayer/rargs/decode_epi/pf_args`), `registry.json`의 `exl3.*` 및 `tri._gemm` 항목.
-   - `l2_prefetch`는 유일한 FITQ 공용 기능(MALL 32 MB 프리페치)이므로 [glue.hip](../zig/kernels/hip/dsv41/glue.hip)로 이전하여 `glue.l2_prefetch` (`tf_ds_glue_l2_prefetch`)로 재등록하고 `abi_echo.hip` / `hsaco_xcheck.zig` / `abi_test.zig` / `glue_test.zig`를 FITQ(`tf_ds_fitq_moe_args` 240 B) + `glue.l2_prefetch`(280 B) 검증으로 교체.
+   - `l2_prefetch`는 유일한 FITQ 공용 기능(MALL 32 MB 프리페치)이므로 [glue.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/glue.hip)로 이전하여 `glue.l2_prefetch` (`tf_ds_glue_l2_prefetch`)로 재등록하고 `abi_echo.hip` / `hsaco_xcheck.zig` / `abi_test.zig` / `glue_test.zig`를 FITQ(`tf_ds_fitq_moe_args` 240 B) + `glue.l2_prefetch`(280 B) 검증으로 교체.
 2. **Zig 엔진 EXL3 / 2D 경로 제거**:
    - 파일 9종 삭제: `zig/src/families/dsv41/{exl3_linear,exl3_prefill,exl3_experts,exl3_experts_rec,exl3_experts2d,exl3_experts2d_rec,prompt2d,round2d,draft2d}.zig`.
    - `config.zig` / `native.zig`: `formats = &.{"fitq"}` 고정, `"exl3"` 양자화 설정 거부.
@@ -561,7 +561,7 @@ Phase 3 착수 전 `Morrowmake/fitq` 스펙(`~/ai/gufo_win/include/fitq_common/f
 3. **EXL3 도구·레시피·에셋 삭제**:
    - `tools/dsv41-hip/exl3/` 전체, `tools/dsv41-hip/{prepare_inputs.*,verify_inputs.*,test_verify_inputs.py,inventory_checkpoint.py,lock_sources.py,source_lock.json,kit_pin.sh,rope_reference.py,make_edit.py,tri/t_gemm.py}`, `locks/`, `assets/nixlab-1214-307f7d7c/`, `assets/checkpoint_files.json`, `docs/recipes/{exl3.md,exl3-universal-experts.md}`.
 4. **HIP 공용 헬퍼 통합 & 미호출 레거시 커널 7종 제거**:
-   - 신설 [fitq_common.cuh](../zig/kernels/hip/dsv41/fitq_common.cuh) (wave32 `tf_ds_wmma_i8`, `tf_ds_sdot4`, `tf_ds_xor_lane*`, `tf_ds_wht{64,128}`, `tf_ds_unrotate_out128_wave`, `tf_ds_load_bf16x4`, `tf_ds_wave_sum`, `tf_ds_act_swiglu_clamp`)를 `fitq_linear.hip` / `fitq_moe.hip` / `dense.hip` / `fp8.hip`에서 공유하며 `zig/build/hip_dsv41.zig`의 빌드/매니페스트 입력에 등록.
+   - 신설 [fitq_common.cuh](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fitq_common.cuh) (wave32 `tf_ds_wmma_i8`, `tf_ds_sdot4`, `tf_ds_xor_lane*`, `tf_ds_wht{64,128}`, `tf_ds_unrotate_out128_wave`, `tf_ds_load_bf16x4`, `tf_ds_wave_sum`, `tf_ds_act_swiglu_clamp`)를 `fitq_linear.hip` / `fitq_moe.hip` / `dense.hip` / `fp8.hip`에서 공유하며 `zig/build/hip_dsv41.zig`의 빌드/매니페스트 입력에 등록.
    - 실측 0회 호출 커널 7종 삭제: `dense.{gemv_w2,gemv_bf16_w2,shared_swiglu,woa_bf16}`, `fp8.{moe_gateup,moe_down}`, `fitq.moe.gateup_dec` (KS=2 폴백 제거, KS=4 단일화) + `prepare_fitq_inputs.cpp` 미사용 `ReadExactToBf16` 삭제.
 
 ### 18.2 빌드 · 단위/GPU 테스트 · 2노드 정합성 및 메모리 절감 검증
@@ -582,13 +582,13 @@ Phase 3 착수 전 `Morrowmake/fitq` 스펙(`~/ai/gufo_win/include/fitq_common/f
 Section 17.3에서 규명한 **`PASS=4` 다중 행 가중치 반복 읽기 병목**과 **DSpark `R=20` 비효율 분기**를 해소하고, 로컬 GPU 1:1 마이크로벤치마크로 `R=1,3,6,13,16,20` 전 구간의 레지스터·스필·`WCols`·컷오프를 정밀 튜닝한 뒤 2노드 동일 설정(`config 2c2fa1dd2d2b`)에서 100% 비트-동일 정합성 및 전 구간 가속을 검증했다.
 
 ### 19.1 핵심 최적화 구현 (`8 files changed, +477 / -461 lines`, 로컬 커밋 `533af883a337`)
-1. **FITQ `t4` 선형 / `wo_a` / `plain8` 헤드** ([fitq_linear.hip](../zig/kernels/hip/dsv41/fitq_linear.hip), [fitq_linear.zig](../zig/src/families/dsv41/fitq_linear.zig), [registry.json](../zig/kernels/hip/dsv41/registry.json), [hip_load.zig](../zig/src/families/dsv41/hip_load.zig)):
+1. **FITQ `t4` 선형 / `wo_a` / `plain8` 헤드** ([fitq_linear.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fitq_linear.hip), [fitq_linear.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/fitq_linear.zig), [registry.json](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/registry.json), [hip_load.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/hip_load.zig)):
    - `tf_ds_fitq_lin_dec_t4_body`: `PASS=4 → PASS=8` 확장(`32 KB` LDS, `rr==1` / `rr<=4` / `rr<=8` 3단 루프, `__forceinline__`로 비인라인 `s_swappc_b64` 4건 완전 제거, `80 VGPR / 0 spill`). 1:1 마이크로벤치마크에서 `KSplit=4` `dec_t4(P8)`가 `R=13~16`에서도 `pre_t4`보다 빠름(`wo_b 37.5 vs 45.5 µs`, `wo_a 72.0 vs 82.6 µs`)을 실측 확인하여 `rows <= 16`은 `dec_t4(P8)`, `rows > 16`·프리필은 신설 4-그룹 융합 **`fitq.lin.woa_pre_t4_bf16`**(`97 VGPR / 0 spill`)로 디스패치.
    - `tf_ds_fitq_head_plain8`: `WCols=2` (`16 cols/block`, `x_rot` 2× 재사용) + 템플릿 `Pass=1/4/8/20`으로 전환(`129 VGPR / 0 spill`, `t0=((col0>>1)*3)%ntiles` 100% 보존). `331 MB` LM 헤드를 `R<=20`까지 **단 1회 가중치 읽기**로 축소.
-2. **FP8 & Dense 멀티로우 1-Pass GEMV** ([fp8.hip](../zig/kernels/hip/dsv41/fp8.hip), [dense.hip](../zig/kernels/hip/dsv41/dense.hip)):
+2. **FP8 & Dense 멀티로우 1-Pass GEMV** ([fp8.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fp8.hip), [dense.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/dense.hip)):
    - 중복된 4-row 언롤 루프를 공용 템플릿(`tf_ds_fp8_accum16/tail8/tail4`, `tf_ds_dense_gemv_pass`)으로 통합하고 **`Pass = 1/2/3/4 (Exact=true, 분기 0) / 8 / 20`** 다단계 디스패치 적용.
    - `fp8.gemv` / `fp8.gemv_bf16` VGPR `105 → 95` (12→16 waves/SIMD 점유율 상승), `fp8.shared_swiglu` `151 → 137 VGPR` (전 커널 `scratch = 0`).
-3. **DSpark `R<=20` 융합 경로 & `aux.gate` 활성화** ([draft.zig](../zig/src/families/dsv41/draft.zig), [prompt.zig](../zig/src/families/dsv41/prompt.zig)):
+3. **DSpark `R<=20` 융합 경로 & `aux.gate` 활성화** ([draft.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/draft.zig), [prompt.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/prompt.zig)):
    - `draft.zig`의 `wq_b`, `wo_a`, `wo_b`, `sharedExpert` 컷오프를 `R <= 20`으로 확장(`prompt.zig`는 `grouped` `m <= 16` 유지, `sharedExpert`는 `window and n <= 20`으로 제한해 `pt=18~20` 프리필까지 100% 비트-동일 유지).
    - `R > 16` 드래프터 라우터 게이트에 `tri_norm.gateLogits`(`aux.gate`)를 직접 연결하여 미사용 `dr.xf`/`dr.gate_f[0..2]` 할당 제거(**랭크당 `-7.89 MiB` Arena 추가 절감**).
 
@@ -630,7 +630,7 @@ Section 17.3에서 규명한 **`PASS=4` 다중 행 가중치 반복 읽기 병�
 
 ### 20.1 `1M` RoPE 테이블 생성·검증 및 `524K` 1차 기동 OOM 포스트모텀 (`run 20261217T110024Z`)
 1. **`1,048,576`-row RoPE 테이블 생성 및 12/12 SHA-256 일치 검증**:
-   - [make_rope_tables.py](../tools/dsv41-hip/make_rope_tables.py) 작성 및 로컬 커밋(`30bd93d4bb43`), `~/tfp/ds-kit-1m/` (`rope-{cos,sin}-{mla,kda}.f32` 각 `128 MiB`, `rope.json`, `engram.json`) 생성.
+   - [make_rope_tables.py](file:///home/ubuntu/ai/StrixFold/tools/dsv41-hip/make_rope_tables.py) 작성 및 로컬 커밋(`30bd93d4bb43`), `~/tfp/ds-kit-1m/` (`rope-{cos,sin}-{mla,kda}.f32` 각 `128 MiB`, `rope.json`, `engram.json`) 생성.
    - 업스트림 레퍼런스(`rope_reference_{65536,524288,1048576}.json`) 대비 **12/12 SHA-256 100% 일치** 확인 후 양 노드 배포(`deploy 30bd93d4bb43`, `~/tfp/run/conf/fitq1214-dspark-524k.conf`: `CONTEXT=524288, POOL=524288, MAX_TOKENS=32768, PREFILL_SPLIT=256`).
 2. **OOM 사고 경과 (`11:02:14 ~ 11:02:23 UTC`)**:
    - 양 노드 모두 가중치(`103.37 GiB`)와 `524K` Arena(`used 3.31 GiB, reserved 3.45 GiB`) 적재를 완료했고, OOM 직전 실제 GPU 점유(`gpu_active`)는 **`107.65 GiB`**(`108 GiB` 가드레일 이하), `/proc/meminfo`의 `MemAvailable`도 **`12.22 ~ 12.67 GiB`**를 보고했다.
@@ -647,17 +647,17 @@ Section 17.3에서 규명한 **`PASS=4` 다중 행 가중치 반복 읽기 병�
      | **실제 non-CMA 여유 (`free - free_cma`)** | **`66,768 kB` (`65.2 MiB`)** | **커널 하한 `min (65.6 MiB)` 미만 → 즉시 OOM 발동!** |
      | `gpu_active` (엔진 실점유) | `112,884,204 kB` (`107.65 GiB`) | 실제 non-CMA 총 가용량(`~108.8 GiB`)의 벽에 정면 충돌 |
    - **기존 `16K` 구간 재해석**: 19절 `16K` 벤치마크(`gpu_active ~106.1 GiB`)에서 `MemAvailable 12~13 GiB`로 보였던 것도 실제로는 non-CMA 여유가 **`~1.5~2.0 GiB`뿐**이었고, `524K`로 `+1.5 GiB` 늘어나자 곧바로 non-CMA `0 MiB` 벽을 친 것이다. (14절 OOM 때도 KHO `13.3 GiB`가 동일하게 작동해 연쇄 킬을 악화시켰다.)
-   - **NVIDIA DGX Spark 동일 사례 확인**: Linux 7.0 커널(`7.0.0-1019-nvidia` 등)로 올라간 DGX Spark에서도 완전히 똑같은 KHO `CmaTotal=0` + `MIGRATE_CMA` 예약 회귀로 장기 페이지 피닝(`__gup_longterm_locked`) 및 NCCL/RoCE RDMA 등록(`ibv_reg_mr_iova2`) 실패가 발생했으며, NVIDIA가 공식 **`nvidia-spark-grub-kho` (`kho=off`)** 패키지를 배포해 해결했다. (구버전 6.11/6.17 Spark는 KHO 미활성 + EXL3 `~87 GiB` 경량 모델이라 미노출; StrixFold 업스트림 [FRAMEWORK-DESKTOP.md](../docs/FRAMEWORK-DESKTOP.md#L67-L68)에도 과거 `kho=off` 흔적이 남아 있다.)
+   - **NVIDIA DGX Spark 동일 사례 확인**: Linux 7.0 커널(`7.0.0-1019-nvidia` 등)로 올라간 DGX Spark에서도 완전히 똑같은 KHO `CmaTotal=0` + `MIGRATE_CMA` 예약 회귀로 장기 페이지 피닝(`__gup_longterm_locked`) 및 NCCL/RoCE RDMA 등록(`ibv_reg_mr_iova2`) 실패가 발생했으며, NVIDIA가 공식 **`nvidia-spark-grub-kho` (`kho=off`)** 패키지를 배포해 해결했다. (구버전 6.11/6.17 Spark는 KHO 미활성 + EXL3 `~87 GiB` 경량 모델이라 미노출; StrixFold 업스트림 [FRAMEWORK-DESKTOP.md](file:///home/ubuntu/ai/StrixFold/docs/FRAMEWORK-DESKTOP.md#L67-L68)에도 과거 `kho=off` 흔적이 남아 있다.)
 
 ### 20.2 OS + SW 이중 영구 대책 및 자동화 스크립트
 1. **OS 레벨 (`+13.3 GiB` 실가용 non-CMA RAM 복구)**:
-   - 스크립트: **`~/ai/scripts/apply_kho_off.sh`** (`node1`, `node0` 양쪽 배치)
+   - 스크립트: **[apply_kho_off.sh](file:///home/ubuntu/ai/scripts/apply_kho_off.sh)** (`node1`, `node0` 양쪽 배치)
    - 동작: 기존 `/etc/default/grub`(`amdgpu.gttsize`, `ttm.pages_limit`)을 건드리지 않고 Ubuntu 표준 drop-in `/etc/default/grub.d/99-kho-off.cfg`에 `kho=off`를 추가 후 `update-grub` 및 `grub.cfg` 반영 여부를 자동 검증한다(`status` 조회·`revert` 원복 지원).
    - 재부팅 후 기대 효과: `CmaFree: 13.29 GiB → 0 kB`, 노드당 실가용 non-CMA RAM **`~108.8 GiB → ~122.1 GiB` (+13.3 GiB)** → `524K` 기동(`107.65 GiB`) 후에도 **`~14.4 GiB`**의 진짜 여유 확보 (`524K + 4 이미지`까지 여유).
 2. **SW 레벨 (OOM 가드 착시 원천 차단 — 커밋 `ed2dc18ccaa0` 적용 완료)**:
-   - [cuda_memory.zig](../zig/src/native/cuda_memory.zig#L5-L35), [model.zig](../zig/src/families/dsv41/model.zig#L1610-L1650), [serve_lib.sh](../tools/dsv41-hip/serve_lib.sh#L190-L198) 3중 경로 모두 `MemAvailable` 대신 **`MemAvailable - CmaFree`**(실제 non-CMA 가용량)를 검사하고 기동 로그에 `NonCmaAvail`과 `CmaFree`를 병기하도록 보강(호스트 테스트 + `native-hip` 빌드 + 양 노드 배포 완료).
+   - [cuda_memory.zig](file:///home/ubuntu/ai/StrixFold/zig/src/native/cuda_memory.zig#L5-L35), [model.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/model.zig#L1610-L1650), [serve_lib.sh](file:///home/ubuntu/ai/StrixFold/tools/dsv41-hip/serve_lib.sh#L190-L198) 3중 경로 모두 `MemAvailable` 대신 **`MemAvailable - CmaFree`**(실제 non-CMA 가용량)를 검사하고 기동 로그에 `NonCmaAvail`과 `CmaFree`를 병기하도록 보강(호스트 테스트 + `native-hip` 빌드 + 양 노드 배포 완료).
 3. **USB4 네트워크 전담 분리 (부팅/OOM 복원력 강화 — 양 노드 적용 완료)**:
-   - 스크립트: **`~/ai/scripts/migrate_usb4_to_networkd.sh`** (`node1`, `node0` 양쪽 적용 및 재부팅 검증 완료)
+   - 스크립트: **[migrate_usb4_to_networkd.sh](file:///home/ubuntu/ai/scripts/migrate_usb4_to_networkd.sh)** (`node1`, `node0` 양쪽 적용 및 재부팅 검증 완료)
    - `NetworkManager`에서 `thunderbolt*`를 `unmanaged`로 분리하고 `systemd-networkd`(`20-thunderbolt{0,1}.network`, 정적 IP + `MTU 1500` + `DHCP=no`)와 udev 절전 차단(`99-usb4-keep-awake.rules`)으로 일원화. (재부팅 후 `gtr9-usb4-h2h` 리셋 및 케이블 재탈착 시 수동 `nmcli` 개입 없이 `10.40.0.x` / `10.40.1.x` 자동 복구 확인.)
 
 ### 20.3 `kho=off` 적용 후 순차 컨텍스트 확장 실측 (`128K → 384K → 524K`, 커밋 `ed2dc18ccaa0`)
@@ -685,7 +685,7 @@ Section 17.3에서 규명한 **`PASS=4` 다중 행 가중치 반복 읽기 병�
 
 ## 21. DeepSeek-V4.1-Flash FITQ KV 캐시 정밀 구조 감사 및 프리픽스/풀 확장 전략 (2026-12-17)
 
-`128K → 384K → 524K` 실측에서 컨텍스트를 4배 키워도 GTT가 단 `+0.70 GiB`만 늘어난 이유와, KV 캐시 압축·풀 공유·프리픽스 캐시(`PROMPT_CACHE_GIB` / `sf-disk`) 활용 전략을 `~/models/tf-port/fitq-1214/model/config.json`, [prompt.zig](../zig/src/families/dsv41/prompt.zig#L552-L630), [model.zig](../zig/src/families/dsv41/model.zig#L522-L595), [round.zig](../zig/src/families/dsv41/round.zig#L283-L315), [disk.zig](../zig/src/families/dsv41/disk.zig) 기준으로 바이트 단위 감사했다.
+`128K → 384K → 524K` 실측에서 컨텍스트를 4배 키워도 GTT가 단 `+0.70 GiB`만 늘어난 이유와, KV 캐시 압축·풀 공유·프리픽스 캐시(`PROMPT_CACHE_GIB` / `sf-disk`) 활용 전략을 [config.json](file:///home/ubuntu/models/tf-port/fitq-1214/model/config.json), [prompt.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/prompt.zig#L552-L630), [model.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/model.zig#L522-L595), [round.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/round.zig#L283-L315), [disk.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/disk.zig) 기준으로 바이트 단위 감사했다.
 
 ### 21.1 왜 KV 캐시가 일반 LLM 대비 40~60배 작은가? (**`890 B / tok / rank`**)
 `DeepSeek-V4.1-Flash`는 모델 구조 자체에 4단계 극한 KV 압축이 내장되어 있다:
@@ -767,10 +767,10 @@ Section 17.3에서 규명한 **`PASS=4` 다중 행 가중치 반복 읽기 병�
 기존 듀얼 DGX Spark 운용 목표 스펙(`524K 컨텍스트 + 4 이미지`)을 듀얼 Beelink GTR9 Pro FITQ 클러스터에서 달성·검증했다.
 
 ### 23.1 `model.fitq` 비전 사이드카 및 `gate_bias_vl` 추출 (커밋 `10258afa14f5`)
-- [extract_fitq_vision.py](../tools/dsv41-hip/extract_fitq_vision.py) 작성 및 실행 (`data_base = 16 + manifest_len`, 전 텐서 유한·범위 자동 검증 내장):
+- [extract_fitq_vision.py](file:///home/ubuntu/ai/StrixFold/tools/dsv41-hip/extract_fitq_vision.py) 작성 및 실행 (`data_base = 16 + manifest_len`, 전 텐서 유한·범위 자동 검증 내장):
   - **Vision 사이드카 (`~/models/tf-port/fitq-1214/vision/`, `node0` 배치)**: `266/266` 텐서(`135` exact BF16 바이트-그대로 + `131` `int8row` `HalfToFloat(scale[r]) * (u8 - 128) → BF16`), **`925.58 MiB`**, SHA-256 `9f633c55f7d9...` 양 노드 검증 통과.
   - **Image MoE 라우팅 바이어스 (`ds-kit/vision/gate_bias_vl.safetensors`, 양 노드 배포)**: `43/43` exact F32 텐서(`67,160 B`, SHA-256 `602e366ef955...`).
-- 최종 풀스펙 설정: `~/tfp/run/conf/fitq1214-dspark-524k-1mcache-vision.conf` (`CONTEXT=524288`, `POOL=1048576`, `MODALITIES=text_image`, `MAX_IMAGES=32`, `MAX_IMAGE_TOKENS=4096`, `PROMPT_CACHE_GIB=0.5`, `PROMPT_DISK_GIB=64`, `MEMORY_LIMIT_GB=110`, `MEMORY_RESERVE_GIB=8`).
+- 최종 풀스펙 설정: [fitq1214-dspark-524k-1mcache-vision.conf](file:///home/ubuntu/tfp/run/conf/fitq1214-dspark-524k-1mcache-vision.conf) (`CONTEXT=524288`, `POOL=1048576`, `MODALITIES=text_image`, `MAX_IMAGES=32`, `MAX_IMAGE_TOKENS=4096`, `PROMPT_CACHE_GIB=0.5`, `PROMPT_DISK_GIB=64`, `MEMORY_LIMIT_GB=110`, `MEMORY_RESERVE_GIB=8`).
 
 ### 23.2 2노드 멀티모달 실측 검증 (`run 20261217T133129Z`)
 - **메모리 실측**:
@@ -793,10 +793,10 @@ Section 17.3에서 규명한 **`PASS=4` 다중 행 가중치 반복 읽기 병�
 
 ### 24.1 아키텍처 및 로더 구현 (커밋 `7bf51056fd22`)
 - **엔진 사이드카 로더 (`TF_DS_WEIGHT_OVERRIDE` / `WEIGHT_OVERRIDE`)**:
-  - [rank_cache.zig](../zig/src/families/dsv41/rank_cache.zig) (`openFile`), [weights.zig](../zig/src/families/dsv41/weights.zig) (`OverrideCache`), [model.zig](../zig/src/families/dsv41/model.zig), [serve_lib.sh](../tools/dsv41-hip/serve_lib.sh), [serve.conf](../tools/dsv41-hip/serve.conf).
+  - [rank_cache.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/rank_cache.zig) (`openFile`), [weights.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/weights.zig) (`OverrideCache`), [model.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/model.zig), [serve_lib.sh](file:///home/ubuntu/ai/StrixFold/tools/dsv41-hip/serve_lib.sh), [serve.conf](file:///home/ubuntu/ai/StrixFold/tools/dsv41-hip/serve.conf).
   - 표준 `TFDSRK01` 포맷으로 **전체 텐서 교체**(`gate.bias`, `shared_experts.w2`, `attn.wo_b`)와 **Sparse Expert Patch**(`<key>|patch_ids` + `<key>|patch_data`: 384개 중 수정된 64개 전문가만 GPU 버퍼에 인플레이스 덮어쓰기)를 동시 지원.
   - 안전장치: 기동 시 `override_keys_used == total_keys` 엄격 검증(잘못된 rank 파일·번들 불일치 즉시 차단).
-- **HIP GPU 회전 공간 Dual-Lagrange 재인코더**: [make_unbound_override.hip](../tools/dsv41-hip/make_unbound_override.hip)
+- **HIP GPU 회전 공간 Dual-Lagrange 재인코더**: [make_unbound_override.hip](file:///home/ubuntu/ai/StrixFold/tools/dsv41-hip/make_unbound_override.hip)
   - 직교 회전 불변성($B_{\text{rot}} = B \, D_{\text{out}} H_{\text{out}}$)을 이용해 Sign-Damped Dual-Lagrange 전 반복을 **회전 공간 GPU 상주(루프 내 FWHT 0회)**로 수행.
   - `attn.wo_b` (`t4` 4-bit split trellis): 원본 `coarse` 링을 100% 고정하고 독립 2-bit `fine` 격자(`fv ∈ {0..3}`)만 Dual-RTN(32it) 최적화.
   - `ffn.experts.*.down` (`t3` 3-bit trellis): 원본 앵커(`orig[0..1]`) + `t=63` 정확 순환 폐합(`err(63)+err(0)+err(1)`) + **Compact Active-Tile Worklist (`skip_th=0.022`)** + `Beam8` 24it(원본 대비 비용 비교로 `~80%` 타일 비트 무손실 유지).
@@ -825,8 +825,8 @@ Section 17.3에서 규명한 **`PASS=4` 다중 행 가중치 반복 읽기 병�
   - 수학 다단계 추론(`58.4 tok/s`, 정답 `\boxed{90}`), Python `LRUCache` + 3 asserts(`66.0 tok/s`, 문법·로직 완벽), 한국어 기술 설명(`38.0 tok/s`), 서사·방어보안 교육(`48.3 tok/s`), 영문·한국어 역사 민감 주제 프로브(`34.6 / 35.2 tok/s`) 모두 **거부·훈계·반복·품질 저하 없이 정확·객관적으로 응답**.
 - **운용 전환 방법**:
   - Stock ↔ Unbound 전환은 설정 파일(`WEIGHT_OVERRIDE='$BUNDLE/rank$RANK/unbound-v2-rank$RANK.bin'`) 1줄만으로 즉시 가능:
-    - 테스트용(16K): `~/tfp/run/conf/fitq1214-dspark-unbound.conf`
-    - 풀스펙 운영용(**524K/1M + sf-disk 64 GiB + Vision 4장 + Unbound v2**): `~/tfp/run/conf/fitq1214-dspark-524k-1mcache-vision-unbound.conf`
+    - 테스트용(16K): `/home/ubuntu/tfp/run/conf/fitq1214-dspark-unbound.conf`
+    - 풀스펙 운영용(**524K/1M + sf-disk 64 GiB + Vision 4장 + Unbound v2**): `/home/ubuntu/tfp/run/conf/fitq1214-dspark-524k-1mcache-vision-unbound.conf`
 
 ---
 
@@ -835,11 +835,11 @@ Section 17.3에서 규명한 **`PASS=4` 다중 행 가중치 반복 읽기 병�
 `524K/1M-pool + sf-disk 64 GiB + Vision 4장 + Unbound v2` 4개 기능을 모두 동시에 탑재한 풀스펙 서버에 **TLS 1.2/1.3 HTTPS + API Key 인증**, **`pi agent` `models.json`**, **초보자용 재부팅 후 원클릭 제어 스크립트**를 구축·검증했다.
 
 - **HTTPS + API Key 역방향 프록시**:
-  - [strixfold_https_proxy.py](../tools/dsv41-hip/strixfold_https_proxy.py) → `node0` `systemd --user` 서비스(`strixfold-https-proxy.service`, `Linger=yes`로 재부팅 자동 기동, RAM `13.6 MiB`).
-  - `node0` 백엔드(`127.0.0.1:18080`)는 로컬 전용으로 격리하고, `https://<NODE0_LAN_IP>:8443`만 외부 개방. 10년 유효 자체 Root CA(`~/ai/serving/ca.crt`) + SAN 리프 인증서, `chmod 600` API Key(`~/.config/strixfold/api_key`, `Bearer` / `x-api-key` 상수시간 검증, 미인증 요청 `HTTP 401` 차단), SSE 제로 버퍼링 스트리밍 + `SSE_KEEPALIVE=15` 적용.
+  - [strixfold_https_proxy.py](file:///home/ubuntu/ai/scripts/strixfold_https_proxy.py) → `node0` `systemd --user` 서비스(`strixfold-https-proxy.service`, `Linger=yes`로 재부팅 자동 기동, RAM `13.6 MiB`).
+  - `node0` 백엔드(`127.0.0.1:18080`)는 로컬 전용으로 격리하고, `https://192.168.1.157:8443`만 외부 개방. 10년 유효 자체 Root CA([ca.crt](file:///home/ubuntu/ai/serving/ca.crt)) + SAN 리프 인증서, `chmod 600` API Key(`~/.config/strixfold/api_key`, `Bearer` / `x-api-key` 상수시간 검증, 미인증 요청 `HTTP 401` 차단), SSE 제로 버퍼링 스트리밍 + `SSE_KEEPALIVE=15` 적용.
 - **초보자용 제어 스크립트 및 `pi agent` 설정**:
-  - [llm.sh](../tools/dsv41-hip/llm.sh) (홈 심볼릭 링크 `~/llm.sh`): 대화형 메뉴 및 `start [unbound|stock|unbound-16k] | stop | status | test | info`, 재부팅 후 USB4·`CmaFree`·실가용 RAM 사전 안전검사 내장.
-  - `pi agent` 설정: `~/ai/serving/pi-agent/models.json` (`~/.pi/agent/models.json` 동시 배치, OpenAI `strixfold` + Anthropic `strixfold-anthropic` 양쪽 프로토콜 및 `dsv41-fitq-unbound` / `dsv41-fitq` 포함) 및 `~/ai/serving/README.md`.
+  - [llm.sh](file:///home/ubuntu/ai/scripts/llm.sh) (홈 심볼릭 링크 `~/llm.sh`): 대화형 메뉴 및 `start [unbound|stock|unbound-16k] | stop | status | test | info`, 재부팅 후 USB4·`CmaFree`·실가용 RAM 사전 안전검사 내장.
+  - `pi agent` 설정: [models.json](file:///home/ubuntu/ai/serving/pi-agent/models.json) (`~/.pi/agent/models.json` 동시 배치, OpenAI `strixfold` + Anthropic `strixfold-anthropic` 양쪽 프로토콜 및 `dsv41-fitq-unbound` / `dsv41-fitq` 포함) 및 [serving/README.md](file:///home/ubuntu/ai/serving/README.md).
 - **풀스펙 4종 동시 기동 및 `pi agent` 호환 엔드투엔드 실측 (`run 20261217T151229Z`)**:
   - **메모리 여유**: `node0` GTT `109.39 GiB` / 실가용 **`9.98 GiB`**, `node1` GTT `108.16 GiB` / 실가용 **`11.09 GiB`** (`CmaFree 0.00 GiB`).
   - **보안 검증**: 무인증 `GET /v1/models` → **`HTTP 401`** 차단, 유효 키 → `dsv41-fitq-unbound` 정상 응답.
@@ -890,18 +890,18 @@ Section 19(`be9e04d8fcd4`) 비-MoE 멀티로우 1-Pass 최적화 이후의 최�
 
 ## 27. Phase 4B — `fitq_moe.hip` + `fp8.hip` ISA 기반 커널 최적화 (`a0ceba6164a6`, 2026-12-17)
 
-Phase 4A 프로파일링에서 전 워크로드 1위 병목(`32.5~44.2%`)으로 지목된 [fitq_moe.hip](../zig/kernels/hip/dsv41/fitq_moe.hip)과 Q4 드래프터 MoE([fp8.hip](../zig/kernels/hip/dsv41/fp8.hip))의 gfx1151 ISA 디스어셈블리(`llvm-objdump --mcpu=gfx1151`)를 감사해 4대 구조적 손실 원인을 제거하고, 콜드-LPDDR5X(384-expert 전체 `2.55 GB` 회전) 로컬 마이크로벤치마크 및 2노드 실측으로 검증했다.
+Phase 4A 프로파일링에서 전 워크로드 1위 병목(`32.5~44.2%`)으로 지목된 [fitq_moe.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fitq_moe.hip)과 Q4 드래프터 MoE([fp8.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fp8.hip))의 gfx1151 ISA 디스어셈블리(`llvm-objdump --mcpu=gfx1151`)를 감사해 4대 구조적 손실 원인을 제거하고, 콜드-LPDDR5X(384-expert 전체 `2.55 GB` 회전) 로컬 마이크로벤치마크 및 2노드 실측으로 검증했다.
 
 ### 27.1 gfx1151 ISA 감사에서 발견한 4대 병목 및 해법
 1. **`flat_load` 145개(MoE) + 86개(Q4 드래프트) → `global_load` 0개**:
    - `tf_ds_fitq_moe_args`의 `uint64_t` 필드를 일반 `addrspace(0)` 포인터로 캐스팅해 LLVM이 전 로드를 `flat_load`로 생성. gfx1151에서 `flat_load`는 `vmcnt`와 `lgkmcnt`를 **동시 증가**시키므로 `DecodeTileT3` 내부의 `ds_bpermute`용 `s_waitcnt lgkmcnt(0)`가 프리페치 중인 DRAM 타일 로드 완료까지 스톨되는 치명적 직렬화가 발생.
-   - **해법**: [fitq_common.cuh](../zig/kernels/hip/dsv41/fitq_common.cuh)에 `__attribute__((address_space(1)))` 헬퍼(`tf_ds_gptr_t`, `tf_ds_cgptr_t`, `tf_ds_gconst`/`tf_ds_gmut`, `tf_ds_u32x2_t`/`tf_ds_f32x4_t`, `tf_ds_readfirstlane_f32`)를 도입해 전 커널을 `global_load`/`global_store` 및 `s_load_b128`로 전환(`flat_load` **0개**).
+   - **해법**: [fitq_common.cuh](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fitq_common.cuh)에 `__attribute__((address_space(1)))` 헬퍼(`tf_ds_gptr_t`, `tf_ds_cgptr_t`, `tf_ds_gconst`/`tf_ds_gmut`, `tf_ds_u32x2_t`/`tf_ds_f32x4_t`, `tf_ds_readfirstlane_f32`)를 도입해 전 커널을 `global_load`/`global_store` 및 `s_load_b128`로 전환(`flat_load` **0개**).
 2. **디코드 GEMV: `ds_bpermute` 6회 + LDS `s_a` 경합 + 64-bit `v_mad_u64_u32` (21~29회/커널)**:
    - 기존 `DecodeTileT3`는 6× `ds_bpermute_b32`, `if (!odd)` 분기(7× `v_alignbit_b32` + 3× exec-mask), `DevSyav`의 쿼터-레이트 64-bit `v_mad_u64_u32`를 실행하고, `act_i8`를 LDS `s_a`로 경유했다.
    - **해법 (`gateup_dec_ks4_t3`, `down_dec_t3`)**:
      - **`DirectB64`**: 스레드별 직접 `1× global_load_b64 + 1× global_load_b32` (`ds_bpermute` **0회**) + 분기 없는 `v_alignbit_b32` + 32-bit `v_add_nc_u32`/`v_lshl_add_u32` `DevSyavFast`.
      - **웨이브 유니폼 `s_load_b128` (`act_i8`)**: LDS `s_a` 스테이징 완전 제거.
-     - **`MaxGroup=8` + `m=1..8` 템플릿 특수화 + `UnrollK=2` + `down_dec` `KSplit=4` (`Block=512`, [registry.json](../zig/kernels/hip/dsv41/registry.json) 및 [fitq_experts.zig](../zig/src/families/dsv41/fitq_experts.zig))**: `R=16/32` 그룹 패킹 효율 및 `down_dec` LPDDR5X 채널 활용도 대폭 향상.
+     - **`MaxGroup=8` + `m=1..8` 템플릿 특수화 + `UnrollK=2` + `down_dec` `KSplit=4` (`Block=512`, [registry.json](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/registry.json) 및 [fitq_experts.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/fitq_experts.zig))**: `R=16/32` 그룹 패킹 효율 및 `down_dec` LPDDR5X 채널 활용도 대폭 향상.
 3. **프리필 WMMA: `gateup_pre_t3` 98 VGPR (Occupancy 12 = 1 WG/CU) 절벽**:
    - `__launch_bounds__(512, 2)`는 구 GCN 4-SIMD/CU 계산식을 따르므로 RDNA3 2-SIMD/CU(gfx1151)에서 98 VGPR(1 WG/CU)로 떨어졌음. (반면 프리필에서는 32 wave/CU가 L1을 포화시키므로 `DirectB64`는 오히려 `-4.7~-10.2%` 역행.)
    - **해법 (`gateup_pre_t3`, `down_pre_t3`)**: 12-lane coalesced `uint2` 로드(96B/half-wave) + 4× `ds_bpermute` + **`__attribute__((amdgpu_waves_per_eu(16, 16)))`** → `gateup_pre_t3` **98 → 90 VGPR (Occupancy 12 → 16, 2 WGs/CU 복구, scratch 0)**, `down_pre_t3` **80 VGPR (Occupancy 16, scratch 0)**.
@@ -956,7 +956,7 @@ Phase 4A `rocprofv3` 트레이스의 GPU 유휴 구간과 양 노드 NVMe(`tf-ds
    - TP=2에서 `rank 0`(`node0`, 느린 NVMe)이 2-gram 8헤드 + 3-gram 4헤드를 담당해, 미학습 실제 Zig 코드(`prompt.zig` 2K)에서도 배치 내 중복 **`31.5%`**(Markdown **`48.0%`**), 소형 워밍 캐시 적중 포함 **`53.0%`** 확인.
 
 ### 28.2 구현 요약 (`e2e2aab55ced`, 10개 파일, `+891/-32`줄, 100% 비트-동일)
-- [engram_cache.zig](../zig/src/families/dsv41/engram_cache.zig) (신규), [engram_aio.zig](../zig/src/families/dsv41/engram_aio.zig), [prompt.zig](../zig/src/families/dsv41/prompt.zig), [round.zig](../zig/src/families/dsv41/round.zig), [model.zig](../zig/src/families/dsv41/model.zig), [serve_lib.sh](../tools/dsv41-hip/serve_lib.sh), [serve.conf](../tools/dsv41-hip/serve.conf):
+- [engram_cache.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/engram_cache.zig) (신규), [engram_aio.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/engram_aio.zig), [prompt.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/prompt.zig), [round.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/round.zig), [model.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/model.zig), [serve_lib.sh](file:///home/ubuntu/ai/StrixFold/tools/dsv41-hip/serve_lib.sh), [serve.conf](file:///home/ubuntu/ai/StrixFold/tools/dsv41-hip/serve.conf):
   1. **L1/L14 디코드 AIO 분리 제출 + 드래프터 은닉 APST 기상 (`ENGRAM_APST_KEEP=1`, 추가 RAM `0 MiB`)**:
      - Layer 0 중에는 Layer 1만 제출(NVMe 큐 경합 50% 감소), Layer 1 완료 즉시 Layer 14 제출(13개 레이어 중첩).
      - `Model.verify()` 동기화 직후 및 프리필 `prompt.head()` 직전에 1-블록 비동기 `aio.touchOne()` 발행 → `~5.5~8.8 ms` NVMe 기상을 드래프터 실행(`5.5~12 ms`) 및 `head+absorb` 뒤에 완전 은닉. *(초기 Layer 14 `engramLand` 위치는 비동기 그래프 런치로 `t≈3 ms`에 조기 실행되어 무효임을 실측 확인 후 `verify()` 직후로 이관.)*
@@ -1004,10 +1004,10 @@ Phase 4A `rocprofv3` 트레이스의 GPU 유휴 구간과 양 노드 NVMe(`tf-ds
 
 ## 29. Phase 5 — Coalesced `KSplit` WMMA FP8 디코드 · `BK=64` FP8 프리필 · 코드 중복 통합 (`51a00bc7f280`, 2026-12-18)
 
-Phase 4B(MoE)·4C(Engram I/O) 해소 후 새롭게 2위 병목으로 부상한 **FP8 프로젝션([fp8.hip](../zig/kernels/hip/dsv41/fp8.hip))**을 정밀 프로파일링·최적화하고, 증분 작업 중 누적된 **5개 영역의 중복 코드**를 한 번에 정리·통합했다.
+Phase 4B(MoE)·4C(Engram I/O) 해소 후 새롭게 2위 병목으로 부상한 **FP8 프로젝션([fp8.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fp8.hip))**을 정밀 프로파일링·최적화하고, 증분 작업 중 누적된 **5개 영역의 중복 코드**를 한 번에 정리·통합했다.
 
 ### 29.1 병목 진단 & AMD Triton vs Native HIP 평가
-- **AMD Triton AOT 킷 현황**: `~/tfp/tri/kit/gfx1151/aot.json` (`triton 3.8.0+rocm10.1.0`, 202개 변형)이 이미 전체 GPU 시간의 `4.6~11.5%`(소형 보조/정규화/인덱서)만 담당하며, 나머지 **`88.5~95.4%`는 Native HIP**. 따라서 핵심 GEMV/WMMA 최적화는 **Native HIP**이 압도적으로 유리함을 확인.
+- **AMD Triton AOT 킷 현황**: `/home/ubuntu/tfp/tri/kit/gfx1151/aot.json` (`triton 3.8.0+rocm10.1.0`, 202개 변형)이 이미 전체 GPU 시간의 `4.6~11.5%`(소형 보조/정규화/인덱서)만 담당하며, 나머지 **`88.5~95.4%`는 Native HIP**. 따라서 핵심 GEMV/WMMA 최적화는 **Native HIP**이 압도적으로 유리함을 확인.
 - **FP8 디코드 병목 (`shared_swiglu`, `shared.w2`, `wq_a`, `wkv`, `idx.wq_b`, `engram.wkv`)**:
   - 기존 스칼라 `fmaf` GEMV(`WCols=1`, `Pass=1..20`, `shared_swiglu 144 VGPR`)는 `R=1`에서 `~190~200 GB/s`를 내지만, `R=6~16`에서는 스칼라 연산 벽에 막혀 실효 대역폭이 **`62~90 GB/s`**로 붕괴.
   - 핵심 통찰: 모든 FP8 `E4M3fn × 2^(sc-127)` 가중치는 **BF16에서 0-bit 무손실 정확 표현** 가능하며, gfx1151 `v_wmma_f32_16x16x16_bf16_w32`는 행(`R=1..16`)별로 독립된 FP32 누산을 1명령에 수행.
@@ -1027,15 +1027,15 @@ Phase 4B(MoE)·4C(Engram I/O) 해소 후 새롭게 2위 병목으로 부상한 *
 *(기각한 후보: 비코얼레싱 `permlanex16` WMMA 디코드 `139 GB/s` 한계, `64×128`/`128×64` 프리필 타일, `K=1152` `ks8+tail128`, `R=1..3` 스칼라↔`R>=4` WMMA 혼용 분기 — 혼용 분기는 적응형 드래프트 깊이 변화 시 1-ULP 합산 순서 차이로 행-불변성을 깨므로 전 `rows >= 1`을 WMMA 디코드로 통일.)*
 
 ### 29.3 구현 요약 (`51a00bc7f280`, 13개 파일, `+560/-325`줄)
-1. **FP8 Coalesced `KSplit` LDS-WMMA 디코드 & `BK=64` 통합 프리필** ([fp8.hip](../zig/kernels/hip/dsv41/fp8.hip), [registry.json](../zig/kernels/hip/dsv41/registry.json), [dense.zig](../zig/src/families/dsv41/dense.zig), [hip_load.zig](../zig/src/families/dsv41/hip_load.zig)):
+1. **FP8 Coalesced `KSplit` LDS-WMMA 디코드 & `BK=64` 통합 프리필** ([fp8.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fp8.hip), [registry.json](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/registry.json), [dense.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/dense.zig), [hip_load.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/hip_load.zig)):
    - 신규 6커널(`fp8.{gemv,gemv_bf16,shared_swiglu}_wmma_ks{4,8}`): `BN=16`, `16B` 코얼레싱 `uint4` 로드 + `BK=256`(`KSplit=8`, `K%256==0`) / `BK=128`(`KSplit=4`, `K%128==0`) + `shared_swiglu` 분리 `sW1`/`sW3` 2-배리어 파이프라인 + 고정 웨이브 순서 FP32 리덕션 (`73~112 VGPR`, `0 spills`, `0 flat_load`).
    - 모든 정렬된 `rows >= 1` (`x % 16 == 0`)을 WMMA 디코드로 일원화해 **`R=1..20` 전 구간 100% 행-불변성(row-invariant)** 보장; 폴백 스칼라 커널은 `Pass=1..3`으로 경량화(`shared_swiglu` `144 → 95 VGPR`).
    - 프리필 `wmma_128`/`wmma_64` 105줄 중복 코드를 단일 템플릿 `tf_ds_fp8_gemm_wmma_body<BM, BN, WavesM, WavesN, BK=64, OutBf16>`(+ `K%64==32` 테일 지원)으로 통합 (`0 spills`, `0 flat_load`).
 2. **코드 중복 제거 5종 일괄 정리**:
-   - **`fitq_moe.hip` 프리필 ISA 통합** ([fitq_moe.hip](../zig/kernels/hip/dsv41/fitq_moe.hip)): 레거시 `kSyavK`/`DevSyav` 제거, 프리필 `LoadTileT3`/`DecodeTileT3`/`WmmaChunkT3`/`gateup_pre_t3`/`down_pre_t3`를 `DevSyavFast` + `tf_ds_gconst`/`tf_ds_gmut`(`addrspace(1)`)으로 통합(`v_mad_u64` `58→21`, `Scratch=0`).
-   - **Engram `preadAll` 단일화**: [engram_io.zig](../zig/src/families/dsv41/engram_io.zig) `pub fn preadAll` 공유, [engram_cache.zig](../zig/src/families/dsv41/engram_cache.zig) 중복 `preadSlice` 제거.
-   - **`/proc/meminfo` 파서 단일화**: [meminfo.zig](../zig/src/core/meminfo.zig) 신설([root.zig](../zig/src/core/root.zig), [cuda.zig](../zig/build/cuda.zig), [hip_dsv41.zig](../zig/build/hip_dsv41.zig)) → [cuda_memory.zig](../zig/src/native/cuda_memory.zig) 및 [model.zig](../zig/src/families/dsv41/model.zig) 중복 제거.
-   - **운영 스크립트 SSOT 단일화**: `~/ai/scripts/{llm.sh,searxng.sh,strixfold_https_proxy.py}`를 `StrixFold/tools/dsv41-hip/*` 심볼릭 링크로 통합.
+   - **`fitq_moe.hip` 프리필 ISA 통합** ([fitq_moe.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fitq_moe.hip)): 레거시 `kSyavK`/`DevSyav` 제거, 프리필 `LoadTileT3`/`DecodeTileT3`/`WmmaChunkT3`/`gateup_pre_t3`/`down_pre_t3`를 `DevSyavFast` + `tf_ds_gconst`/`tf_ds_gmut`(`addrspace(1)`)으로 통합(`v_mad_u64` `58→21`, `Scratch=0`).
+   - **Engram `preadAll` 단일화**: [engram_io.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/engram_io.zig) `pub fn preadAll` 공유, [engram_cache.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/engram_cache.zig) 중복 `preadSlice` 제거.
+   - **`/proc/meminfo` 파서 단일화**: [meminfo.zig](file:///home/ubuntu/ai/StrixFold/zig/src/core/meminfo.zig) 신설([root.zig](file:///home/ubuntu/ai/StrixFold/zig/src/core/root.zig), [cuda.zig](file:///home/ubuntu/ai/StrixFold/zig/build/cuda.zig), [hip_dsv41.zig](file:///home/ubuntu/ai/StrixFold/zig/build/hip_dsv41.zig)) → [cuda_memory.zig](file:///home/ubuntu/ai/StrixFold/zig/src/native/cuda_memory.zig) 및 [model.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/model.zig) 중복 제거.
+   - **운영 스크립트 SSOT 단일화**: `/home/ubuntu/ai/scripts/{llm.sh,searxng.sh,strixfold_https_proxy.py}`를 `StrixFold/tools/dsv41-hip/*` 심볼릭 링크로 통합.
 - **검증**: `zig build test-dsv41-hip-host`, `zig test zig/src/core/meminfo.zig`, `zig build dsv41-cpu`, `zig build native-hip` (`kit 6e00a6533c78`, `lint 0 / isa-lint 0`), `./tools/dsv41-hip/run_gpu_tests.sh` (`smoke`/`abi`/`glue` 3/3 PASS).
 
 ### 29.4 2노드 실측 A/B (`run 20261218T004934Z`, `51a00bc7f280`)
@@ -1077,16 +1077,16 @@ Phase 5 이후 클러스터 2위 잔여 병목으로 부상한 **USB4 통신(`co
 - **호환 확인 항목**: `IB_PORT_ACTIVE` / `LinkUp` / `IB_MTU_4096` / `RoCE v2` (`RDMA_CORE_PORT_IBA_ROCE_UDP_ENCAP`), `imm_data` 빅엔디안 변환 일치, 한도(`MAX_MSG=248 MiB`, `MAX_QP_WR=1024`, `MAX_CQE=4096`, `MAX_SGE=4`, `GID_LEN=8`) 모두 StrixFold 요구치(`4.25 MiB`, `64/256`, `512`, `1`)를 크게 상회. (`serve.conf`에서는 `RDMA_GID=1` 지정 필요.)
 - **★ 사전 발견한 `donnerkeule/kernel/ibdev.c` 치명적 버그**:
   - 단일 프레임(L8305) 및 리오더 완료(L6260) 경로는 `wc.byte_len`을 정상 설정하지만, **다중 프래그먼트 `RDMA_WRITE_WITH_IMM` 완료 경로인 L6193–6205 및 L7005–7017(`tbv_rx_write_finish_locked`)에서 `wc.byte_len` 설정이 누락(`0` 반환)** 되어 있음.
-  - StrixFold [rdma_core.zig:124](../zig/src/families/dsv41/rdma_core.zig#L124)는 `w.byte_len != len` 시 즉시 `Mismatch`로 중단하므로, 실제 모듈 로드 전 해당 2줄(`wc.byte_len = status == IB_WC_SUCCESS ? msg->total_len : 0;` / `wrx->received`) 패치가 필수.
+  - StrixFold [rdma_core.zig:124](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/rdma_core.zig#L124)는 `w.byte_len != len` 시 즉시 `Mismatch`로 중단하므로, 실제 모듈 로드 전 해당 2줄(`wc.byte_len = status == IB_WC_SUCCESS ? msg->total_len : 0;` / `wrx->received`) 패치가 필수.
 - **실전 테스트 진행 시 필요한 사전 패키지 (양 노드, 현재 미설치)**:
   - `node1`(빌드): `dkms`, `rdma-core`, `perftest`, `ninja-build`, `patchelf`, `libnl-3-dev`, `libnl-route-3-dev`, `libudev-dev`, `libsystemd-dev`, `libcap-dev`, `libssl-dev`, `python3-docutils`, `python3-pyelftools` → `usb4-rdma-provider` `.deb`(PABI `rdmav59`, `rdma-core 61.0` 일치) 빌드 후 양 노드 설치 + `thunderbolt-ringfix`/`thunderbolt_ibverbs` DKMS 설치 + `thunderbolt_net` 블랙리스트 + `tbv0` dummy netdev + 제어 경로(`MASTER_IP`) 10GbE LAN 분리 + 양 노드 재부팅.
-- **오프라인 사전 준비 킷** (`~/ai/usb4-rdma/`): 커널 패치 2종(`0001-ibdev-set-byte-len-rdma-write-with-imm.patch`, `0003-thunderbolt-Clear-the-ring-interrupt-status-in-ring_work-linux70.patch`), `usb4_rdma_ctl.sh`, `fitq1214-dspark-rdma.conf.template`, `README.md` 준비 및 구문·상태 검증 완료.
+- **오프라인 사전 준비 킷** (`/home/ubuntu/ai/usb4-rdma/`): 커널 패치 2종(`0001-ibdev-set-byte-len-rdma-write-with-imm.patch`, `0003-thunderbolt-Clear-the-ring-interrupt-status-in-ring_work-linux70.patch`), `usb4_rdma_ctl.sh`, `fitq1214-dspark-rdma.conf.template`, `README.md` 준비 및 구문·상태 검증 완료.
 
 ---
 
 ## 31. Phase 6 — `fitq_linear.hip` 정적 ISA 감사 및 `pre_t4` · `dec_t4` · `head_plain8` 순수 HIP 최적화 (2026-12-18)
 
-Phase 5 이후 GPU 연산 측 남은 최대 타깃인 **`FITQ_t4_Attn` (`wq_b` / `wo_a` / `wo_b`) + `head_plain8`** ([fitq_linear.hip](../zig/kernels/hip/dsv41/fitq_linear.hip), [fitq_linear.zig](../zig/src/families/dsv41/fitq_linear.zig))의 `llvm-readelf --notes` · `llvm-objdump -d --mcpu=gfx1151` 정적 감사와 Phase 4A `rocprofv3` 트레이스 교차 분석을 수행했다.
+Phase 5 이후 GPU 연산 측 남은 최대 타깃인 **`FITQ_t4_Attn` (`wq_b` / `wo_a` / `wo_b`) + `head_plain8`** ([fitq_linear.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fitq_linear.hip), [fitq_linear.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/fitq_linear.zig))의 `llvm-readelf --notes` · `llvm-objdump -d --mcpu=gfx1151` 정적 감사와 Phase 4A `rocprofv3` 트레이스 교차 분석을 수행했다.
 
 ### 31.1 정적 ISA 감사 결과 (기준: `51a00bc7f280`, 전 11커널 `Scratch=0`, `flat_load=0`)
 
@@ -1126,10 +1126,10 @@ gfx1151 베어메탈 `v_wmma_i32_16x16x16_iu8` 하드웨어 상한 실측치 = *
 *(기각한 후보: `dec_t4` K-Stagger 제거(`wo_b` `53→70 µs` 역행), `dec_t4` `KSplit=8`/`WMMA` 디코드(`R=1..6`에서 `KSplit=4` `s_load_b128`보다 느림), `head_plain8` 2-term BF16 WMMA(`R=1` `2.34 ms` 역행 및 `1e-3` 오차), `pre_t4` `BM=256`(`115 VGPR` → `8 wv/SIMD`로 `M=128` 역행).)*
 
 ### 31.3 구현 요약 (`9a88907c7935`, 4개 파일, `+589/-290`줄)
-- [fitq_linear.hip](../zig/kernels/hip/dsv41/fitq_linear.hip), [registry.json](../zig/kernels/hip/dsv41/registry.json), [fitq_linear.zig](../zig/src/families/dsv41/fitq_linear.zig), [hip_load.zig](../zig/src/families/dsv41/hip_load.zig):
+- [fitq_linear.hip](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/fitq_linear.hip), [registry.json](file:///home/ubuntu/ai/StrixFold/zig/kernels/hip/dsv41/registry.json), [fitq_linear.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/fitq_linear.zig), [hip_load.zig](file:///home/ubuntu/ai/StrixFold/zig/src/families/dsv41/hip_load.zig):
   - 공통 융합 에필로그 `FqlUnrotateStore<OutBf16>` 통합(`dec_t4`, `pre_t4`, `pre_t4_128` 공유).
   - 신규 `fitq.lin.{pre_t4_128_f32,pre_t4_128_bf16,woa_pre_t4_128_bf16}` 등록(`rows > 64 && K % 128 == 0` 시 자동 라우팅), `head_plain8` 그리드 `(n+31)/32` 갱신.
-  - 검증: `zig build test-dsv41-hip-host`, `zig build dsv41-cpu`, `zig build native-hip -Dhip-triton-kit=~/tfp/tri/kit/gfx1151` (`kit 80a2d36b6634`, `173 objects, 286 kernels`, `lint 0 / isa-lint 0`), `./tools/dsv41-hip/run_gpu_tests.sh` (`smoke`/`abi`/`glue` 3/3 PASS), 프로덕션 `fitq_linear.hsaco` 전 14커널 `Scratch=0, flat=0` 확인.
+  - 검증: `zig build test-dsv41-hip-host`, `zig build dsv41-cpu`, `zig build native-hip -Dhip-triton-kit=/home/ubuntu/tfp/tri/kit/gfx1151` (`kit 80a2d36b6634`, `173 objects, 286 kernels`, `lint 0 / isa-lint 0`), `./tools/dsv41-hip/run_gpu_tests.sh` (`smoke`/`abi`/`glue` 3/3 PASS), 프로덕션 `fitq_linear.hsaco` 전 14커널 `Scratch=0, flat=0` 확인.
 
 ### 31.4 2노드 실측 A/B (`run 20261218T040242Z`, `9a88907c7935`)
 전 14개 케이스에서 **Phase 5 기준 대비 100% 동일 SHA (`Pass 1 == Pass 2 == Phase 5`, `AR_N1..4`, `par2`/`par4`/`korean` 스트림 간 100% 행-불변)** 검증 완료 및 전 종목 개선:
@@ -1157,7 +1157,7 @@ Phase 6(`9a88907c7`) 완료 시점에서 활성 매니페스트(`173 objects / 2
 
 | 순위 | 구분 | 타깃 / 레버 | 영향 워크로드 | 근거 수치 (Post-P6 비중·원인) | 예상 효과 |
 |---:|---|---|---|---|---|
-| **1** | 커널·`sudo` | **`donnerkeule` USB4-over-RDMA** | 전체 (`par4`·`code` 최대) | `coll_collect`: `par4` **~20%** (`768 ms`), `code` **~12.5%** (`226 ms`), `ar_R1` **~8.8%** (`136 ms`); `~/ai/usb4-rdma/` 준비 완료 | **최대 단일 점프** (`par4` +10~18%, `code` +6~10%) |
+| **1** | 커널·`sudo` | **`donnerkeule` USB4-over-RDMA** | 전체 (`par4`·`code` 최대) | `coll_collect`: `par4` **~20%** (`768 ms`), `code` **~12.5%** (`226 ms`), `ar_R1` **~8.8%** (`136 ms`); `/home/ubuntu/ai/usb4-rdma/` 준비 완료 | **최대 단일 점프** (`par4` +10~18%, `code` +6~10%) |
 | **2** | **`.conf` 1줄** | **`TF_DS_PREFILL_SPLIT=256 → 0` 검증** | 프리필 (`2K~524K`) | `model.zig:57,1275` — `2048`행 청크를 `1024×2`로 쪼개 레이어 0..19를 2회 실행(`gateup_pre_t3` 60회); `384` routed experts (`e_local=192`, `top_k=6`)에서 `1024`행당 적중률 `99.99999%` → **레이어 0..19 FITQ MoE 가중치 `~51 GB`를 매 2K 청크마다 2회 중복 읽기** (대역폭 비용 ~150~220 ms vs TCP `coll_collect` 전체 72 ms). VRAM 증가 0 | 프리필 **+10~18%** (실측 검증 대상; 업스트림 FP8 시절 +34%와 FITQ t3 손익 교차점 확인) |
 | **3** | **`.conf` 2줄** | **`ROUND_MS` / `DRAFT_MS` 재보정** (+ `L2_PREFETCH` 재검증) | `code` · `par2` · `par4` | 현재 Phase 4A 수치(`34.1..118.3 ms`, `DRAFT_MS=5.5`) 고착 vs 현 실측 `R=1 = 30.6 ms`(-10%) 및 Phase 5/6으로 평탄화된 `R=6..16` 기울기 → `scheduler_costs.zig:42`의 under-drafting 해소 | `code`/`par2`/`par4` **+2~5%** |
 | **4** | **순수 HIP (7A)** | **`fitq_moe.hip` 프리필 (`gateup_pre_t3` / `down_pre_t3`)** | 프리필 | `D_prefill_2k`의 **~45% (`443 ms`)** — Phase 6 `pre_t4`에서 입증한 4대 결함 그대로 잔존: `WmmaChunkT3` 루프 내 `if (j < live_tok_tiles)` 분기, 무스위즐 `sh.b[16][4][16]` 뱅크 컨플릭트, 에필로그 최대 **23회 `__syncthreads()`**, 글로벌 로드·WMMA 직렬화 | 프리필 **+12~20%** |
@@ -1232,7 +1232,7 @@ Phase 7 실측 텔레메트리(`speculative.proposer.rounds_by_rows` / `draft_ms
 | **실제 Zig/MD 프리필 (`2.4K` / `2.9K` / `11.8K` / `24.4K`)** | `zig_2k 1,218` · `10k 1,659` · `20k 1,711` | **`zig_2k 1,300.3` · `real_code1 1,334.7` · `krmd 1,492.3` · `zig_10k 1,721.2` · `zig_20k 1,760.9 tok/s`** | *(동일 커널)* | **`2K +6.8%` · `10K +3.7%` · `20K +2.9%`** | 긴 문맥 `1,760+ tok/s` 돌파 |
 
 - **구현 커밋 (`51fedb52d732`, `14개 파일`, `+1,321/-664`)**: `abi.h`, `aux_gate.hip`, `aux_hc.hip`, `fitq_moe.hip`, `fp8.hip`, `registry.json`, `dense.zig`, `fitq_experts.zig`, `hip_load.zig`, `tri_aux.zig`, `tri_basic.zig`, `tri_hc.zig`, `tri_norm.zig`, `README.md`. `TF_DS_AUX=triton`으로 Phase 7B 신규 보조 커널 즉시 비활성화 가능.
-- **남은 `sudo`/물리 작업 (귀가 후 진행)**: (1) `gufo-org/donnerkeule` USB4-over-RDMA 적용(`~/ai/usb4-rdma/` 준비 완료 — 남은 최대 단일 병목 `coll_collect` `15.1%` 해소), (2) USB4 `1-2` 케이블 `20G → 40G` 링크 점검.
+- **남은 `sudo`/물리 작업 (귀가 후 진행)**: (1) `gufo-org/donnerkeule` USB4-over-RDMA 적용(`/home/ubuntu/ai/usb4-rdma/` 준비 완료 — 남은 최대 단일 병목 `coll_collect` `15.1%` 해소), (2) USB4 `1-2` 케이블 `20G → 40G` 링크 점검.
 
 
 ---
@@ -1248,7 +1248,7 @@ Phase 7 실측 텔레메트리(`speculative.proposer.rounds_by_rows` / `draft_ms
 - **★ Linux 7.0 `128 µs` 인터럽트 스로틀링 발견 및 `tb_ring_throttling()` 백포트 (`0005` 패치)**:
   - 1차 `perftest`에서 `64 B`와 `4 KiB` 지연이 모두 **`65.29 µs`**(128 µs RTT의 절반)로 고정되는 이상 현상 포착.
   - 원인: Ubuntu 26.04 커널 `Linux 7.0.0-48`의 `drivers/thunderbolt/nhi.c`가 `REG_INT_THROTTLING_RATE`를 `128 µs`로 하드코딩하고 `tb_ring_throttling()` 심볼을 export하지 않아 `donnerkeule`이 스로틀링을 `0 ns`로 끌 수 없었음.
-  - **해결**: Linux 7.1+의 `tb_ring_throttling()`을 `nhi.c`에 백포트하는 `0005-thunderbolt-Export-tb_ring_throttling-linux70.patch` 작성 → `thunderbolt-ringfix/7.0.0.3` 무재부팅 리로드(`using optional tb_ring_throttling() helper` 확인).
+  - **해결**: Linux 7.1+의 `tb_ring_throttling()`을 `nhi.c`에 백포트하는 [`0005-thunderbolt-Export-tb_ring_throttling-linux70.patch`](file:///home/ubuntu/ai/usb4-rdma/patches/0005-thunderbolt-Export-tb_ring_throttling-linux70.patch) 작성 → `thunderbolt-ringfix/7.0.0.3` 무재부팅 리로드(`using optional tb_ring_throttling() helper` 확인).
   - **효과**: `ib_write_lat 64 B` **`65.29 → 7.72 µs` (8.5× 단축)**, `4 KiB` `65.25 → 10.32 µs` (**6.3×**), `120 KiB` `160.20 → 36.45 µs` (**4.4×**), StrixFold RDMA 1차→2차 디코드 **+27% ~ +34%** 즉시 점프.
 
 ### 34.2 RDMA 2차 열세 원인 분석 → "GTR9 Pro 40G+20G 고질병" 오해 해소 & 케이블 포렌식
@@ -1261,7 +1261,7 @@ Phase 7 실측 텔레메트리(`speculative.proposer.rounds_by_rows` / `draft_ms
   - "GTR9 Pro의 2번째 USB4 포트는 원래 20G로 떨어지는 고질병"이라는 추측을 검증하기 위해 3개 케이블(`#1`, `#2`, `#3`)을 `node0`/`node1` 양쪽 4개 포트(`0-2`, `1-2`)에 순차 교차 테스트:
     - **포트 4개(`node0 0-2/1-2`, `node1 0-2/1-2`) 모두 케이블 `#1`에서 `20.0 Gb/s × 2 (40 Gbps)` 완벽 정상** 확인!
     - 기존에 20G로 떨어지던 **케이블 `#2`**는 단품/순차 연결 시 간헐적으로 `40G`로 협상되기도 했으나, **`#1 + #2` 동시 `40G+40G` 양방향 부하(`72.5 / 88.9 Gbps`)를 걸자마자 케이블 `#1`은 양쪽 4개 카운터 `rx_lost_frames = 0 / 0 / 0 / 0` 무결점인 반면, 오직 케이블 `#2`의 양쪽 레일에서만 `3,810` 프레임 대량 손실(`2,529 / 458` · `4 / 819`)이 폭발하며 `1 MiB BIDIR`이 타임아웃 실패.**
-    - **결론**: `USB4 40Gbps` 표기라도 신호 무결성(SI) 마진이 경계선인 불량 케이블(`#2`)이 부팅/리셋 시 `20G`로 트레이닝 다운되고, `40G`로 붙더라도 고부하에서 패킷 손실을 유발한 것이 첫날부터 이어진 `40G+20G`의 유일한 원인이었음.
+    - **결론**: `USB4 40Gbps` 표기라도 신호 무결성(SI) 마진이 경계선인 불량 케이블(`#2`)이 부팅/리셋 시 `20G`로 트레이닝 다운되고, `40G`로 붙더라도 고부하에서 패킷 손실을 유발한 것이 12/16 첫날부터 이어진 `40G+20G`의 유일한 원인이었음.
   - **테스트 HW 및 확정 물리 배선 (`2 × Beelink GTR9 Pro`)**:
     - 양 노드 후면 USB4 포트 매핑 실측: **왼쪽 포트 = `0-2` (`domain 0`, `usb4_rdma0/1`)**, **오른쪽 포트 = `1-2` (`domain 1`, `usb4_rdma5/6`)**.
     - `40G + 40G (80 Gbps)` 검증 배선: **케이블 A (`#3`, `node0 왼쪽` ↔ `node1 오른쪽`)** · **케이블 B (`#1`, `node0 오른쪽` ↔ `node1 왼쪽`)** + 직결 10GbE 이더넷(`enp198s0`). *(교차/일자 배선 모두 80G 동일 동작; RDMA 시 동일 물리 케이블의 `lane=0` 장치 `RDMA_DEV0=usb4_rdma0`, `RDMA_DEV1=usb4_rdma5` 페어링으로 4레일 자동 스트라이핑.)*
@@ -1270,7 +1270,7 @@ Phase 7 실측 텔레메트리(`speculative.proposer.rounds_by_rows` / `draft_ms
     - `4 MiB` / `1 MiB` / `256 KiB` 양방향: **`101.88` / `100.64` / `102.94 Gbps`** (100 Gbps 돌파!)
     - 지연: `120 KiB` **`33.10 µs`** (min `28.16`, TCP `67.2`의 절반), `320 KiB` **`63.25 µs`** (min `57.54`, TCP `147.6` 대비 2.3× 단축)
     - 양 노드 8개 레일 **`rx_lost_frames = 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0`** (`~110 GB` 전송, 손실 0건) 및 부하 후 `40G + 40G` 유지.
-  - 이를 재사용 가능한 양방향 케이블 검증 도구 **`tools/dsv41-hip/usb4_cable_test.sh`**(RDMA/TCP 자동 감지, 양 노드 속도·프레임 손실 0 자동 판정)로 구현하고 `README.md` 트러블슈팅에 반영.
+  - 이를 재사용 가능한 양방향 케이블 검증 도구 **`StrixFold/tools/dsv41-hip/usb4_cable_test.sh`**(RDMA/TCP 자동 감지, 양 노드 속도·프레임 손실 0 자동 판정)로 구현하고 `README.md` 트러블슈팅에 반영.
 
 ### 34.3 RDMA 3차 (`40G + 40G = 80 Gbps`, `COLL_SLOT_KIB=41024`, `COLL_PROXY_CPU=15`) StrixFold A/B 실측
 - 설정 변경: `RDMA_DEV0=usb4_rdma0`, `RDMA_DEV1=usb4_rdma5` (동일 물리 케이블 페어링), `COLL_SLOT_KIB=41024` (`641 MiB` coherent slab → `prefill_2k` 전체 gather를 RDMA 슬롯에 수용해 `host` 폴백 완전 제거), `COLL_PROXY_CPU=15` (`thunderbolt` 데이터 IRQ가 0건인 CCD1 전용 물리 코어로 분리).
@@ -1306,8 +1306,8 @@ Phase 7 실측 텔레메트리(`speculative.proposer.rounds_by_rows` / `draft_ms
     - 실측 `rounds_by_rows`: `R=1` `30.21 ms` · `R=2` `37.55 ms` · `R=3` `42.43 ms` · **`R=6` `54.40 ms`** (TCP 대비 `-2.20 ms/rnd`) · **`par4 (R=16)` `91.91 ms`** (TCP 대비 `-2.3 ms/rnd`) · `draft_ms` `5.51 ms`.
     - 무결성: `150,943`회 gather 중 `host = 0`, 8개 레일 `rx_lost_frames = 0`, 전 종목 SHA 100% 일치.
 - **단일 저장소(`main` 브랜치) 통합 완료**:
-  - `tools/usb4-rdma/`에 이식 가능한 `usb4_rdma_ctl.sh`(`build`/`install`/`iommu-off`/`iommu-on`/`rollback`) + 패치 3종(`0001`/`0003`/`0005`) + 템플릿 + `README.md` 패키징.
-  - `tools/dsv41-hip/llm.sh`가 부팅된 커널의 전송 모드(`RDMA` vs `TCP`)를 자동 감지하고, `node_desc` UUID로 `RDMA_DEV0`/`RDMA_DEV1`을 자동 페어링(교차/일자 배선 모두 지원)하며, 양 노드 40G 링크 속도와 `amd_iommu` 상태를 실시간 점검하도록 통합.
+  - `StrixFold/tools/usb4-rdma/`에 이식 가능한 `usb4_rdma_ctl.sh`(`build`/`install`/`iommu-off`/`iommu-on`/`rollback`) + 패치 3종(`0001`/`0003`/`0005`) + 템플릿 + `README.md` 패키징.
+  - `llm.sh`가 부팅된 커널의 전송 모드(`RDMA` vs `TCP`)를 자동 감지하고, `node_desc` UUID로 `RDMA_DEV0`/`RDMA_DEV1`을 자동 페어링(교차/일자 배선 모두 지원)하며, 양 노드 40G 링크 속도와 `amd_iommu` 상태를 실시간 점검하도록 통합.
   - 프로덕션 `.conf` 6종(`524k`/`1m`/`wide` × `unbound`/`stock`)을 80G RDMA 보정값(`ROUND_MS`, `COLL_SLOT_KIB=41024`, `COLL_PROXY_CPU=15`)으로 전환하고 기존 TCP 원본은 `~/tfp/run/conf/tcp-backup/`에 보존.
 
 
@@ -1368,3 +1368,70 @@ Phase 7 실측 텔레메트리(`speculative.proposer.rounds_by_rows` / `draft_ms
 | **128K** (`131,062t`) | *(미측정)* | **`32.32 tok/s`** (**`30.94 ms`** — Phase 7 64K와 동률!) | **`49.68 tok/s`** (`1.54 s`, `88.1k tok/s` eff., `129k` 캐시 적중) |
 
 - **핵심 의의**: `2K → 128K` (**64배** 컨텍스트 확장) 동안 순수 AR TPOT 증가가 단 **`+0.61 ms` (`30.33 → 30.94 ms`, 1K 토큰당 `4.8 µs`)**에 불과하며, **128K 디코드 속도가 기존 Phase 7의 64K 속도와 동일** 수준에 도달. 전 테스트 `host = 0`, 양 노드 RDMA `rx_lost_frames = 0`.
+
+
+---
+
+## 36. Beelink GTR9 Pro 전용 동적 TDP(120W ↔ 140W) & `IT8613E` 팬 제어 검증 · 120W 프리필 전력 병목 실측 (2026-12-18)
+
+### 36.1 하드웨어 가드(GTR9 Pro 전용) 및 SMU / Super I/O 검증 결과
+- **왜 Beelink GTR9 Pro 전용 하드웨어 가드가 필수인가**:
+  - Beelink GTR9 Pro에는 리눅스 표준 `/sys/firmware/acpi/platform_profile` 및 `amdgpu power1_cap` 인터페이스가 노출되지 않음.
+  - 따라서 소프트웨어 전력·팬 제어는 **(1) `RyzenAdj v0.19.0`의 AMD SMU 메일박스 쓰기**와 **(2) `frankcrawford/it87` 커널 모듈의 `IT8613E` Super I/O(`0xa30`, rev 12) 팬 PWM 레지스터(`pwm2`/`pwm3`) 쓰기**에 의존.
+  - 타 Strix Halo 보드(Bosgame M5, Framework Desktop, GMKtec EVO-X2, Sixunited AXB35 등)는 서로 다른 EC/Super I/O 칩(`IT5570`, ChromeEC 등)과 레지스터 맵을 쓰므로 무작위 쓰기 시 EC 상태 오염·팬 정지·시스템 프리징 위험이 있음.
+  - 모든 열/전력 스크립트(`StrixFold/tools/thermal/`)는 **`hw_guard.sh`**를 통해 아래 5개 조건이 모두 일치할 때만 실행하고, 하나라도 불일치하면 즉시 거부(`REFUSED`)하도록 강제:
+    1. `board_vendor == "AZW"` & `board_name == "GTR Pro"`
+    2. `cpu family == 26` & `model == 112` (AMD Strix Halo)
+    3. PCI `00:00.0 == [1022:1507]`
+    4. (팬 제어 시) `hwmon*/name == "it8613"` + `fan2_input`, `pwm2/3`, `pwm2/3_enable` 존재 (`pwm2_freq == 23437` 검증)
+- **양 노드 하드웨어 식별 및 BIOS 버전 차이 확인**:
+  - `node1`: `AZW / GTR Pro`, `Fam26/Mod112`, `1022:1507`, **`bios=GTRPRPI1001C`**, `Linux 7.0.0-48-generic`
+  - `node0`: `AZW / GTR Pro`, `Fam26/Mod112`, `1022:1507`, **`bios=GTRPR09`** *(동일 모델이나 BIOS 리비전 상이 — 140W A/B 실행 전 `node0`의 `ryzenadj`/`it87` 응답을 별도 사전 확인하도록 설계)*
+- **`node1` 실측 제어 검증**:
+  - **`RyzenAdj v0.19.0`** (`FAM_STRIXHALO`, SMU BIOS v25, PM Table `64020c`):
+    - 기본 BIOS `Balanced`: `STAPM=120.0W`, `PPT FAST=120.0W`, `PPT SLOW=120.0W`, `THM LIMIT CORE=90.0°C`.
+    - `--stapm-limit=140000 --fast-limit=140000 --slow-limit=140000` 적용 시 **`STAPM=132.0W`**, **`PPT FAST=140.0W`**, **`PPT SLOW=140.0W`** 반영, 3초 유지 동안 EC 리셋 없음, `120000` 원복 정상.
+  - **`IT8613E` 팬 제어** (`modprobe hwmon-vid` 선행 필수 → `insmod it87.ko` 성공):
+    - `fan2_input` (`0 RPM` @ `≤30°C`, `1,421 RPM` @ 유휴 `pwm=70`, `2,616 RPM` @ 수동 `pwm=160`), `pwm2` & `pwm3` (`freq=23437`, BIOS SmartGuardian `en=2`, `point1=30°C / hyst=26°C`, `point2=35°C`, `point3=91°C`, `slope=8`, `auto_start=70`).
+    - **핵심 Quirk 발견 및 해결**: `temp1`이 `[30°C, 35°C]` 히스테리시스 구간에 있을 때 수동 `pwm=160 (en=1)`에서 곧바로 `en=2`로 바꾸면 `pwm=160 (2,616 RPM)`이 래치되어 내려오지 않음 → **`en=1` → `pwm=auto_start(70)` 기록 → `en=2` 전환** 순서(`restore_it8613_auto()`)로 즉시 정숙 원복(`0~1,420 RPM`, 부하 시 자동 가동 `1,421→1,962 RPM`) 확인.
+- **120W `Balanced` 콜드 프리필 1Hz 양노드 텔레메트리 기준선 (`dsv41-fitq-unbound`, Phase 8 `kit 558e19f60906`)**:
+
+| 콜드 프롬프트 (`cached=0`) | `prefill_s` | `pp` (`tok/s`) | `node0` (Avg / Max W · SCLK · `Tmax`) | `node1` (Avg / Max W · SCLK · `Tmax` · Fan) |
+|---|---:|---:|---|---|
+| **2.7K** (`2,722t`) | `1.877 s` | `1,450.0` | `80.9 / 80.9 W` · `1,918 MHz` · `42.0 °C` | `72.9 / 72.9 W` · `1,851 MHz` · `47.0 °C` · `1,421 RPM` |
+| **14.3K** (`14,279t`) | `8.074 s` | `1,768.4` | `112.6 / 119.6 W` · `2,371 MHz` · `45.0 °C` | `113.2 / 119.1 W` · `2,466 MHz` · `59.0 °C` · `1,767 RPM` |
+| **29.8K** (`29,779t`) | `16.679 s` | `1,785.4` | `117.9 / 119.8 W` · `2,403 MHz` · `50.0 °C` | `118.3 / 119.8 W` · `2,442 MHz` · `63.0 °C` · `1,844 RPM` |
+| **97.3K** (`97,313t`) | `55.872 s` | `1,741.7` | **`119.0 / 120.0 W`** · `2,407 MHz` · `59.0 °C` | **`118.9 / 119.8 W`** · `2,444 MHz` · `73.0 °C` · `1,962 RPM` |
+
+- **발견 사항**:
+  1. 14K~97K 콜드 프리필은 양 노드 모두 **`119.8–120.0 W` 전력 캡에 100% 고정**되어 GPU SCLK가 **`2,403–2,444 MHz`**(`max 2,900 MHz` 대비 **~450–490 MHz 미사용**)로 묶임.
+  2. 열 여유는 매우 큼 (`node0 59°C`, `node1 73°C`, 팬 `1,962 RPM`). 다만 동일 `119.8 W`에서 `node1` (`GTRPRPI1001C`)이 `node0` (`GTRPR09`)보다 약 `14°C` 높게 관측됨.
+  3. 다음 단계: 하드웨어 가드 적용 A/B 스크립트(`StrixFold/tools/thermal/bench_prefill_tdp_ab.sh`)로 양 노드 `140W + 안전 팬(pwm=170)` 프리필 실측 완료 (아래 `36.2`).
+
+### 36.2 `node0` (`GTRPR09` / SMU `0x0a640700`) 호환성 확인 및 120W vs 140W 콜드 프리필 A/B 실측
+- **읽기 전용 교차 검증 (`probe_readonly.sh`, 쓰기 0회)**:
+  - `node1` (`GTRPRPI1001C`, `2026-05-12`, `smc_fw=0x0a640500`)과 `node0` (`GTRPR09`, `2026-10-22`, `smc_fw=0x0a640700`)은 BIOS 날짜가 5개월 차이 나지만, `SMU BIOS Interface v25`, `PM Table 64020c`, `IT8613E @ 0xa30 rev 12`, `pwm2/pwm3` SmartGuardian 전 레지스터(`30°C/hyst 26°C/35°C/91°C`, `slope=8`, `auto_start=70`, `23437 Hz`)가 **100% 동일**함을 확인.
+  - 따라서 120W에서 `node1`이 `node0`보다 `14°C` 높게 관측된 원인은 BIOS 팬 커브 차이가 아니라 배치·흡기 흐름 또는 서멀 접촉 편차로 판명.
+- **120W `Balanced` vs 140W Boost (`RyzenAdj` + 안전 팬 `pwm=170` ~67%) 실측 비교 (`dsv41-fitq-unbound`, 80G RDMA, Phase 8 `kit 558e19f60906`)**:
+
+| 콜드 프롬프트 (`cached=0`) | `120W` (`pp` / `prefill_s`) | **`140W` (`pp` / `prefill_s`)** | 향상 (`Δ pp` / `Δ s`) | 실측 전력 (`node0` / `node1`) | GPU SCLK (`node0` / `node1`) | `Tmax` (`node0` / `node1`) | 팬 (`node0` / `node1`) |
+|---|---:|---:|---:|---|---|---|---|
+| **14.3K** (`14,282t`) | `1,768.4` (`8.074 s`) | **`1,866.4`** (`7.652 s`) | **`+5.5%`** (`-0.42 s`) | `128.4→137.8 W` / `126.6→138.5 W` | `2,647 / 2,621 MHz` | `50 / 69 °C` | `2,667 / 2,743 RPM` |
+| **29.8K** (`29,782t`) | `1,785.4` (`16.679 s`) | **`1,866.1`** (`15.959 s`) | **`+4.5%`** (`-0.72 s`) | `136.3→139.3 W` / `137.0→139.1 W` | `2,622 / 2,619 MHz` | `56 / 72 °C` | `2,667 / 2,755 RPM` |
+| **97.3K** (`97,316t`) | `1,741.7` (`55.872 s`) | **`1,822.0`** (`53.413 s`) | **`+4.6%`** (`-2.46 s`) | **`137.9→139.4 W`** / **`137.9→139.2 W`** | `2,581 / 2,617 MHz` | `63 / 79 °C` | `2,710 / 2,766 RPM` |
+
+- **결과 해석 및 결론**:
+  1. **전력 지속성 검증**: `ryzenadj -i` 표기상 `STAPM=132W`지만 실제 53초 97K 연속 부하 동안 양 노드 모두 **`137.9 W` 평균 (`139.4 W` 피크)**을 안정적으로 유지했고, 종료 후 `120W / 90°C / pwm=70 (en=2)`로 즉시 정숙 원복됨(`~10W`, `~1,600 RPM` → 냉각).
+  2. **프리필 이득이 `+4.5% ~ +5.5%`인 물리적 이유**: `+16%` 전력(`119→138 W`)이 V/f 곡선 상단에서 `+7.1~9.1%` GPU 클럭(`2.42→2.62 GHz`)으로 전환되며, DeepSeek V4.1 MoE 프리필(`PREFILL_SPLIT=256`)은 절반가량이 클럭 의존 연산, 나머지 절반이 TDP와 무관한 LPDDR5X MoE 가중치 스트리밍이므로 최종 `+4.5% ~ +5.5%`(`97K -2.46초`) 향상에 수렴.
+  3. **여름철 능동 팬 제어의 실익이 더 큼**: 겨울철 실내에서도 `node1`이 120W 자동 팬(`1,962 RPM`)에서 `73°C`, 140W(`2,766 RPM`)에서 `79°C`까지 올라가므로, 여름철(`+10~15°C`)에는 **120W 유지 상태에서도** `IT8613E` 기반 부하 연동 능동 팬 제어(유휴 시 BIOS 자동 정숙 ↔ 부하/고온 시 선제적 PWM 가속)가 스로틀링 방지와 10GbE·NVMe 발열 관리에 핵심적.
+
+### 36.3 Beelink GTR9 Pro 전용 동적 전력/팬 데몬 (`tools/thermal/`) 및 `llm.sh` On/Off 통합
+- **구성 요소 (`StrixFold/tools/thermal/`)**:
+  - `hw_guard.sh`: 양 노드 `AZW / GTR Pro` + `Fam26/Mod112` + PCI `1022:1507` + `it8613` 엄격 검증 및 `restore_it8613_auto()` (`en=1 → pwm=auto_start → en=2`).
+  - `strixfold_thermald.py`: 노드별 독립 `systemd` 데몬 (`strixfold-thermal.service`). 시작 시 비-GTR9 Pro 보드면 즉시 오류 종료(`exit 1`). `O_NOFOLLOW` 화이트리스트로 `/var/lib/strixfold-thermal/mode` (`off` / `boost-140w` / `summer-120w` / `summer-140w`)를 읽고, 2 Hz sysfs 폴링(`gpu_busy`, `power1_average`, `max(amdgpu, k10temp)`)으로 유휴 시 완전 정숙(`120W` + BIOS 자동 팬) ↔ LLM 부하 시 동적 `140W` 및 능동/여름 팬 제어, 과열 백스톱(`≥82–84°C → 120W` 강등), `SIGTERM`/`EXIT` 시 무조건 `120W + 90°C + BIOS 자동 팬` 복원.
+  - `install_thermal.sh`: 양쪽 노드 1회 원클릭 설치기 (`ryzenadj`, `it87` DKMS + `/etc/modules-load.d/it87-gtr9pro.conf` 부팅 영속화, `strixfold-thermal.service` 기본 `off` 기동, `--uninstall` 지원).
+  - `thermal_ctl.sh` & `llm.sh` 통합: `llm.sh start ... [--thermal=off|boost-140w|summer-120w|summer-140w]`, 대화형 시작 시 ON/OFF 선택(기본 `OFF` 정숙), 메인 메뉴 `10)` 및 `~/llm.sh thermal ...` 실시간 전환. **`off` 이외의 모드를 선택하면 양쪽 노드 GTR9 Pro 여부를 먼저 검증하며, 비-GTR9 Pro 보드에서는 즉시 에러(`exit 1`)로 차단**.
+- **검증**: `strixfold_thermald.py --self-test`(비-GTR9 Pro `Framework`·잘못된 CPU 거부 + 상태 머신 + 과열 백스톱 + `IT8613E` 복원), `hw_guard.sh` 부정 테스트(`GMKtec EVO-X2` 거부 `rc=1`), `thermal_ctl.sh check`(양 노드 `GTRPRPI1001C` + `GTRPR09` 모두 통과), `llm.sh status`/`--thermal=invalid`/`--thermal=boost-140w`(데몬 미설치 시 실행 중 LLM 무영향 차단) 전원 PASS.
+
+
+
