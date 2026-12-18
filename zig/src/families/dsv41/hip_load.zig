@@ -161,6 +161,9 @@ pub fn fitqLinear(kit: *const gpu.Kit) !?fitq_linear.Kernels {
         .pre_t4_f32 = try bind(kit, "fitq.lin.pre_t4_f32", p.FitqLinPreT4F32),
         .pre_t4_bf16 = try bind(kit, "fitq.lin.pre_t4_bf16", p.FitqLinPreT4Bf16),
         .woa_pre_t4_bf16 = try bind(kit, "fitq.lin.woa_pre_t4_bf16", p.FitqWoaDecT4Bf16),
+        .pre_t4_128_f32 = try optional(kit, "fitq.lin.pre_t4_128_f32", p.FitqLinPreT4F32),
+        .pre_t4_128_bf16 = try optional(kit, "fitq.lin.pre_t4_128_bf16", p.FitqLinPreT4Bf16),
+        .woa_pre_t4_128_bf16 = try optional(kit, "fitq.lin.woa_pre_t4_128_bf16", p.FitqWoaDecT4Bf16),
         .head_plain8 = try bind(kit, "fitq.lin.head_plain8", p.FitqHeadPlain8),
     };
 }
@@ -490,7 +493,9 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const flk: fitq_linear.Kernels = .{
         .rot_q_128 = fake(&n), .rot_q_256 = fake(&n), .rot_q_1024 = fake(&n), .rot_f32_1024 = fake(&n),
         .dec_t4_f32 = fake(&n), .dec_t4_bf16 = fake(&n), .woa_dec_t4_bf16 = fake(&n),
-        .pre_t4_f32 = fake(&n), .pre_t4_bf16 = fake(&n), .woa_pre_t4_bf16 = fake(&n), .head_plain8 = fake(&n),
+        .pre_t4_f32 = fake(&n), .pre_t4_bf16 = fake(&n), .woa_pre_t4_bf16 = fake(&n),
+        .pre_t4_128_f32 = fake(&n), .pre_t4_128_bf16 = fake(&n), .woa_pre_t4_128_bf16 = fake(&n),
+        .head_plain8 = fake(&n),
     };
     const flsc: fitq_linear.Scratch = .{ .cap = 128, .x_rot_cap = 64, .act_i8 = 0x300000, .act_scale = 0x310000, .act_sum = 0x320000, .x_rot = 0x330000 };
     const fl_wob: weights.Linear = .{ .k = 4096, .n = 5120, .fitq = .{ .kind = .t4, .streams = 0x1000, .s_row = 0x2000, .out_signs = 0x3000, .sign_in = 0x4000, .rot_in = 128, .rot_out = 128, .unit = 0.12, .c_shift = 28.5, .stream_bytes = 10485760 } };
@@ -504,6 +509,9 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(fitq_linear.linear(&flk, s, fl_wob, flsc, 0x1000, 4096, 0x2000, 5120, 64, false, false), .{ .{ flk.rot_q_128, p.FitqRotQ }, .{ flk.pre_t4_f32, p.FitqLinPreT4F32 } });
     try expectPacked(fitq_linear.linear(&flk, s, fl_wqb, flsc, 0x1000, 1280, 0x2000, 16384, 64, true, false), .{ .{ flk.rot_q_256, p.FitqRotQ }, .{ flk.pre_t4_bf16, p.FitqLinPreT4Bf16 } });
     try expectPacked(fitq_linear.woa(&flk, s, &fl_woa, flsc, 0x1000, 16384, 0x2000, 4096, 64), .{ .{ flk.rot_q_1024, p.FitqRotQ }, .{ flk.woa_pre_t4_bf16, p.FitqWoaDecT4Bf16 } });
+    try expectPacked(fitq_linear.linear(&flk, s, fl_wob, flsc, 0x1000, 4096, 0x2000, 5120, 128, false, false), .{ .{ flk.rot_q_128, p.FitqRotQ }, .{ flk.pre_t4_128_f32.?, p.FitqLinPreT4F32 } });
+    try expectPacked(fitq_linear.linear(&flk, s, fl_wqb, flsc, 0x1000, 1280, 0x2000, 16384, 128, true, false), .{ .{ flk.rot_q_256, p.FitqRotQ }, .{ flk.pre_t4_128_bf16.?, p.FitqLinPreT4Bf16 } });
+    try expectPacked(fitq_linear.woa(&flk, s, &fl_woa, flsc, 0x1000, 16384, 0x2000, 4096, 128), .{ .{ flk.rot_q_1024, p.FitqRotQ }, .{ flk.woa_pre_t4_128_bf16.?, p.FitqWoaDecT4Bf16 } });
     try expectPacked(fitq_linear.linear(&flk, s, fl_head, flsc, 0x1000, 5120, 0x2000, 64640, 4, false, false), .{ .{ flk.rot_f32_1024, p.FitqRotF32 }, .{ flk.head_plain8, p.FitqHeadPlain8 } });
     // the edit (edit.zig) of a block's wo_b output in place, and of its shared down's added to the MoE sum
     try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0 }, 0x3000, 5120, 0x3000, 5120, 5120, 6, false), .{.{ dk.edit.?, p.DenseEdit }});

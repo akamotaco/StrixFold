@@ -15,6 +15,9 @@ pub const Kernels = struct {
     pre_t4_f32: gpu.Function,
     pre_t4_bf16: gpu.Function,
     woa_pre_t4_bf16: gpu.Function,
+    pre_t4_128_f32: ?gpu.Function = null,
+    pre_t4_128_bf16: ?gpu.Function = null,
+    woa_pre_t4_128_bf16: ?gpu.Function = null,
     head_plain8: gpu.Function,
 };
 
@@ -84,7 +87,7 @@ pub fn linear(
                     a.add(@as(i32, @intCast(l.n)));
                     a.add(@as(i32, @intCast(rr)));
                     a.add(@as(i64, @intCast(ldy)));
-                    try gpu.launch.launch(k.head_plain8, .{ .grid = .{ .x = (l.n + 15) / 16 }, .block = .{ .x = 256 } }, s, &a);
+                    try gpu.launch.launch(k.head_plain8, .{ .grid = .{ .x = (l.n + 31) / 32 }, .block = .{ .x = 256 } }, s, &a);
                 }
                 r0 += rr;
             }
@@ -151,7 +154,8 @@ pub fn linear(
                     try gpu.launch.launch(k.dec_t4_f32, .{ .grid = .{ .x = l.n / 128 }, .block = .{ .x = 512 } }, s, &a);
                 }
             } else {
-                const blocks: u32 = ((@as(u32, @intCast(rows)) + 63) / 64) * (l.n / 128);
+                const use_128 = rows > 64 and (l.k % 128 == 0) and
+                    (if (out_bf16) k.pre_t4_128_bf16 != null else k.pre_t4_128_f32 != null);
                 var a: gpu.Args = .{};
                 a.add(fl.streams);
                 a.add(fl.s_row);
@@ -166,11 +170,15 @@ pub fn linear(
                 a.add(@as(i64, @intCast(ldy)));
                 a.add(fl.unit);
                 a.add(fl.c_shift);
-                if (out_bf16) {
-                    try gpu.launch.launch(k.pre_t4_bf16, .{ .grid = .{ .x = blocks }, .block = .{ .x = 256 } }, s, &a);
+                if (!out_bf16) a.add(@as(i32, @intFromBool(accumulate)));
+                if (use_128) {
+                    const blocks: u32 = ((@as(u32, @intCast(rows)) + 127) / 128) * (l.n / 128);
+                    const f = if (out_bf16) k.pre_t4_128_bf16.? else k.pre_t4_128_f32.?;
+                    try gpu.launch.launch(f, .{ .grid = .{ .x = blocks }, .block = .{ .x = 512 } }, s, &a);
                 } else {
-                    a.add(@as(i32, @intFromBool(accumulate)));
-                    try gpu.launch.launch(k.pre_t4_f32, .{ .grid = .{ .x = blocks }, .block = .{ .x = 256 } }, s, &a);
+                    const blocks: u32 = ((@as(u32, @intCast(rows)) + 63) / 64) * (l.n / 128);
+                    const f = if (out_bf16) k.pre_t4_bf16 else k.pre_t4_f32;
+                    try gpu.launch.launch(f, .{ .grid = .{ .x = blocks }, .block = .{ .x = 256 } }, s, &a);
                 }
             }
         },
@@ -241,6 +249,9 @@ pub fn woa(
     a.add(fl0.c_shift);
     if (rows <= 16) {
         try gpu.launch.launch(k.woa_dec_t4_bf16, .{ .grid = .{ .x = n_group / 128, .y = @intCast(ws.len) }, .block = .{ .x = 512 } }, s, &a);
+    } else if (rows > 64 and k.woa_pre_t4_128_bf16 != null) {
+        const blocks: u32 = ((@as(u32, @intCast(rows)) + 127) / 128) * (n_group / 128);
+        try gpu.launch.launch(k.woa_pre_t4_128_bf16.?, .{ .grid = .{ .x = blocks, .y = @intCast(ws.len) }, .block = .{ .x = 512 } }, s, &a);
     } else {
         const blocks: u32 = ((@as(u32, @intCast(rows)) + 63) / 64) * (n_group / 128);
         try gpu.launch.launch(k.woa_pre_t4_bf16, .{ .grid = .{ .x = blocks, .y = @intCast(ws.len) }, .block = .{ .x = 256 } }, s, &a);
