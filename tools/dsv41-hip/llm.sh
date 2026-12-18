@@ -9,17 +9,31 @@
 #   ~/llm.sh status                                  (USB4 · 메모리 · GPU · HTTPS 상태 확인)
 #   ~/llm.sh test                                    (HTTPS + API Key + 실시간 스트리밍 응답 테스트)
 #   ~/llm.sh info                                    (접속 URL, API Key, CA 인증서, pi models.json 안내)
+#   ~/llm.sh ip [wired|lan|<IP>|status]              (node0 IP / 유선 Standalone 전환)
 set -euo pipefail
 
 NODE0_SSH="node0-lan"
-NODE0_LAN_IP="192.168.1.157"
+STATE_DIR="${HOME}/.config/strixfold"
+NODE0_IP_FILE="${STATE_DIR}/node0_ip"
+SCRIPT_REAL_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+SET_NODE0_IP_SCRIPT="${SCRIPT_REAL_DIR}/set_node0_ip.sh"
 HTTP_PORT="8080"
 HTTPS_PORT="8443"
-HTTP_BASE="http://${NODE0_LAN_IP}:${HTTP_PORT}"
-HTTPS_BASE="https://${NODE0_LAN_IP}:${HTTPS_PORT}"
+
+refresh_node0_urls() {
+  if [ -s "$NODE0_IP_FILE" ]; then
+    NODE0_LAN_IP=$(tr -d '[:space:]' < "$NODE0_IP_FILE")
+  else
+    NODE0_LAN_IP=$(ssh -G "$NODE0_SSH" 2>/dev/null | awk '/^hostname / {print $2; exit}')
+  fi
+  NODE0_LAN_IP="${NODE0_LAN_IP:-192.168.1.157}"
+  HTTP_BASE="http://${NODE0_LAN_IP}:${HTTP_PORT}"
+  HTTPS_BASE="https://${NODE0_LAN_IP}:${HTTPS_PORT}"
+}
+refresh_node0_urls
+
 CONF_DIR="${HOME}/tfp/run/conf"
 FIRST_LIGHT="${HOME}/tfp/deploy/current/tools/dsv41-hip/first_light.sh"
-STATE_DIR="${HOME}/.config/strixfold"
 KEY_FILE="${STATE_DIR}/api_key"
 ACTIVE_FILE="${STATE_DIR}/active_conf"
 CA_CERT="/home/ubuntu/ai/serving/ca.crt"
@@ -296,6 +310,7 @@ cmd_info() {
   echo "  [pi agent 실행 (집 LAN — 인증서 설정 불필요)]"
   echo "   1) models.json → ~/.pi/agent/models.json 배치"
   echo "   2) 바로 'pi' 실행 후 /model 에서 선택"
+  echo "  [Standalone / node0 IP 전환]: ~/set_node0_ip.sh (또는 ~/llm.sh ip)"
   echo "============================================================"
 }
 
@@ -637,6 +652,7 @@ menu_status_summary() {
   iommu_str=$(grep -qw 'amd_iommu=off' /proc/cmdline && echo "amd_iommu=off" || echo "iommu=on")
 
   echo -e "  현재 상태 : ${run_str}"
+  echo -e "  node0 IP  : ${NODE0_LAN_IP} (SSH: ${NODE0_SSH})"
   echo -e "  USB4 링크 : ${tr_mode^^} | 40G 링크 ${loc_ok40}/2 | ${iommu_str}"
   if [ "$loc_ok40" -lt 2 ]; then
     warn "USB4 링크가 정상 40G + 40G (80 Gbps) 상태가 아닙니다! (케이블 불량/접촉 이슈 또는 HW 점검 필요)"
@@ -687,9 +703,10 @@ interactive_menu() {
     echo "  6) HTTPS + API Key 테스트                             (test)"
     echo "  7) 접속 정보 & pi agent 설정 보기                     (info)"
     echo "  8) 안전 종료                                          (stop)"
+    echo "  9) node0 IP / Standalone 전환 (유선 10.42.0.1 ↔ LAN) (ip)"
     echo "  0) 나가기"
     echo "============================================================"
-    read -r -p "번호를 선택하세요 [0-8]: " choice || exit 0
+    read -r -p "번호를 선택하세요 [0-9]: " choice || exit 0
     case "${choice:-}" in
       1) menu_start_profile 524k ;;
       2) menu_start_profile 1m ;;
@@ -699,8 +716,9 @@ interactive_menu() {
       6) cmd_test || true ;;
       7) cmd_info || true ;;
       8) cmd_stop || true ;;
+      9) "$SET_NODE0_IP_SCRIPT" || true; refresh_node0_urls ;;
       0) exit 0 ;;
-      *) warn "0~8 중에서 선택해 주세요." ;;
+      *) warn "0~9 중에서 선택해 주세요." ;;
     esac
   done
 }
@@ -712,8 +730,9 @@ case "${1:-menu}" in
   status)  cmd_status ;;
   test)    cmd_test ;;
   info)    cmd_info ;;
+  ip)      shift; exec "$SET_NODE0_IP_SCRIPT" "$@" ;;
   *)
-    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] | stop | status | test | info]"
+    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] | stop | status | test | info | ip [wired|lan|<IP>|status]]"
     exit 2
     ;;
 esac
