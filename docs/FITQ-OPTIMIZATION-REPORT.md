@@ -1234,3 +1234,56 @@ Phase 7 실측 텔레메트리(`speculative.proposer.rounds_by_rows` / `draft_ms
 - **구현 커밋 (`51fedb52d732`, `14개 파일`, `+1,321/-664`)**: `abi.h`, `aux_gate.hip`, `aux_hc.hip`, `fitq_moe.hip`, `fp8.hip`, `registry.json`, `dense.zig`, `fitq_experts.zig`, `hip_load.zig`, `tri_aux.zig`, `tri_basic.zig`, `tri_hc.zig`, `tri_norm.zig`, `README.md`. `TF_DS_AUX=triton`으로 Phase 7B 신규 보조 커널 즉시 비활성화 가능.
 - **남은 `sudo`/물리 작업 (귀가 후 진행)**: (1) `gufo-org/donnerkeule` USB4-over-RDMA 적용(`~/ai/usb4-rdma/` 준비 완료 — 남은 최대 단일 병목 `coll_collect` `15.1%` 해소), (2) USB4 `1-2` 케이블 `20G → 40G` 링크 점검.
 
+
+---
+
+## 34. `donnerkeule` USB4-over-RDMA 실전 구축 · Linux 7.0 `tb_ring_throttling()` 백포트 · "40G+20G" 케이블 포렌식 · 80 Gbps RDMA 신기록 (2026-12-18)
+
+### 34.1 물리 10GbE 제어 평면 & `donnerkeule` + Linux 7.0 백포트 구축
+- **노드 간 직결 10GbE 제어 평면 (`enp198s0`)**: `node0` ↔ `node1` 직접 이더넷 연결(`10,000 Mb/s Full`) + `/etc/systemd/network/05-enp198s0-ctrl.network` (`10.42.0.1/24` ↔ `10.42.0.2/24`, netplan `10-netplan-enp198s0.network` 오버라이드). `ping` RTT **`0.151 ms`** (`min 0.138 / max 0.182 ms`, 기존 Wi-Fi `10.9 ms / max 46.4 ms` 대비 **72× 개선**).
+- **드라이버·패치 설치 (양 노드 DKMS)**:
+  - `thunderbolt-ibverbs/0.4.0` + `0001-ibdev-set-byte-len-rdma-write-with-imm.patch` (StrixFold `rdma_core.zig`의 `w.byte_len == len` 검증용 `IB_WC_RECV_RDMA_WITH_IMM` 2줄 패치 → 첫 실행부터 `0` 오류·SHA 100% 일치).
+  - `usb4-rdma-provider_0.4.0~resolute_amd64.deb` (`libibverbs1 = 61.0-2ubuntu3` 정합) + `ibverbs-utils` + `perftest`.
+  - `/usr/local/sbin/gtr9-usb4-h2h` 패치(`.bak.pre-rdma` 자동 백업) + `/etc/modprobe.d/thunderbolt-ibverbs.conf` (`install thunderbolt_net /bin/false`, `dmabuf_verbs=0 lanes=2 roce_netdev=tbv0`).
+- **★ Linux 7.0 `128 µs` 인터럽트 스로틀링 발견 및 `tb_ring_throttling()` 백포트 (`0005` 패치)**:
+  - 1차 `perftest`에서 `64 B`와 `4 KiB` 지연이 모두 **`65.29 µs`**(128 µs RTT의 절반)로 고정되는 이상 현상 포착.
+  - 원인: Ubuntu 26.04 커널 `Linux 7.0.0-48`의 `drivers/thunderbolt/nhi.c`가 `REG_INT_THROTTLING_RATE`를 `128 µs`로 하드코딩하고 `tb_ring_throttling()` 심볼을 export하지 않아 `donnerkeule`이 스로틀링을 `0 ns`로 끌 수 없었음.
+  - **해결**: Linux 7.1+의 `tb_ring_throttling()`을 `nhi.c`에 백포트하는 `0005-thunderbolt-Export-tb_ring_throttling-linux70.patch` 작성 → `thunderbolt-ringfix/7.0.0.3` 무재부팅 리로드(`using optional tb_ring_throttling() helper` 확인).
+  - **효과**: `ib_write_lat 64 B` **`65.29 → 7.72 µs` (8.5× 단축)**, `4 KiB` `65.25 → 10.32 µs` (**6.3×**), `120 KiB` `160.20 → 36.45 µs` (**4.4×**), StrixFold RDMA 1차→2차 디코드 **+27% ~ +34%** 즉시 점프.
+
+### 34.2 RDMA 2차 열세 원인 분석 → "GTR9 Pro 40G+20G 고질병" 오해 해소 & 케이블 포렌식
+- `0005` 패치 + `COLL_SLOT_KIB=20544` 적용 후에도 **RDMA 2차**는 Phase 7 듀얼 TCP 대비 전 종목 `-2.0% ~ -7.5%` 열세(`code_400 80.62 vs 83.36`, `par4_200 107.26/80.41 vs 115.82/86.54`, `prefill_2k 1.252s vs 1.155s`).
+- **원인 정밀 진단**:
+  1. `rounds_by_rows` 텔레메트리에서 정확히 `native_write_stripe_min_bytes (64 KiB)` 경계(`R=3→4`)에서 격차가 2배 점프(`+1.16 ms → +2.41 ms`). `hw_counters` 확인 결과 `donnerkeule`이 4개 레일(`usb4_rdma0/1/5/6`)에 **25%씩 균등 분할**하면서, `40G + 20G` 비대칭 링크에서 전체 대역폭이 `2 × 20G = 37.55 Gbps` 단방향 / `73.23 Gbps` 양방향으로 반토막남.
+  2. `COLL_SLOT_KIB=20544`에서도 `prefill_2k` 중 28회 gather가 `>20 MiB`로 단일 `10GbE`(`tcp_host`) 폴백(`~95 ms` 손실).
+  3. `/proc/interrupts`에서 `thunderbolt` MSI-X `IRQ 61`이 `COLL_PROXY_CPU=6`과 직접 충돌(`+0.55 ms/rnd` 손실).
+- **★ 단일 케이블 4포트 전수 검사 + 양방향 부하 프레임 손실 포렌식 (GTR9 Pro 고질병 반증)**:
+  - "GTR9 Pro의 2번째 USB4 포트는 원래 20G로 떨어지는 고질병"이라는 추측을 검증하기 위해 3개 케이블(`#1`, `#2`, `#3`)을 `node0`/`node1` 양쪽 4개 포트(`0-2`, `1-2`)에 순차 교차 테스트:
+    - **포트 4개(`node0 0-2/1-2`, `node1 0-2/1-2`) 모두 케이블 `#1`에서 `20.0 Gb/s × 2 (40 Gbps)` 완벽 정상** 확인!
+    - 기존에 20G로 떨어지던 **케이블 `#2`**는 단품/순차 연결 시 간헐적으로 `40G`로 협상되기도 했으나, **`#1 + #2` 동시 `40G+40G` 양방향 부하(`72.5 / 88.9 Gbps`)를 걸자마자 케이블 `#1`은 양쪽 4개 카운터 `rx_lost_frames = 0 / 0 / 0 / 0` 무결점인 반면, 오직 케이블 `#2`의 양쪽 레일에서만 `3,810` 프레임 대량 손실(`2,529 / 458` · `4 / 819`)이 폭발하며 `1 MiB BIDIR`이 타임아웃 실패.**
+    - **결론**: `USB4 40Gbps` 표기라도 신호 무결성(SI) 마진이 경계선인 불량 케이블(`#2`)이 부팅/리셋 시 `20G`로 트레이닝 다운되고, `40G`로 붙더라도 고부하에서 패킷 손실을 유발한 것이 첫날부터 이어진 `40G+20G`의 유일한 원인이었음.
+  - **케이블 `#2` → `#3` 교체 직후 `perftest` 실측 (`#1 + #3`, `40G + 40G = 80 Gbps`)**:
+    - `4 MiB` 단방향 **`74.49 Gbps`** (업스트림 최고치 `74.5 Gbps`와 일치, 이전 `37.55` 대비 **2.0×**)
+    - `4 MiB` / `1 MiB` / `256 KiB` 양방향: **`101.88` / `100.64` / `102.94 Gbps`** (100 Gbps 돌파!)
+    - 지연: `120 KiB` **`33.10 µs`** (min `28.16`, TCP `67.2`의 절반), `320 KiB` **`63.25 µs`** (min `57.54`, TCP `147.6` 대비 2.3× 단축)
+    - 양 노드 8개 레일 **`rx_lost_frames = 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0`** (`~110 GB` 전송, 손실 0건) 및 부하 후 `40G + 40G` 유지.
+  - 이를 재사용 가능한 양방향 케이블 검증 도구 **`tools/dsv41-hip/usb4_cable_test.sh`**(RDMA/TCP 자동 감지, 양 노드 속도·프레임 손실 0 자동 판정)로 구현하고 `README.md` 트러블슈팅에 반영.
+
+### 34.3 RDMA 3차 (`40G + 40G = 80 Gbps`, `COLL_SLOT_KIB=41024`, `COLL_PROXY_CPU=15`) StrixFold A/B 실측
+- 설정 변경: `RDMA_DEV0=usb4_rdma0`, `RDMA_DEV1=usb4_rdma5` (동일 물리 케이블 페어링), `COLL_SLOT_KIB=41024` (`641 MiB` coherent slab → `prefill_2k` 전체 gather를 RDMA 슬롯에 수용해 `host` 폴백 완전 제거), `COLL_PROXY_CPU=15` (`thunderbolt` 데이터 IRQ가 0건인 CCD1 전용 물리 코어로 분리).
+
+| 벤치마크 (`temperature=0`, Unbound v2 `524K`) | Phase 7 TCP (`40+20G`) | RDMA 1차 (`128 µs`) | RDMA 2차 (`40+20G`, `20M`) | **RDMA 3차 (`40+40G`, `40M`, `CPU 15`)** | **RDMA 3차 vs Phase 7 TCP** |
+|---|---:|---:|---:|---:|---:|
+| **`code_400` (`DRAFTS=1`, 400t)** | `83.32 / 83.36` | `63.54` | `80.41 / 80.62` | **`84.17 / 84.71 tok/s`** | **`+1.6%` (역대 신기록)** |
+| **`par2_200` (`2×200t`, sum / agg)** | `94.19 / 65.04` | `72.60 / 50.93` | `86.75 / 62.14` | **`96.57 / 66.31 tok/s`** | **`sum +2.5% / agg +2.0%` (신기록)** |
+| **`par4_200` (`4×200t`, sum / agg)** | `115.82 / 86.54` | `98.21 / 71.95` | `107.26 / 80.41` | **`118.85 / 88.52 tok/s`** | **`sum +2.6% / agg +2.3%` (신기록)** |
+| **`AR_N4` (`DRAFTS=0`, 4스트림)** | `71.04 / 63.68` | — | `68.24 / 60.65` | **`71.73 / 64.81 tok/s`** | **`sum +1.0% / agg +1.8%` (신기록)** |
+| **`prefill_2k` (`2,018t`)** | `1.155–1.165 s` (`1,732~1,747/s`) | `2.251 s` (`432` 폴백) | `1.252–1.265 s` (`28` 폴백) | **`1.128–1.133 s` (`1,789/s`, `host 0`)** | **`+2.4%` (`-27~37 ms`, 신기록)** |
+| **`ar_R1_code` (`R=1`, 120t)** | `33.18 / 33.60` | `25.26` | `32.56 / 32.96` | **`33.07 / 33.45 tok/s`** | `-0.4%` *(사실상 동률)* |
+| **`prose_372` (`DRAFTS=1`, 372t)** | `44.11 / 44.09` | `32.03` | `42.80 / 42.66` | **`43.96 / 44.01 tok/s`** | `-0.2%` *(동률)* |
+| **`korean_200` (`DRAFTS=1`, 200t)** | `48.72 / 48.47` | `35.02` | `46.66 / 46.94` | **`48.51 / 48.57 tok/s`** | `+0.2%` *(동률)* |
+| **단문 TTFT (`34~53t`)** | `~0.19–0.25 s` | — | `0.198–0.249 s` | **`0.161–0.195 s`** | **`-35~50 ms` 첫 토큰 단축** |
+
+- **행별 텔레메트리 (`rounds_by_rows`)**: `R=1` `30.39 ms` (`CPU 15` 분리 `-0.55 ms`), `R=2/3` `37.93 / 42.59 ms`, **`R=4` `47.54 ms`** (TCP `47.80` 역전, RDMA #2 대비 `-2.67 ms`), **`R=6` `55.21 ms`** (TCP `56.60` 대비 **`-1.39 ms/rnd`**, RDMA #2 대비 **`-3.27 ms/rnd`**), `draft_ms` `5.51 ms`.
+- **무결성**: 전 14개 케이스 SHA 100% 일치, 전체 `145,979`회 gather 중 `host = 0`, 벤치마크 종료 후 양 노드 8개 레일 `rx_lost_frames = 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0`, `40G + 40G` 링크 유지.
+- **후속 검증 항목**: (1) `#1 + #3` 케이블 재부팅 후 `40G + 40G` 자동 협상 유지 검증, (2) 선택적 `amd_iommu=off` + RDMA `ROUND_MS` 재보정 추가 이득 확인, (3) `README.md`에 **옵션 1(USB4 2개 TCP)** vs **옵션 2(USB4 2개 + 직결 이더넷 RDMA)** 선택 가이드 제공.

@@ -22,20 +22,31 @@ cd ~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw && sha256sum -c model.fitq.s
 
 ## Verified Performance & Production Spec
 
-Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X each, dual USB4 `thunderbolt_net` + SMU H2H, ROCm 10.1 / HIP 7.16, Linux 7.0 with `kho=off`, Zig 0.17.0, Phase 7 `kit a5a0c45b6e56`, Unbound v2 production config):
+Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X each, SMU H2H, ROCm 10.1 / HIP 7.16, Linux 7.0 with `kho=off`, Zig 0.17.0, Phase 7 `kit a5a0c45b6e56`, Unbound v2 production config):
 
-| Metric | Measured (FITQ 3.0 bpw + Native FP8/Q4 DSpark) | Notes |
-| --- | ---: | --- |
-| **Code Decode (`DRAFTS=1`, 400t)** | **83.36 tok/s** | `5.33 tok/round`, 100% deterministic & row-invariant across `R=1..20` |
-| **Prose Decode (`DRAFTS=1`, 372t)** | **44.11–44.28 tok/s** | `+3.3~+3.7%` vs Phase 6 on same Unbound v2 config (`42.69 tok/s`) |
-| **Korean Decode (`DRAFTS=1`, 200t)** | **48.72 tok/s** | `AR R=1`: **33.60–33.75 tok/s** (`+3.2%`, `30.0 ms/rnd`) |
-| **2-Stream Parallel (`2×200t`, sum / agg)** | **94.19 / 65.04 tok/s** | Native HIP `aux.route` + `aux.hc_mix_dec` + Coalesced `KSplit` FP8 |
-| **4-Stream Parallel (`4×200t`, sum / agg)** | **115.82 / 86.54 tok/s** | `94.2 ms/rnd` (`-10.3 ms`), Hybrid Q4_0 drafter (`-18%`), `AR_N4`: **71.04 / 63.68 tok/s** |
-| **Prompt Prefill (`2K` / `2.4K` Zig / `20K` Zig)** | **1,747 / 1,335 / 1,761 tok/s** | Adaptive WideBK `t3` MoE + 4×4-wave FP8 WMMA + single-pass `aux.hc_finish` |
-| **Context / KV Pool / Concurrency** | **524,288 / 1,048,576 pool / 4 streams** | `sf-disk` 64 GiB persistent prefix cache on both nodes (`PREFILL_SPLIT=256`) |
-| **Multimodal Vision** | **Enabled (`MODALITIES=text_image`)** | `MAX_IMAGE_TOKENS=16384` (~16 images default; `32768` / ~32 images in `1m`/`wide`), HIP ViT tower on `node0` (`+1.22 GiB`) |
-| **Unbound v2 Weight Override** | **0.0% speed loss / +0 MiB VRAM** | `4.25 GiB`/node sidecar (`114` whole tensors + `1,856` sparse expert slices) |
-| **Per-node GPU Weight & RAM Footprint** | **`108.28 GiB` (`node1`) / `109.51 GiB` (`node0` w/ ViT)** | **`8.85–9.86 GiB`** non-CMA RAM free (`CmaFree = 0.00 GiB`, incl. `988 MiB` Engram accel & `16K` image buf) |
+| Metric | **Option 1: Dual USB4 TCP** *(2× USB4 only)* | **Option 2: 80G USB4-over-RDMA** *(2× USB4 + 10GbE ctrl)* | Notes |
+| --- | ---: | ---: | --- |
+| **Code Decode (`DRAFTS=1`, 400t)** | **83.36 tok/s** | **84.71 tok/s** | `5.33 tok/round`, 100% deterministic & row-invariant (`R=1..20`) |
+| **Prose Decode (`DRAFTS=1`, 372t)** | **44.11–44.28 tok/s** | **44.01 tok/s** | Short-prompt TTFT `-35~50 ms` faster on RDMA (`0.161–0.195 s`) |
+| **Korean Decode (`DRAFTS=1`, 200t)** | **48.72 tok/s** | **48.57 tok/s** | `AR R=1`: `33.60–33.75` (TCP) / `33.45 tok/s` (RDMA) |
+| **2-Stream Parallel (`2×200t`, sum / agg)** | **94.19 / 65.04 tok/s** | **96.57 / 66.31 tok/s** | Native HIP `aux.route` + `aux.hc_mix_dec` + Coalesced `KSplit` FP8 |
+| **4-Stream Parallel (`4×200t`, sum / agg)** | **115.82 / 86.54 tok/s** | **118.85 / 88.52 tok/s** | `AR_N4`: `71.04 / 63.68` (TCP) → **`71.73 / 64.81 tok/s`** (RDMA) |
+| **Prompt Prefill (`2K` / `20K` Zig)** | **1,747 / 1,761 tok/s** | **1,789 tok/s (`2K`, `1.128 s`)** | Adaptive WideBK `t3` MoE + `COLL_SLOT_KIB=41024` (`0` host fallback) |
+| **Context / KV Pool / Concurrency** | **524,288 / 1,048,576 pool / 4 streams** | *(same)* | `sf-disk` 64 GiB persistent prefix cache on both nodes (`PREFILL_SPLIT=256`) |
+| **Multimodal Vision** | **Enabled (`MODALITIES=text_image`)** | *(same)* | `MAX_IMAGE_TOKENS=16384` (~16 imgs; `32768` in `1m`/`wide`), ViT on `node0` (`+1.22 GiB`) |
+| **Unbound v2 Weight Override** | **0.0% speed loss / +0 MiB VRAM** | *(same)* | `4.25 GiB`/node sidecar (`114` whole tensors + `1,856` sparse expert slices) |
+| **Per-node GPU Weight & RAM Footprint** | **`108.28 GiB` (`node1`) / `109.51 GiB` (`node0` w/ ViT)** | *(+`~0.6 GiB` RDMA slab)* | **`8.2–9.8 GiB`** non-CMA RAM free (`CmaFree = 0.00 GiB`) |
+
+---
+
+## Interconnect Options: Dual USB4 TCP vs. USB4-over-RDMA
+
+Choose whichever physical setup fits your desk and maintenance preference — both run the exact same StrixFold binary and produce 100% bit-identical outputs:
+
+| Option | Physical Cabling | Kernel / Driver Setup | Link Performance | Best For |
+| --- | --- | --- | --- | --- |
+| **Option 1: Dual USB4 TCP (Default, Cleanest)** | **2 × USB4 40 Gbps cables only** | Stock Ubuntu `thunderbolt_net` + SMU H2H (`0` extra DKMS modules) | Dual-cable `tcp_proxy` + `tcp_host` (`115.8 tok/s` `par4`, `83.4 tok/s` `code`) | Clean minimal wiring, zero custom RDMA kernel maintenance, plug-and-play after OS kernel upgrades |
+| **Option 2: USB4-over-RDMA + Direct Ethernet (Lowest Latency)** | **2 × USB4 40 Gbps cables + 1 × direct Ethernet cable** (e.g. 10GbE `enp198s0` control plane, `0.15 ms` RTT) | [`gufo-org/donnerkeule`](https://github.com/gufo-org/donnerkeule) (`thunderbolt_ibverbs` + Linux 7.0 `tb_ring_throttling()` backport) | **`74.5 Gbps` unidir / `102.9 Gbps` bidir**, `7.7 µs` 64B / `33 µs` 120K / `63 µs` 320K (`118.9 tok/s` `par4`, `84.7 tok/s` `code`, `-35~50 ms` TTFT) | Lowest TTFT, fastest multi-stream & 2K+ prefill (`1,789 tok/s`, `0` host fallback), enthusiasts running `40G + 40G` certified cables |
 
 ---
 
@@ -65,9 +76,40 @@ Because DeepSeek-V4.1-Flash uses a compressed FP4 MLA KV cache (**`890 B/token`*
 
 ---
 
+## USB4 Link & Cable Troubleshooting
+
+### "40 Gbps" Labeled Cables Dropping to 20 Gbps or Losing Frames Under Load
+
+Even cables labeled **`USB4 40Gbps`** can have marginal high-frequency signal integrity (SI) at Gen 3 ×2 (`20.0 Gb/s × 2`). This shows up in two ways:
+
+1. **Silent fallback to 20 Gbps (`10.0 Gb/s × 2`)**: On boot or after a USB4 controller reset (e.g., SMU H2H apply), the marginal cable fails Gen 3 training and silently downshifts to `10.0 Gb/s × 2` (`20 Gbps`), leaving the cluster in an asymmetric `40G + 20G` state. Equal-split striping across both cables then bottlenecks at `2 × 20G` (cutting dual-cable bandwidth roughly in half).
+2. **Hidden frame/packet loss even when idle link reports 40 Gbps**: A borderline cable may occasionally train at `20.0 Gb/s × 2` when replugged one cable at a time, yet suffer heavy frame drops / retransmits / timeouts once sustained bidirectional traffic (`70–100+ Gbps`) hits both links simultaneously.
+
+**How to diagnose and isolate:**
+
+1. **Check negotiated link speed on both nodes** (both `0-2` and `1-2` must show `20.0 Gb/s x2` in RX and TX):
+   ```bash
+   for d in /sys/bus/thunderbolt/devices/*-*; do
+     [ -f "$d/rx_speed" ] && printf "%-6s rx=%-10s x%s | tx=%-10s x%s\n" \
+       "$(basename "$d")" "$(cat "$d/rx_speed")" "$(cat "$d/rx_lanes")" \
+       "$(cat "$d/tx_speed")" "$(cat "$d/tx_lanes")"
+   done
+   ```
+2. **Isolate port vs. cable**: Test one cable at a time across both ports on each box. If `10.0 Gb/s x2` (or errors under load) follows a specific cable while another cable passes `20.0 Gb/s x2` on all four ports, the cable is defective/marginal.
+3. **Validate under bidirectional load, not idle link status alone** — run the bundled [`tools/dsv41-hip/usb4_cable_test.sh`](tools/dsv41-hip/usb4_cable_test.sh) helper (auto-detects RDMA vs TCP, checks `20.0 Gb/s x2` on both nodes before & after load, and verifies zero frame/packet loss per rail):
+   ```bash
+   ./tools/dsv41-hip/usb4_cable_test.sh node0-lan 10.42.0.1        # RDMA (auto)
+   ./tools/dsv41-hip/usb4_cable_test.sh node0-lan --mode tcp       # TCP (iperf3)
+   ```
+   - **TCP (`thunderbolt_net`)**: Confirms bidirectional `iperf3` throughput and `0` RX/TX errors/drops on `thunderbolt0`/`thunderbolt1`.
+   - **RDMA (`thunderbolt_ibverbs`)**: Runs `ib_write_bw -b` (`4 MiB` / `1 MiB` / `256 KiB`) across both cables and confirms `/sys/class/infiniband/usb4_rdma*/ports/1/hw_counters/rx_lost_frames` stays **`0`** on every rail on both nodes (a healthy 2 × 40G pair sustains `~74 Gbps` unidirectional / `100+ Gbps` bidirectional with `0` lost frames).
+4. **Fix**: Replace the marginal cable with a short (0.3–0.8 m) USB-IF / Thunderbolt 4 certified passive 40 Gbps (or 80 Gbps) cable.
+
+---
+
 ## Documentation & Guides
 
-- **[`docs/FITQ-OPTIMIZATION-REPORT.md`](docs/FITQ-OPTIMIZATION-REPORT.md)** — Full engineering log & profiling report (Korean, Sections 1–33): FITQ TP=2 bring-up, lossless FP8/Q4 DSpark, Linux 7.0 KHO OOM postmortem, `524K`/Vision/Unbound v2, `donnerkeule` USB4-over-RDMA audit, and Phase 1–7 `rocprofv3`/ISA kernel optimizations.
+- **[`docs/FITQ-OPTIMIZATION-REPORT.md`](docs/FITQ-OPTIMIZATION-REPORT.md)** — Full engineering log & profiling report (Korean, Sections 1–34): FITQ TP=2 bring-up, lossless FP8/Q4 DSpark, Linux 7.0 KHO OOM postmortem, `524K`/Vision/Unbound v2, Phase 1–7 `rocprofv3`/ISA kernel optimizations, `donnerkeule` 80G USB4-over-RDMA + Linux 7.0 `tb_ring_throttling()` backport & marginal USB4 cable forensics.
 - **[`docs/DEEPSEEK-1214.md`](docs/DEEPSEEK-1214.md)** — Full FITQ-1214 setup: downloading `AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`, building rank-caches (`prepare_fitq_inputs.cpp`), generating 524K/1M RoPE tables, extracting Vision sidecars (`extract_fitq_vision.py`), deploying, and recommended agent sampling settings.
 - **[`docs/UNCENSORED.md`](docs/UNCENSORED.md)** — Generating and running the zero-overhead FITQ Q-bit Unbound v2 override from `nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`.
 - **[`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md)** — Bringing up two fresh Strix Halo boxes (OS, ROCm, USB4 dual-link, build, FITQ bundle, deploy, serve).
@@ -87,6 +129,7 @@ Because DeepSeek-V4.1-Flash uses a compressed FP4 MLA KV cache (**`890 B/token`*
 | [`strixfold_https_proxy.py`](tools/dsv41-hip/strixfold_https_proxy.py) | Zero-dependency dual-port API-Key streaming reverse proxy (LAN HTTP `:8080` + TLS 1.3 HTTPS `:8443` → `127.0.0.1:18080`) |
 | [`relay/`](relay/README.md) | Zero-dependency standalone HTTPS relay, OpenAI/Anthropic gateway & mobile-first PWA family chat UI (Windows/IIS intranet direct mode + external VPS outbound WSS tunnel mode) |
 | [`llm.sh`](tools/dsv41-hip/llm.sh) | Reboot-safe interactive 2-node cluster launcher (`start [unbound\|stock] [524k\|1m\|wide]`, `stop`, `status`, `test`, `info`) with OOM, USB4 & `models.json` sync |
+| [`usb4_cable_test.sh`](tools/dsv41-hip/usb4_cable_test.sh) | Dual-node USB4 40 Gbps cable validator (auto-detects RDMA/TCP, verifies `20.0 Gb/s × 2` before & after bidirectional load and `0` per-rail frame/packet loss) |
 | [`pi_models.template.json`](tools/dsv41-hip/pi_models.template.json) | Ready-to-use `pi agent` provider configuration (`64K` output, `524K` context, Vision + Reasoning) |
 | [`searxng.sh`](tools/dsv41-hip/searxng.sh) | Auto-updating rootless Podman/Docker SearXNG helper pinned to idle CPU cores (`22-23`) with `1 GiB` RAM cap |
 
