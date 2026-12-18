@@ -232,7 +232,7 @@ fn hipEngines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{ .{ .name = "gpu", .module = gpu }, .{ .name = "engine_api", .module = api }, .{ .name = "lanes", .module = lanes }, .{ .name = "dsv41", .module = dsv41 } },
+        .imports = &.{ .{ .name = "gpu", .module = gpu }, .{ .name = "core", .module = core }, .{ .name = "engine_api", .module = api }, .{ .name = "lanes", .module = lanes }, .{ .name = "dsv41", .module = dsv41 } },
     });
     return .{ .tokenizer = tokenizer, .api = api, .engines = engines, .dsv41 = dsv41, .gpu = gpu, .lanes = lanes };
 }

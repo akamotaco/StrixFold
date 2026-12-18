@@ -21,24 +21,11 @@ fn mix64(x: u64) u64 {
     return z ^ (z >> 31);
 }
 
-fn preadSlice(fd: std.c.fd_t, dst: []u8, file_off: u64) !void {
-    var done: usize = 0;
-    while (done < dst.len) {
-        const n = std.c.pread(fd, dst.ptr + done, dst.len - done, @intCast(file_off + done));
-        if (n < 0) {
-            if (std.c.errno(n) == .INTR) continue;
-            return error.ReadFailed;
-        }
-        if (n == 0) return error.EndOfFile;
-        done += @intCast(n);
-    }
-}
-
 /// Sequential O_DIRECT read of `[file_off, file_off + dst.len)` through a 4 MiB aligned bounce buffer so the Linux
 /// page cache is not polluted with a duplicate copy. Falls back to `fd_buf` if `fd_direct < 0` or direct read fails.
 fn readSpanDirect(gpa: std.mem.Allocator, fd_direct: std.c.fd_t, fd_buf: std.c.fd_t, dst: []u8, file_off: u64) !void {
     if (dst.len == 0) return;
-    if (fd_direct < 0) return preadSlice(fd_buf, dst, file_off);
+    if (fd_direct < 0) return engram_io.preadAll(fd_buf, dst, file_off);
     const blk: usize = dio.alignment;
     const chunk_bytes: usize = 4 << 20;
     const bounce = try gpa.alignedAlloc(u8, .fromByteUnits(blk), chunk_bytes);
@@ -66,7 +53,7 @@ fn readSpanDirect(gpa: std.mem.Allocator, fd_direct: std.c.fd_t, fd_buf: std.c.f
         }
         if (fell_back or got < lead + want) {
             // Fall back cleanly to buffered pread for the remainder (e.g. FS rejecting O_DIRECT on partial tail).
-            return preadSlice(fd_buf, dst[cur_out..], file_off + cur_out);
+            return engram_io.preadAll(fd_buf, dst[cur_out..], file_off + cur_out);
         }
         @memcpy(dst[cur_out..][0..want], bounce[lead..][0..want]);
         cur_out += want;

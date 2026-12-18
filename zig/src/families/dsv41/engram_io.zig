@@ -202,7 +202,7 @@ fn readDirect(fd: std.c.fd_t, bounce: []align(dio.alignment) u8, out: []u8, at: 
     @memcpy(out, try f.read(bounce, at, out.len));
 }
 
-fn preadAll(fd: std.c.fd_t, out: []u8, at: u64) !void {
+pub fn preadAll(fd: std.c.fd_t, out: []u8, at: u64) !void {
     var done: usize = 0;
     while (done < out.len) {
         const n = std.c.pread(fd, out.ptr + done, out.len - done, @intCast(at + done));

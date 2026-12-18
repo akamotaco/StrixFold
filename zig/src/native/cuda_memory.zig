@@ -1,5 +1,6 @@
-//! CUDA memory admission arithmetic and host-pool validation, without a device.
+//! CUDA/HIP memory admission arithmetic and host-pool validation, without a device.
 const std = @import("std");
+const core_meminfo = @import("core").meminfo;
 const gib: f64 = 1 << 30;
 
 /// What /proc/meminfo says: MemTotal and non-CMA MemAvailable in bytes.
@@ -9,35 +10,8 @@ const gib: f64 = 1 << 30;
 pub const MemInfo = struct { total: u64, available: u64 };
 
 pub fn meminfo(text: []const u8) ?MemInfo {
-    var total: ?u64 = null;
-    var available: ?u64 = null;
-    var cma_free: ?u64 = null;
-    var rows = std.mem.tokenizeScalar(u8, text, '\n');
-    while (rows.next()) |row| {
-        var words = std.mem.tokenizeAny(u8, row, ": \t");
-        const key = words.next() orelse continue;
-        const is_total = std.mem.eql(u8, key, "MemTotal");
-        const is_avail = !is_total and std.mem.eql(u8, key, "MemAvailable");
-        const is_cma = !is_total and !is_avail and std.mem.eql(u8, key, "CmaFree");
-        if (!is_total and !is_avail and !is_cma) continue;
-        const kib = std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null;
-        if (!std.mem.eql(u8, words.next() orelse return null, "kB") or words.next() != null) return null;
-        const bytes = std.math.mul(u64, kib, 1024) catch return null;
-        if (is_total) {
-            if (total != null) return null;
-            total = bytes;
-        } else if (is_avail) {
-            if (available != null) return null;
-            available = bytes;
-        } else {
-            if (cma_free != null) return null;
-            cma_free = bytes;
-        }
-    }
-    const t = total orelse return null;
-    const a = available orelse return null;
-    if (t == 0 or a > t) return null;
-    return .{ .total = t, .available = a -| (cma_free orelse 0) };
+    const m = core_meminfo.parse(text) orelse return null;
+    return .{ .total = m.total, .available = m.nonCma() };
 }
 
 /// CUDA allocation room after the reserve and optional process-memory cap.

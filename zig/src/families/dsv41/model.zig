@@ -1742,50 +1742,7 @@ test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and
     try std.testing.expect(!std.mem.eql(u8, &pd.namespaceOf(id_off), &pd.namespaceOf(id_on)));
 }
 
-const HostMemInfo = struct {
-    available: u64,
-    cma_free: u64,
-
-    fn nonCma(self: @This()) u64 {
-        return self.available -| self.cma_free;
-    }
-};
-
-fn parseHostMemInfo(text: []const u8) ?HostMemInfo {
-    var avail: ?u64 = null;
-    var cma_free: u64 = 0;
-    var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |line| {
-        if (std.mem.startsWith(u8, line, "MemAvailable:")) {
-            const rest = std.mem.trim(u8, line["MemAvailable:".len..], " \t");
-            const end = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
-            const kib = std.fmt.parseInt(u64, rest[0..end], 10) catch return null;
-            avail = std.math.mul(u64, kib, 1024) catch return null;
-        } else if (std.mem.startsWith(u8, line, "CmaFree:")) {
-            const rest = std.mem.trim(u8, line["CmaFree:".len..], " \t");
-            const end = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
-            const kib = std.fmt.parseInt(u64, rest[0..end], 10) catch return null;
-            cma_free = std.math.mul(u64, kib, 1024) catch return null;
-        }
-    }
-    return .{ .available = avail orelse return null, .cma_free = cma_free };
-}
-
-/// Linux /proc/meminfo MemAvailable and CmaFree in bytes (null when unavailable or non-Linux).
-fn hostMemInfo(io: std.Io) ?HostMemInfo {
-    if (comptime @import("builtin").os.tag != .linux) return null;
-    var file = std.Io.Dir.cwd().openFile(io, "/proc/meminfo", .{}) catch return null;
-    defer file.close(io);
-    var rbuf: [4096]u8 = undefined;
-    var r = file.readerStreaming(io, &rbuf);
-    var text: [8192]u8 = undefined;
-    const n = r.interface.readSliceShort(&text) catch return null;
-    return parseHostMemInfo(text[0..n]);
-}
-
-test "parseHostMemInfo subtracts CmaFree from MemAvailable" {
-    const hm = parseHostMemInfo("MemTotal: 128650908 kB\nMemAvailable: 13283328 kB\nCmaTotal: 0 kB\nCmaFree: 13152280 kB\n").?;
-    try std.testing.expectEqual(@as(u64, 13283328 * 1024), hm.available);
-    try std.testing.expectEqual(@as(u64, 13152280 * 1024), hm.cma_free);
-    try std.testing.expectEqual(@as(u64, (13283328 - 13152280) * 1024), hm.nonCma());
+/// Linux /proc/meminfo MemAvailable and CmaFree in bytes (shared core/meminfo.zig helper).
+fn hostMemInfo(io: std.Io) ?@import("core").meminfo.MemInfo {
+    return @import("core").meminfo.read(io);
 }

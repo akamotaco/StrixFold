@@ -17,13 +17,11 @@ namespace {
 using int32x4_t = tf_ds_i32x4_t;
 using int32x8_t = tf_ds_i32x8_t;
 
-__device__ __constant__ uint32_t kSyavK[4] = {
-    0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
-
 /* ---- FITQ t3 (Code=2, W=24) wave32 tile loaders & decoders ----
- * - Prefill WMMA uses coalesced 1x uint2 load (r < 12, 96 B/half-wave) + 4x ds_bpermute.
+ * - Prefill WMMA uses addrspace(1) coalesced 1x global_load_b64 (r < 12, 96 B/half-wave) + 4x ds_bpermute
+ *   + 32-bit v_lshl_add_u32 DevSyavFast (0 flat_load, 0 v_mad_u64).
  * - Decode GEMV uses addrspace(1) direct 1x global_load_b64 + 1x global_load_b32 (0 ds_bpermute),
- *   branchless v_alignbit_b32, 32-bit v_lshl_add_u32 DevSyav (0 v_mad_u64), and uniform s_load_b128. */
+ *   branchless v_alignbit_b32, 32-bit v_lshl_add_u32 DevSyavFast, and uniform s_load_b128. */
 
 struct TileWordsT3 {
     uint32_t w0;
@@ -38,12 +36,6 @@ struct ABCWordsT3 {
 
 __device__ __forceinline__ uint32_t ShflTile(uint32_t v, int src_r, int half_base) {
     return __shfl(v, half_base | src_r, 32);
-}
-
-__device__ __forceinline__ uint32_t DevSyav(uint32_t x, int phase) {
-    const uint32_t r1 = x * kSyavK[phase];
-    const uint32_t y = r1 & 0x87878787u;
-    return (y + (y << 4)) + r1;
 }
 
 __device__ __forceinline__ uint32_t DevSyavFast(uint32_t x, uint32_t k) {
@@ -61,16 +53,16 @@ __device__ __forceinline__ uint32_t AlignBit(uint32_t hi, uint32_t lo, uint32_t 
     return res;
 }
 
-/* Prefill coalesced loader: 12 lanes x uint2 = 96 B/half-wave in 1 load instruction. */
-__device__ __forceinline__ TileWordsT3 LoadTileT3(const uint32_t* __restrict__ w, int r) {
+/* Prefill coalesced loader: 12 lanes x global_load_b64 = 96 B/half-wave in 1 load instruction. */
+__device__ __forceinline__ TileWordsT3 LoadTileT3(tf_ds_cgptr_t<uint32_t> w, int r) {
     if (r < 12) {
-        const uint2 v = reinterpret_cast<const uint2*>(w)[r];
+        const tf_ds_u32x2_t v = reinterpret_cast<tf_ds_cgptr_t<tf_ds_u32x2_t>>(w)[r];
         return {v.x, v.y};
     }
     return {0u, 0u};
 }
 
-/* Prefill 4-shuffle decoder (down from 6 shuffles; matches 91/76 VGPR, 16 waves/SIMD). */
+/* Prefill 4-shuffle decoder using DevSyavFast (0 v_mad_u64; 16 waves/SIMD). */
 __device__ __forceinline__ void DecodeTileT3(const TileWordsT3& t, int r, int half_base, uint32_t q_out[4]) {
     const int k = r >> 2;
     const int p = r & 3;
@@ -99,9 +91,10 @@ __device__ __forceinline__ void DecodeTileT3(const TileWordsT3& t, int r, int ha
         xs[2] = (b << 20) | (c >> 12);
         xs[3] = c;
     }
-#pragma unroll
-    for (int s = 0; s < 4; ++s)
-        q_out[s] = DevSyav(xs[s], s) ^ 0x80808080u;
+    q_out[0] = DevSyavFast(xs[0], 0x229C08B7u);
+    q_out[1] = DevSyavFast(xs[1], 0x1721C301u);
+    q_out[2] = DevSyavFast(xs[2], 0x1CBE79B1u);
+    q_out[3] = DevSyavFast(xs[3], 0xEF93FDEDu);
 }
 
 /* Decode direct L1 loader: 1x aligned global_load_b64 + 1x global_load_b32, zero ds_bpermute. */
@@ -190,7 +183,7 @@ constexpr uint32_t kPrefillTileRows = 64u;
 constexpr uint32_t kPrefillBkTiles = 16u;
 
 __device__ __forceinline__ void WmmaChunkT3(
-    const uint32_t* __restrict__ expert_streams,
+    tf_ds_cgptr_t<uint32_t> expert_streams,
     const int32x4_t (&s_b)[kPrefillBkTiles][4][16], uint32_t ti,
     int sub_lane, int half_id, int half_base, uint32_t nt_k,
     uint32_t tj0, uint32_t n_tj, int live_tok_tiles, int32x8_t acc[4]) {
@@ -846,10 +839,10 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_down_dec_t3(tf_ds_f
 /* 7. Prefill Compacted Gate+Up 128-row WMMA (t3, BN=64, BK=16) -> FP32 mid [total_active, inter].
  * Grid: (inter / 128, max_tiles, 1), Block: 512 (2 WGs/CU = 16 waves/SIMD via waves_per_eu(16, 16)). */
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) tf_ds_fitq_gateup_pre_t3(tf_ds_fitq_moe_args a) {
-    if (blockIdx.y >= reinterpret_cast<const uint32_t*>(a.counters)[0]) return;
+    if (blockIdx.y >= __builtin_amdgcn_readfirstlane(tf_ds_gconst<uint32_t>(a.counters)[0])) return;
 
     const uint32_t blk = blockIdx.x;
-    const int32_t tile_code = reinterpret_cast<const int32_t*>(a.groups)[blockIdx.y];
+    const int32_t tile_code = __builtin_amdgcn_readfirstlane(tf_ds_gconst<int32_t>(a.groups)[blockIdx.y]);
     const uint32_t le = static_cast<uint32_t>(tile_code & 0xFFFF);
     const uint32_t t_idx = static_cast<uint32_t>(tile_code >> 16);
     const int tid = threadIdx.x;
@@ -861,9 +854,9 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     const int half_id = lane >> 4;
     const int half_base = lane & 16;
 
-    const int32_t* bounds = reinterpret_cast<const int32_t*>(a.bounds);
-    const int32_t b_start = bounds[le];
-    const int32_t b_end = bounds[le + 1u];
+    tf_ds_cgptr_t<int32_t> bounds = tf_ds_gconst<int32_t>(a.bounds);
+    const int32_t b_start = __builtin_amdgcn_readfirstlane(bounds[le]);
+    const int32_t b_end = __builtin_amdgcn_readfirstlane(bounds[le + 1u]);
     const int32_t row0 = b_start + static_cast<int32_t>(t_idx * kPrefillTileRows);
     const int m_rows = min(static_cast<int>(kPrefillTileRows), max(0, static_cast<int>(b_end - row0)));
     if (m_rows <= 0) return;
@@ -889,10 +882,10 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
 
     if (tid < 64) {
         if (tid < m_rows) {
-            const int32_t tok = reinterpret_cast<const int32_t*>(a.rows_token)[row0 + tid];
+            const int32_t tok = tf_ds_gconst<int32_t>(a.rows_token)[row0 + tid];
             s_tok[tid] = tok;
-            s_sc[tid] = reinterpret_cast<const float*>(a.act_scale)[tok] * a.unit_gu;
-            s_ct[tid] = a.c_shift * static_cast<float>(reinterpret_cast<const int32_t*>(a.act_sum)[tok]);
+            s_sc[tid] = tf_ds_gconst<float>(a.act_scale)[tok] * a.unit_gu;
+            s_ct[tid] = a.c_shift * static_cast<float>(tf_ds_gconst<int32_t>(a.act_sum)[tok]);
         } else {
             s_tok[tid] = -1;
             s_sc[tid] = 0.0f;
@@ -900,23 +893,23 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
         }
     }
     if (tid < 128) {
-        const __half* sr_e = reinterpret_cast<const __half*>(a.gu_s_row) + static_cast<uint64_t>(le) * full_n;
+        tf_ds_cgptr_t<uint16_t> sr_e = tf_ds_gconst<uint16_t>(a.gu_s_row) + static_cast<uint64_t>(le) * full_n;
         const uint32_t rg = blk * 128u + static_cast<uint32_t>(tid);
-        s_srg[tid] = __half2float(sr_e[rg]);
-        s_sru[tid] = __half2float(sr_e[half_n + rg]);
+        s_srg[tid] = __half2float(__ushort_as_half(sr_e[rg]));
+        s_sru[tid] = __half2float(__ushort_as_half(sr_e[half_n + rg]));
     }
     __syncthreads();
 
     const int live_tok_tiles = (m_rows + 15) >> 4;
-    const uint32_t* e_streams = reinterpret_cast<const uint32_t*>(a.gu_streams) +
-                                static_cast<uint64_t>(le) * expert_stride_words;
+    tf_ds_cgptr_t<uint32_t> e_streams = tf_ds_gconst<uint32_t>(a.gu_streams) +
+                                        static_cast<uint64_t>(le) * expert_stride_words;
     const uint32_t ti = (is_up ? (half_n >> 4) : 0u) + blk * 8u + static_cast<uint32_t>(r_wave);
 
     int32x8_t acc[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) acc[j] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-    const int32x4_t* act_v4 = reinterpret_cast<const int32x4_t*>(a.act_i8);
+    tf_ds_cgptr_t<int32x4_t> act_v4 = tf_ds_gconst<int32x4_t>(a.act_i8);
     const uint32_t live_m_padded = static_cast<uint32_t>(live_tok_tiles) * 16u;
     for (uint32_t tj0 = 0; tj0 < nt_k; tj0 += kPrefillBkTiles) {
         const uint32_t n_tj = min(kPrefillBkTiles, nt_k - tj0);
@@ -948,7 +941,7 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
 
     const uint32_t* os_e = reinterpret_cast<const uint32_t*>(a.gu_out_signs) +
                            static_cast<uint64_t>(le) * ((full_n + 31u) >> 5);
-    float* mid = reinterpret_cast<float*>(a.mid);
+    tf_ds_gptr_t<float> mid = tf_ds_gmut<float>(a.mid);
 
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -994,7 +987,7 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
                 const float sw2 = tf_ds_act_swiglu_clamp(sh.epi.g[dmi][r0 + 2], sh.epi.u[dmi][r0 + 2], a.swiglu_limit);
                 const float sw3 = tf_ds_act_swiglu_clamp(sh.epi.g[dmi][r0 + 3], sh.epi.u[dmi][r0 + 3], a.swiglu_limit);
                 const uint64_t out_base = static_cast<uint64_t>(row0 + tok_group + dmi) * half_n + blk * 128u;
-                reinterpret_cast<float4*>(mid + out_base)[r0 >> 2] = make_float4(sw0, sw1, sw2, sw3);
+                reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(mid + out_base)[r0 >> 2] = tf_ds_f32x4_t{sw0, sw1, sw2, sw3};
             }
             if (tok_group + 8 < m_rows) __syncthreads();
         }
@@ -1004,10 +997,10 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
 /* 8. Prefill Compacted Down 256-row WMMA (t3, BN=64, BK=16) -> FP32 down_out [total_active, 5120].
  * Grid: (d / 256 = 20, max_tiles, 1), Block: 512 (2 WGs/CU = 16 waves/SIMD via waves_per_eu(16, 16)). */
 extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(16, 16))) tf_ds_fitq_down_pre_t3(tf_ds_fitq_moe_args a) {
-    if (blockIdx.y >= reinterpret_cast<const uint32_t*>(a.counters)[0]) return;
+    if (blockIdx.y >= __builtin_amdgcn_readfirstlane(tf_ds_gconst<uint32_t>(a.counters)[0])) return;
 
     const uint32_t blk256 = blockIdx.x;
-    const int32_t tile_code = reinterpret_cast<const int32_t*>(a.groups)[blockIdx.y];
+    const int32_t tile_code = __builtin_amdgcn_readfirstlane(tf_ds_gconst<int32_t>(a.groups)[blockIdx.y]);
     const uint32_t le = static_cast<uint32_t>(tile_code & 0xFFFF);
     const uint32_t t_idx = static_cast<uint32_t>(tile_code >> 16);
     const int tid = threadIdx.x;
@@ -1019,9 +1012,9 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     const int half_id = lane >> 4;
     const int half_base = lane & 16;
 
-    const int32_t* bounds = reinterpret_cast<const int32_t*>(a.bounds);
-    const int32_t b_start = bounds[le];
-    const int32_t b_end = bounds[le + 1u];
+    tf_ds_cgptr_t<int32_t> bounds = tf_ds_gconst<int32_t>(a.bounds);
+    const int32_t b_start = __builtin_amdgcn_readfirstlane(bounds[le]);
+    const int32_t b_end = __builtin_amdgcn_readfirstlane(bounds[le + 1u]);
     const int32_t row0 = b_start + static_cast<int32_t>(t_idx * kPrefillTileRows);
     const int m_rows = min(static_cast<int>(kPrefillTileRows), max(0, static_cast<int>(b_end - row0)));
     if (m_rows <= 0) return;
@@ -1041,29 +1034,29 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
     if (tid < 64) {
         if (tid < m_rows) {
             const int32_t pos = row0 + tid;
-            s_sc[tid] = reinterpret_cast<const float*>(a.act_scale)[pos] * a.unit_down;
-            s_ct[tid] = a.c_shift * static_cast<float>(reinterpret_cast<const int32_t*>(a.act_sum)[pos]);
+            s_sc[tid] = tf_ds_gconst<float>(a.act_scale)[pos] * a.unit_down;
+            s_ct[tid] = a.c_shift * static_cast<float>(tf_ds_gconst<int32_t>(a.act_sum)[pos]);
         } else {
             s_sc[tid] = 0.0f;
             s_ct[tid] = 0.0f;
         }
     }
     if (tid < 256) {
-        const __half* sr_e = reinterpret_cast<const __half*>(a.down_s_row) + static_cast<uint64_t>(le) * a.d;
-        s_sr[tid] = __half2float(sr_e[blk256 * 256u + static_cast<uint32_t>(tid)]);
+        tf_ds_cgptr_t<uint16_t> sr_e = tf_ds_gconst<uint16_t>(a.down_s_row) + static_cast<uint64_t>(le) * a.d;
+        s_sr[tid] = __half2float(__ushort_as_half(sr_e[blk256 * 256u + static_cast<uint32_t>(tid)]));
     }
     __syncthreads();
 
     const int live_tok_tiles = (m_rows + 15) >> 4;
-    const uint32_t* e_streams = reinterpret_cast<const uint32_t*>(a.down_streams) +
-                                static_cast<uint64_t>(le) * expert_stride_words;
+    tf_ds_cgptr_t<uint32_t> e_streams = tf_ds_gconst<uint32_t>(a.down_streams) +
+                                        static_cast<uint64_t>(le) * expert_stride_words;
     const uint32_t ti = blk256 * 16u + static_cast<uint32_t>(wave);
 
     int32x8_t acc[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) acc[j] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-    const int32x4_t* act_v4 = reinterpret_cast<const int32x4_t*>(a.act_i8);
+    tf_ds_cgptr_t<int32x4_t> act_v4 = tf_ds_gconst<int32x4_t>(a.act_i8);
     const uint32_t live_m_padded = static_cast<uint32_t>(live_tok_tiles) * 16u;
     for (uint32_t tj0 = 0; tj0 < nt_k; tj0 += kPrefillBkTiles) {
         const uint32_t n_tj = min(kPrefillBkTiles, nt_k - tj0);
@@ -1095,7 +1088,7 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
 
     const uint32_t* os_e = reinterpret_cast<const uint32_t*>(a.down_out_signs) +
                            static_cast<uint64_t>(le) * ((a.d + 31u) >> 5);
-    float* down_out = reinterpret_cast<float*>(a.down_out);
+    tf_ds_gptr_t<float> down_out = tf_ds_gmut<float>(a.down_out);
 
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -1129,9 +1122,9 @@ extern "C" __global__ void __attribute__((amdgpu_flat_work_group_size(512, 512),
                 const int hb = r0 >> 7;
                 const int ri = r0 & 127;
                 const uint64_t out_base = static_cast<uint64_t>(row0 + tok_group + dmi) * a.d + blk256 * 256u;
-                reinterpret_cast<float4*>(down_out + out_base)[r0 >> 2] = make_float4(
+                reinterpret_cast<tf_ds_gptr_t<tf_ds_f32x4_t>>(down_out + out_base)[r0 >> 2] = tf_ds_f32x4_t{
                     sh.y[hb][dmi][ri + 0], sh.y[hb][dmi][ri + 1],
-                    sh.y[hb][dmi][ri + 2], sh.y[hb][dmi][ri + 3]);
+                    sh.y[hb][dmi][ri + 2], sh.y[hb][dmi][ri + 3]};
             }
             if (tok_group + 8 < m_rows) __syncthreads();
         }
