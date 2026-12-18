@@ -33,7 +33,7 @@ Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx11
 | **4-Stream Parallel (`4×200t`, sum / agg)** | **115.82 / 86.54 tok/s** | `94.2 ms/rnd` (`-10.3 ms`), Hybrid Q4_0 drafter (`-18%`), `AR_N4`: **71.04 / 63.68 tok/s** |
 | **Prompt Prefill (`2K` / `2.4K` Zig / `20K` Zig)** | **1,747 / 1,335 / 1,761 tok/s** | Adaptive WideBK `t3` MoE + 4×4-wave FP8 WMMA + single-pass `aux.hc_finish` |
 | **Context / KV Pool / Concurrency** | **524,288 / 1,048,576 pool / 4 streams** | `sf-disk` 64 GiB persistent prefix cache on both nodes (`PREFILL_SPLIT=256`) |
-| **Multimodal Vision** | **Enabled (`MODALITIES=text_image`)** | Up to 4 simultaneous images (`MAX_IMAGE_TOKENS=4096`), HIP ViT tower on `node0` (`+1.25 GiB`) |
+| **Multimodal Vision** | **Enabled (`MODALITIES=text_image`)** | `MAX_IMAGE_TOKENS=16384` (~16 images default; `32768` / ~32 images in `1m`/`wide`), HIP ViT tower on `node0` (`+1.22 GiB`) |
 | **Unbound v2 Weight Override** | **0.0% speed loss / +0 MiB VRAM** | `4.25 GiB`/node sidecar (`114` whole tensors + `1,856` sparse expert slices) |
 | **Per-node GPU Weight & RAM Footprint** | **`108.16 GiB` (`node1`) / `109.39 GiB` (`node0` w/ ViT)** | **`9.0–10.1 GiB`** non-CMA RAM free (`CmaFree = 0.00 GiB`, incl. `988 MiB` Engram accel) |
 
@@ -71,7 +71,7 @@ Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx11
 | [`extract_fitq_vision.py`](tools/dsv41-hip/extract_fitq_vision.py) | Extracts HIP ViT vision sidecar (`SHA256SUMS`) and `vision/gate_bias_vl.safetensors` from `model.fitq` |
 | [`make_unbound_override.hip`](tools/dsv41-hip/make_unbound_override.hip) | HIP GPU Sign-Damped Dual-Lagrange FITQ Q-bit re-encoder for `nokeepai/DeepSeek-V4.1-Flash-1214-Unbound` |
 | [`strixfold_https_proxy.py`](tools/dsv41-hip/strixfold_https_proxy.py) | Zero-dependency dual-port API-Key streaming reverse proxy (LAN HTTP `:8080` + TLS 1.3 HTTPS `:8443` → `127.0.0.1:18080`) |
-| [`llm.sh`](tools/dsv41-hip/llm.sh) | Reboot-safe interactive 2-node cluster launcher (`start [unbound\|stock]`, `stop`, `status`, `test`, `info`) with OOM & USB4 guards |
+| [`llm.sh`](tools/dsv41-hip/llm.sh) | Reboot-safe interactive 2-node cluster launcher (`start [unbound\|stock] [524k\|1m\|wide]`, `stop`, `status`, `test`, `info`) with OOM, USB4 & `models.json` sync |
 | [`pi_models.template.json`](tools/dsv41-hip/pi_models.template.json) | Ready-to-use `pi agent` provider configuration (`64K` output, `524K` context, Vision + Reasoning) |
 | [`searxng.sh`](tools/dsv41-hip/searxng.sh) | Auto-updating rootless Podman/Docker SearXNG helper pinned to idle CPU cores (`22-23`) with `1 GiB` RAM cap |
 

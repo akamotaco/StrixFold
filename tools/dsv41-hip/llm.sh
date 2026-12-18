@@ -2,12 +2,13 @@
 # llm.sh — 초보자용 StrixFold 2노드 DeepSeek-V4.1-Flash-1214 클러스터 원클릭 제어 스크립트
 #
 # 사용법:
-#   ~/ai/scripts/llm.sh                      (대화형 메뉴 실행)
-#   ~/ai/scripts/llm.sh start [unbound|stock|unbound-16k]
-#   ~/ai/scripts/llm.sh stop                 (안전 종료)
-#   ~/ai/scripts/llm.sh status               (USB4 · 메모리 · GPU · HTTPS 상태 확인)
-#   ~/ai/scripts/llm.sh test                 (HTTPS + API Key + 실시간 스트리밍 응답 테스트)
-#   ~/ai/scripts/llm.sh info                 (접속 URL, API Key, CA 인증서, pi models.json 안내)
+#   ~/ai/scripts/llm.sh                                   (대화형 메뉴 실행)
+#   ~/ai/scripts/llm.sh start [unbound|stock] [524k|1m|wide]
+#   ~/ai/scripts/llm.sh start [524k|1m|wide|unbound-16k]  (단축 실행 — 기본 unbound)
+#   ~/ai/scripts/llm.sh stop                              (안전 종료)
+#   ~/ai/scripts/llm.sh status                            (USB4 · 메모리 · GPU · HTTPS 상태 확인)
+#   ~/ai/scripts/llm.sh test                              (HTTPS + API Key + 실시간 스트리밍 응답 테스트)
+#   ~/ai/scripts/llm.sh info                              (접속 URL, API Key, CA 인증서, pi models.json 안내)
 set -euo pipefail
 
 NODE0_SSH="node0-lan"
@@ -97,9 +98,22 @@ cmd_status() {
   if check_running; then
     local mode_label="알 수 없음"
     if [ -f "$ACTIVE_FILE" ]; then
-      mode_label=$(basename "$(cat "$ACTIVE_FILE")")
+      local active_conf
+      active_conf=$(cat "$ACTIVE_FILE")
+      mode_label=$(basename "$active_conf")
+      ok "실행 중 (설정: ${mode_label})"
+      if [ -f "$active_conf" ]; then
+        local a_ctx a_pool a_img a_cache a_par
+        a_ctx=$(awk -F= '/^CONTEXT=/{print $2}' "$active_conf")
+        a_pool=$(awk -F= '/^POOL=/{print $2}' "$active_conf")
+        a_img=$(awk -F= '/^MAX_IMAGE_TOKENS=/{print $2}' "$active_conf")
+        a_cache=$(awk -F= '/^PROMPT_CACHE_GIB=/{print $2}' "$active_conf")
+        a_par=$(awk -F= '/^PARALLEL=/{print $2}' "$active_conf")
+        echo "  프로필: CONTEXT=${a_ctx:-?} | POOL=${a_pool:-?} | PARALLEL=${a_par:-?} | MAX_IMAGE_TOKENS=${a_img:-4096} | PROMPT_CACHE=${a_cache:-0.5} GiB"
+      fi
+    else
+      ok "실행 중 (설정: ${mode_label})"
     fi
-    ok "실행 중 (설정: ${mode_label})"
   else
     echo "  중지됨 (유휴 상태)"
   fi
@@ -158,33 +172,161 @@ cmd_info() {
   echo "============================================================"
 }
 
-cmd_start() {
-  local mode="${1:-unbound}"
-  local conf=""
-  local model_id=""
-  local desc=""
-
-  case "$mode" in
-    unbound|u|1)
-      conf="$CONF_UNBOUND"
-      model_id="dsv41-fitq-unbound"
-      desc="비검열 모드 (Unbound v2, 524K/1M + Vision 4장 + sf-disk 64 GiB)"
+build_profile_conf() {
+  local base_conf=$1 profile=$2 out_conf=$3
+  cp -f "$base_conf" "$out_conf"
+  case "$profile" in
+    524k)
+      sed -i \
+        -e 's|^CONTEXT=.*|CONTEXT=524288|' \
+        -e 's|^POOL=.*|POOL=1048576|' \
+        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=16384|' \
+        -e 's|^PROMPT_CACHE_GIB=.*|PROMPT_CACHE_GIB=0.5|' \
+        -e 's|^MEMORY_LIMIT_GB=.*|MEMORY_LIMIT_GB=111|' \
+        -e 's|^MEMORY_RESERVE_GIB=.*|MEMORY_RESERVE_GIB=8|' \
+        -e 's|^PEAK_GIB=.*|PEAK_GIB=108|' \
+        "$out_conf"
       ;;
-    stock|s|orig|2)
-      conf="$CONF_STOCK"
-      model_id="dsv41-fitq"
-      desc="원본 모드 (Stock, 524K/1M + Vision 4장 + sf-disk 64 GiB)"
+    1m)
+      sed -i \
+        -e 's|^CONTEXT=.*|CONTEXT=1046528|' \
+        -e 's|^POOL=.*|POOL=2097152|' \
+        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=32768|' \
+        -e 's|^PROMPT_CACHE_GIB=.*|PROMPT_CACHE_GIB=0.5|' \
+        -e 's|^MEMORY_LIMIT_GB=.*|MEMORY_LIMIT_GB=113|' \
+        -e 's|^MEMORY_RESERVE_GIB=.*|MEMORY_RESERVE_GIB=6|' \
+        -e 's|^PEAK_GIB=.*|PEAK_GIB=109|' \
+        "$out_conf"
       ;;
-    unbound-16k|16k|fast|3)
-      conf="$CONF_UNBOUND_16K"
-      model_id="dsv41-fitq-unbound"
-      desc="빠른 테스트 모드 (Unbound v2, 16K 텍스트 전용)"
+    wide)
+      sed -i \
+        -e 's|^CONTEXT=.*|CONTEXT=524288|' \
+        -e 's|^POOL=.*|POOL=2097152|' \
+        -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=32768|' \
+        -e 's|^PROMPT_CACHE_GIB=.*|PROMPT_CACHE_GIB=1.0|' \
+        -e 's|^MEMORY_LIMIT_GB=.*|MEMORY_LIMIT_GB=113|' \
+        -e 's|^MEMORY_RESERVE_GIB=.*|MEMORY_RESERVE_GIB=6|' \
+        -e 's|^PEAK_GIB=.*|PEAK_GIB=109|' \
+        "$out_conf"
       ;;
     *)
-      err "알 수 없는 모드: $mode (사용 가능: unbound | stock | unbound-16k)"
+      err "알 수 없는 프로필: $profile (사용 가능: 524k | 1m | wide)"
       exit 2
       ;;
   esac
+}
+
+sync_pi_models_context() {
+  local ctx=$1
+  local target
+  for target in "$PI_MODELS" "${HOME}/.pi/agent/models.json"; do
+    [ -f "$target" ] || continue
+    python3 - "$target" "$ctx" <<'PY'
+import json, sys
+path, ctx = sys.argv[1], int(sys.argv[2])
+try:
+    data = json.load(open(path))
+except Exception:
+    sys.exit(0)
+changed = False
+for pname, prov in data.get("providers", {}).items():
+    if not pname.startswith("strixfold"):
+        continue
+    for m in prov.get("models", []):
+        if m.get("contextWindow") != ctx:
+            m["contextWindow"] = ctx
+            changed = True
+if changed:
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+PY
+  done
+}
+
+cmd_start() {
+  local arg1="${1:-unbound}"
+  local arg2="${2:-}"
+  local variant=""
+  local profile=""
+  local conf=""
+  local base_conf=""
+  local model_id=""
+  local desc=""
+  local pi_ctx=524288
+
+  # 단축 인자 지원: start 524k | start 1m | start wide -> 기본 unbound
+  case "$arg1" in
+    524k|default|std)
+      variant="unbound"; profile="524k" ;;
+    1m|1M|full|max)
+      variant="unbound"; profile="1m" ;;
+    wide|4s|4session|multi)
+      variant="unbound"; profile="wide" ;;
+    unbound|u|1)
+      variant="unbound"; profile="${arg2:-524k}" ;;
+    stock|s|orig|2)
+      variant="stock"; profile="${arg2:-524k}" ;;
+    unbound-16k|16k|fast|3)
+      variant="unbound-16k"; profile="16k" ;;
+    *)
+      err "알 수 없는 모드: $arg1 (사용 가능: [unbound|stock] [524k|1m|wide] 또는 unbound-16k)"
+      exit 2
+      ;;
+  esac
+
+  # 프로필 별칭 정규화
+  if [ "$variant" != "unbound-16k" ]; then
+    case "$profile" in
+      524k|default|std|current) profile="524k" ;;
+      1m|1M|full|max)           profile="1m" ;;
+      wide|4s|4session|multi)   profile="wide" ;;
+      *)
+        err "알 수 없는 프로필: $profile (사용 가능: 524k | 1m | wide)"
+        exit 2
+        ;;
+    esac
+  fi
+
+  if [ "$variant" = "unbound-16k" ]; then
+    conf="$CONF_UNBOUND_16K"
+    model_id="dsv41-fitq-unbound"
+    desc="빠른 테스트 모드 (Unbound v2, 16K 텍스트 전용)"
+    pi_ctx=16384
+  else
+    local v_label suffix
+    if [ "$variant" = "unbound" ]; then
+      base_conf="$CONF_UNBOUND"
+      model_id="dsv41-fitq-unbound"
+      v_label="비검열 Unbound v2"
+      suffix="-unbound"
+    else
+      base_conf="$CONF_STOCK"
+      model_id="dsv41-fitq"
+      v_label="원본 Stock"
+      suffix=""
+    fi
+    [ -f "$base_conf" ] || { err "기본 설정 파일이 없습니다: $base_conf"; exit 1; }
+    case "$profile" in
+      524k)
+        conf="$base_conf"
+        desc="${v_label} · 524K 기본 (524K / 1M 풀 / 4동시성 / 이미지 16K(~16장) / 캐시 0.5G)"
+        pi_ctx=524288
+        ;;
+      1m)
+        conf="${CONF_DIR}/fitq1214-dspark-1m-2mcache-vision${suffix}.conf"
+        build_profile_conf "$base_conf" "1m" "$conf"
+        desc="${v_label} · 1M 풀스펙 (1M / 2M 풀 / 4동시성 / 이미지 32K(~32장) / 캐시 0.5G)"
+        pi_ctx=1046528
+        ;;
+      wide)
+        conf="${CONF_DIR}/fitq1214-dspark-wide-2mcache-vision${suffix}.conf"
+        build_profile_conf "$base_conf" "wide" "$conf"
+        desc="${v_label} · 넓게 4세션 (524K / 2M 풀 / 3~4명 최적화 / 이미지 32K(~32장) / 캐시 1.0G)"
+        pi_ctx=524288
+        ;;
+    esac
+  fi
 
   [ -f "$conf" ] || { err "설정 파일이 없습니다: $conf"; exit 1; }
   [ -x "$FIRST_LIGHT" ] || { err "first_light.sh가 없습니다: $FIRST_LIGHT"; exit 1; }
@@ -237,6 +379,7 @@ cmd_start() {
 
   # 5. 2노드 클러스터 기동 (~90~110초 소요)
   info "2노드 클러스터 기동 중... (가중치 로딩 약 90~110초 소요, 잠시만 기다려 주세요)"
+  sync_pi_models_context "$pi_ctx"
   echo "$conf" > "$ACTIVE_FILE"
   TF_SERVE_CONF="$conf" "$FIRST_LIGHT" up
 
@@ -322,25 +465,32 @@ interactive_menu() {
   echo "============================================================"
   echo "  StrixFold DeepSeek-V4.1-Flash-1214 제어 메뉴"
   echo "============================================================"
-  echo "  1) 시작 - 비검열 모드 (Unbound v2, 524K + Vision + sf-disk) [추천]"
-  echo "  2) 시작 - 원본 모드   (Stock,      524K + Vision + sf-disk)"
-  echo "  3) 시작 - 빠른 테스트 (Unbound v2, 16K 텍스트 전용)"
-  echo "  4) 상태 확인 (USB4 · 메모리 · GPU · HTTPS)"
-  echo "  5) 안전 종료"
-  echo "  6) HTTPS + API Key 실시간 연결 테스트"
-  echo "  7) 접속 정보 & pi agent 설정 보기"
+  echo "  1) 시작 - 비검열 524K 기본  (524K / 1M 풀 / 이미지 16K) [기본]"
+  echo "  2) 시작 - 비검열 1M 풀스펙  (1M   / 2M 풀 / 이미지 32K)"
+  echo "  3) 시작 - 비검열 넓게(4세션) (524K / 2M 풀 / 이미지 32K / 캐시 1G)"
+  echo "  4) 시작 - 원본 Stock        (프로필 선택: 524k / 1m / wide)"
+  echo "  5) 시작 - 빠른 테스트       (Unbound v2, 16K 텍스트 전용)"
+  echo "  6) 상태 확인 (USB4 · 메모리 · GPU · HTTPS)"
+  echo "  7) 안전 종료"
+  echo "  8) HTTPS + API Key 실시간 연결 테스트"
+  echo "  9) 접속 정보 & pi agent 설정 보기"
   echo "  0) 나가기"
   echo "============================================================"
   read -r -p "번호 선택 [1]: " choice
   choice="${choice:-1}"
   case "$choice" in
-    1) cmd_start unbound ;;
-    2) cmd_start stock ;;
-    3) cmd_start unbound-16k ;;
-    4) cmd_status ;;
-    5) cmd_stop ;;
-    6) cmd_test ;;
-    7) cmd_info ;;
+    1) cmd_start unbound 524k ;;
+    2) cmd_start unbound 1m ;;
+    3) cmd_start unbound wide ;;
+    4)
+      read -r -p "Stock 프로필 선택 (524k / 1m / wide) [524k]: " sprof
+      cmd_start stock "${sprof:-524k}"
+      ;;
+    5) cmd_start unbound-16k ;;
+    6) cmd_status ;;
+    7) cmd_stop ;;
+    8) cmd_test ;;
+    9) cmd_info ;;
     0) exit 0 ;;
     *) err "잘못된 입력: $choice"; exit 1 ;;
   esac
@@ -348,13 +498,13 @@ interactive_menu() {
 
 case "${1:-menu}" in
   menu)   interactive_menu ;;
-  start)  cmd_start "${2:-unbound}" ;;
+  start)  cmd_start "${2:-unbound}" "${3:-}" ;;
   stop)   cmd_stop ;;
   status) cmd_status ;;
   test)   cmd_test ;;
   info)   cmd_info ;;
   *)
-    echo "사용법: $0 [start [unbound|stock|unbound-16k] | stop | status | test | info]"
+    echo "사용법: $0 [start [unbound|stock] [524k|1m|wide] | start [524k|1m|wide|unbound-16k] | stop | status | test | info]"
     exit 2
     ;;
 esac
