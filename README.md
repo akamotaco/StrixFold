@@ -35,7 +35,21 @@ Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx11
 | **Context / KV Pool / Concurrency** | **524,288 / 1,048,576 pool / 4 streams** | *(same)* | `sf-disk` 64 GiB persistent prefix cache on both nodes (`PREFILL_SPLIT=256`) |
 | **Multimodal Vision** | **Enabled (`MODALITIES=text_image`)** | *(same)* | `MAX_IMAGE_TOKENS=16384` (~16 imgs; `32768` in `1m`/`wide`), ViT on `node0` (`+1.22 GiB`) |
 | **Unbound v2 Weight Override** | **0.0% speed loss / +0 MiB VRAM** | *(same)* | `4.25 GiB`/node sidecar (`114` whole tensors + `1,856` sparse expert slices) |
-| **Per-node GPU Weight & RAM Footprint** | **`108.28 GiB` (`node1`) / `109.51 GiB` (`node0` w/ ViT)** | *(+`~0.6 GiB` RDMA slab)* | **`8.2–9.8 GiB`** non-CMA RAM free (`CmaFree = 0.00 GiB`) |
+| **Per-node GPU Weight & RAM Footprint** | **`108.28 GiB` (`node1`) / `109.51 GiB` (`node0` w/ ViT)** | *(+`~0.6 GiB` RDMA slab)* | **`8.3–9.7 GiB`** non-CMA RAM free (`CmaFree = 0.00 GiB`) |
+
+### Standardized Context Scaling (`pp` / `tg128`, Cold Real-Code Corpus, 80G RDMA + `amd_iommu=off`)
+
+Measured with `temperature=0`, non-repeating real Zig/HIP source files, unique nonce per prompt (**`cached_tokens = 0`** verified on every `pp` row), `B=1`, pure Autoregressive (`draft=false`) and native lossless **DSpark MTP** (`draft=true`):
+
+| Context Depth (`N`) | Cold Prefill `pp` (`tok/s`) | Cold `TTFT` | Pure AR `tg128` (`draft=off`) | `TPOT` (AR) | Native DSpark MTP `tg128` (`draft=on`) | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **`0K`** *(29t)* | — | `0.15 s` | **`33.55 tok/s`** | `29.8 ms` | **`57.28 – 85.41 tok/s`** | `57.3` (`56%` acc, `tg128`) · `85.4` (`91%` acc, `code_400`) |
+| **`512`** *(485t)* | **`683.5 tok/s`** | `0.71 s` | **`33.22 tok/s`** | `30.1 ms` | — | Cold Engram lookup startup |
+| **`2K`** *(2,035t)* | **`1,553.3 tok/s`** | `1.31 s` | **`32.70 tok/s`** | `30.6 ms` | — | Real code (`1,801 tok/s` on repetitive `prefill_2k`) |
+| **`8K`** *(8,176t)* | **`1,758.6 tok/s`** | `4.65 s` | **`32.88 tok/s`** | `30.4 ms` | **`54.52 tok/s`** (`62.8%` acc) | Warm-prefix follow-up TTFT: `1.33 s` |
+| **`16K`** *(16,362t)* | **`1,780.1 tok/s`** | `9.20 s` | **`32.70 tok/s`** | `30.6 ms` | **`44.92 tok/s`** (`50.3%` acc) | Warm-prefix follow-up TTFT: `1.32 s` |
+| **`32K`** *(32,753t)* | **`1,793.8 tok/s`** | `18.27 s` | **`32.54 tok/s`** | `30.7 ms` | **`47.19 tok/s`** (`57.1%` acc) | Peak real-code cold prefill (`1,794 tok/s`) |
+| **`64K`** *(65,500t)* | **`1,773.9 tok/s`** | `36.95 s` | **`32.33 tok/s`** | `30.9 ms` | **`53.61 tok/s`** (`65.6%` acc) | Only **`-3.6%`** AR decode drop `0K → 64K`; cached follow-up TTFT **`1.42 s`** |
 
 ---
 
