@@ -54,6 +54,46 @@ Measured with `temperature=0`, non-repeating real Zig/HIP source files, unique n
 
 ---
 
+## Quickstart: Bare Boxes to First Chat (5 Steps)
+
+New to StrixFold? Follow these 5 steps in order (full copy-paste walkthrough in [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md) and [`docs/DEEPSEEK-1214.md`](docs/DEEPSEEK-1214.md)):
+
+1. **OS & Kernel Prep (both `node0` & `node1`)**:
+   - Install ROCm 10.x + 124 GiB GTT kernel options (`amdgpu.gttsize=126976 ttm.pages_limit=32505856 ttm.page_pool_size=32505856`). On Linux 7.0+, **add `kho=off`** (`CmaFree = 0 kB`, recovers ~13.3 GiB/node).
+   - Enable `systemd` Linger on **both** boxes so closing SSH/PuTTY never kills the cluster:
+     ```bash
+     sudo loginctl enable-linger "$USER"
+     ```
+2. **Link the Two Boxes**:
+   - Connect **2 × certified 40 Gbps USB4 cables** and configure passwordless SSH (`node0` & `node0-lan`) from `node1` ([`GETTING-STARTED.md §3`](docs/GETTING-STARTED.md#3-link-the-two-boxes)).
+   - *(Optional Option 2 — max speed)*: Also connect a direct 10GbE Ethernet cable (`10.42.0.1` ↔ `10.42.0.2`) and follow [`tools/usb4-rdma/README.md`](tools/usb4-rdma/README.md) (`./usb4_rdma_ctl.sh build && sync-node0 && install`). Verify 40G+40G & 0 lost frames with `tools/dsv41-hip/usb4_cable_test.sh`.
+3. **Clone, Build & Prepare FITQ Inputs (`node1`)**:
+   ```bash
+   git clone https://github.com/akamotaco/StrixFold.git ~/ai/StrixFold && cd ~/ai/StrixFold
+   # Build Triton AOT kit + native HIP binaries (see docs/DEEPSEEK-1214.md §1–§5)
+   tools/dsv41-hip/tri/build_kit.sh
+   tools/dsv41-hip/zig_build.sh native-hip -Dhip-triton-kit=$HOME/tfp/tri/kit/gfx1151 -Doptimize=ReleaseFast
+   ```
+   Download `AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw` (`model.fitq`), convert to TP2 `rank0`/`rank1` caches (`prepare_fitq_inputs.cpp`), extract Vision (`extract_fitq_vision.py`), optionally generate Unbound v2 sidecar ([`docs/UNCENSORED.md`](docs/UNCENSORED.md)), sync to `node0`, and deploy (`deploy_rank0.sh`).
+4. **Setup API-Key Proxy (`node0`, once) & Link Helper Scripts (`node1`)**:
+   - Install `strixfold-https-proxy.service` on `node0` ([`docs/DEEPSEEK-1214.md §6.1`](docs/DEEPSEEK-1214.md#61-api-key-http--https-proxy-setup-on-node0-once)).
+   - Link the one-click tools on `node1`:
+     ```bash
+     ln -sf ~/ai/StrixFold/tools/dsv41-hip/llm.sh ~/llm.sh
+     ln -sf ~/ai/StrixFold/tools/dsv41-hip/set_node0_ip.sh ~/set_node0_ip.sh
+     ln -sf ~/ai/StrixFold/tools/dsv41-hip/cluster_power.sh ~/cluster_power.sh
+     ```
+   - *(Optional, Beelink GTR9 Pro only)*: Add dynamic `120W ↔ 140W` prefill boost & summer active fan control via [`tools/thermal/README.md`](tools/thermal/README.md).
+5. **Run, Connect & Power Off Safely (`node1`)**:
+   ```bash
+   ~/llm.sh                  # Interactive control panel (start/stop/status/test/info/ip/thermal/poweroff)
+   ~/llm.sh test             # Verify API Key + live streaming response
+   ~/llm.sh info             # Show LAN HTTP :8080 / HTTPS :8443 URLs, API Key & pi agent models.json
+   ~/cluster_power.sh off    # Gracefully stop LLM (sf-disk flush) and power off both boxes together
+   ```
+
+---
+
 ## Interconnect Options: Dual USB4 TCP vs. USB4-over-RDMA
 
 Choose whichever physical setup fits your desk and maintenance preference — **all three configurations run from this single `main` branch (zero code fork, identical binary/kernels, auto-detected by [`llm.sh`](tools/dsv41-hip/llm.sh))**:

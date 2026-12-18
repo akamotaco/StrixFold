@@ -82,6 +82,27 @@ Follow steps 1 to 7 of [BOSGAME-M5.md](BOSGAME-M5.md) on both boxes. It sets up 
 installs the 7.2.7 kernel with Secure Boot on, gives the GPU 124 GiB, and installs ROCm 10.0. That is the same stack
 as the Ryzen AI Halo. Then go to step 3.
 
+## 2c. Beelink GTR9 Pro (Ubuntu 26.04 / Linux 7.0+ — Our Verified Production Stack)
+
+On **both** `node0` and `node1`:
+1. **BIOS**: Keep default **`Balanced (120W)`** for silent idle (optional software `140W` prefill boost & summer fan control can be added later via [`tools/thermal/`](../tools/thermal/README.md)), and set UMA/VRAM to Auto (Linux GTT handles up to 124 GiB dynamically).
+2. **Kernel options (Linux 7.0+ `kho=off` + 124 GiB GPU GTT)**:
+   - On Linux 7.0+, **always add `kho=off`** to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub` alongside `amdgpu.gttsize=126976 ttm.pages_limit=32505856 ttm.page_pool_size=32505856`, then run `sudo update-grub && sudo reboot`.
+   - Verify after reboot:
+     ```bash
+     grep -E 'MemAvailable|CmaFree' /proc/meminfo   # CmaFree should be 0 kB (recovers ~13.3 GiB/node!)
+     cat /sys/class/drm/card*/device/mem_info_gtt_total   # ~133143986176 (124 GiB)
+     ```
+3. **Keep cluster alive after closing SSH / PuTTY (`systemd` Linger — CRITICAL!)**:
+   Run on **both** `node0` and `node1` once so closing your last SSH/PuTTY window does NOT stop the LLM:
+   ```bash
+   sudo loginctl enable-linger "$USER"
+   loginctl show-user "$USER" -p Linger   # expect: Linger=yes
+   ```
+4. **SMU H2H (Beelink GTR9 Pro USB4 full bandwidth)**: Ensure `gtr9-usb4-h2h` is applied on boot (`[ -f /run/gtr9-usb4-h2h.applied ]`) if using Dual USB4 TCP or RDMA.
+
+Then go to step 3.
+
 ## 3. Link the two boxes
 
 Why the link is set up this way (two cables with separate jobs, MTU 1500) is in
@@ -144,22 +165,30 @@ ip link show thunderbolt0 | grep -o 'mtu [0-9]*'   # mtu 1500
 If only one ping answers, the cables are crossed: each box's `thunderbolt0` must be on the same cable. Swap the two
 cables at one box, or swap the two addresses in that box's configuration.
 
-node1 reaches node0 over SSH by the name `node0`, with no password prompt. The build deploy, `first_light.sh` and the
-checks all run from node1. On node1:
+node1 reaches node0 over SSH with no password prompt via **two** aliases: `node0` (USB4 TCP `10.40.0.1`) and `node0-lan` (your LAN IP or direct 10GbE `10.42.0.1`, used by `llm.sh`, `set_node0_ip.sh`, `cluster_power.sh`, and Option 2 RDMA). On node1:
 
 ```bash
 [ -f ~/.ssh/strixfold ] || ssh-keygen -t ed25519 -N '' -C strixfold -f ~/.ssh/strixfold   # for node0 only, no passphrase
-ssh-copy-id -i ~/.ssh/strixfold.pub -o PreferredAuthentications=keyboard-interactive,password 10.40.0.1   # USER@10.40.0.1 if the names differ
+ssh-copy-id -i ~/.ssh/strixfold.pub -o PreferredAuthentications=keyboard-interactive,password 10.40.0.1
+# Replace <NODE0_LAN_IP> with node0's LAN IP (or 10.42.0.1 for wired standalone):
 cat >> ~/.ssh/config <<'EOF'
 
 Host node0
     HostName 10.40.0.1
     IdentityFile ~/.ssh/strixfold
     IdentitiesOnly yes
+
+Host node0-lan
+    HostName <NODE0_LAN_IP>
+    IdentityFile ~/.ssh/strixfold
+    IdentitiesOnly yes
 EOF
 chmod 600 ~/.ssh/config
-ssh node0 true
+ssh node0 true && ssh node0-lan true
 ```
+
+> **Optional — Option 2: 80 Gbps USB4-over-RDMA (Max Performance)**:
+> If you also connect a direct Ethernet cable between `node0` and `node1` (`10.42.0.1/24` ↔ `10.42.0.2/24`), you can upgrade the interconnect to **80G USB4-over-RDMA** (with optional `amd_iommu=off`) by following [`tools/usb4-rdma/README.md`](../tools/usb4-rdma/README.md). Validate both USB4 cables under bidirectional load with `tools/dsv41-hip/usb4_cable_test.sh`. `llm.sh` auto-detects TCP vs RDMA with zero config fork.
 
 The scripts use this key with nobody there to type a passphrase, so it is a key of its own: your other keys keep theirs.
 Anything that runs as you on node1 can use it to run commands as you on node0. Add a `User` line under `Host node0` if your user name on node0 is different. Large copies to node0 then go over the
@@ -187,8 +216,8 @@ cd ~
 Clone this repository on node1:
 
 ```bash
-mkdir -p ~/tfp/src && git clone https://github.com/Shoestring-dev/StrixFold.git ~/tfp/src/TensorFold
-cd ~/tfp/src/TensorFold
+mkdir -p ~/ai && git clone https://github.com/akamotaco/StrixFold.git ~/ai/StrixFold
+cd ~/ai/StrixFold
 ```
 
 Both boxes need the Python venv for the input tools. node1 uses it to prepare the inputs, and both use it to check
@@ -259,18 +288,36 @@ Follow [DEEPSEEK-1214.md](DEEPSEEK-1214.md) step-by-step to:
 4. Extract Vision weights (`tools/dsv41-hip/extract_fitq_vision.py`) if using `MODALITIES=text_image`.
 5. Sync `rank0` to `node0` and deploy both nodes with `tools/dsv41-hip/deploy_rank0.sh`.
 
-### Serve
+### Serve & Daily Operations (`llm.sh`)
 
-Start, stop, or inspect the 2-node cluster with `tools/dsv41-hip/llm.sh` (or `first_light.sh up` / `down` directly):
+For convenient one-command control from `node1`, link the helper scripts into `~` once:
 
 ```bash
-# Interactive menu or direct mode launch
-tools/dsv41-hip/llm.sh start unbound   # or: start stock
-tools/dsv41-hip/llm.sh status
-tools/dsv41-hip/llm.sh test
+ln -sf ~/ai/StrixFold/tools/dsv41-hip/llm.sh ~/llm.sh
+ln -sf ~/ai/StrixFold/tools/dsv41-hip/set_node0_ip.sh ~/set_node0_ip.sh
+ln -sf ~/ai/StrixFold/tools/dsv41-hip/cluster_power.sh ~/cluster_power.sh
 ```
 
-The backend listens on `node0` at `127.0.0.1:18080` and can be exposed safely on your LAN with API-Key authentication via `tools/dsv41-hip/strixfold_https_proxy.py` (HTTP `:8080` + TLS 1.3 HTTPS `:8443`). For coding agents (`pi agent`, OpenCode) and recommended sampling (`TEMPERATURE=0.6`, `TOP_K_MAX=56`, `SEED_RANDOM=1`, `DRAFT_TEMPERATURE=1.0`, `MAX_TOKENS=65536`), see [DEEPSEEK-1214.md](DEEPSEEK-1214.md#6-recommended-production-serveconf-settings-524k--1m-pool--4-streams--agents) and [AGENTS.md](AGENTS.md).
+1. **API-Key Proxy on `node0` (once)** — exposes LAN HTTP (`:8080`, easiest for home LAN) and TLS 1.3 HTTPS (`:8443`) in front of `127.0.0.1:18080`:
+   See [DEEPSEEK-1214.md §6.1](DEEPSEEK-1214.md#61-api-key-http--https-proxy-setup-on-node0-once) for the exact copy-paste `strixfold-https-proxy.service` setup.
+2. **Start, inspect, test, and stop the 2-node cluster**:
+   ```bash
+   ~/llm.sh                                      # Interactive control panel (recommended for beginners!)
+   ~/llm.sh start 524k                           # Direct start: Stock 524K (default quiet 120W)
+   ~/llm.sh start 524k --unbound                 # Unbound v2 524K
+   ~/llm.sh start wide --unbound                 # 3–4 concurrent sessions (524K ctx / 2M KV pool)
+   ~/llm.sh start 1m --unbound                   # Full 1M context window (2M KV pool)
+   ~/llm.sh status                               # Check USB4 40G+40G, RAM/GTT, proxy, thermal status
+   ~/llm.sh test                                 # End-to-end auth + live streaming check
+   ~/llm.sh info                                 # Print API URLs, API Key, pi agent models.json path
+   ~/llm.sh stop                                 # Gracefully stop LLM (flushes sf-disk cache)
+   ```
+3. **Additional operations**:
+   - **Switch `node0` IP (LAN ↔ direct wired standalone `10.42.0.1`)**: `~/llm.sh ip` (or `~/set_node0_ip.sh`)
+   - **Power off / reboot both boxes safely together**: `~/cluster_power.sh off` or `~/cluster_power.sh reboot` (or `~/llm.sh poweroff`)
+   - **Optional — Beelink GTR9 Pro Dynamic `140W` Prefill Boost & Summer Fan Control**: see [`tools/thermal/README.md`](../tools/thermal/README.md) (GTR9 Pro only; hard-refuses other boards). Once installed, pass `--thermal=boost-140w` / `--thermal=summer-120w` / `--thermal=off` to `~/llm.sh start`, or toggle live via `~/llm.sh thermal`.
+
+For coding agents (`pi agent`, OpenCode, DeepSeek Harness) and recommended sampling (`TEMPERATURE=0.6`, `TOP_K_MAX=56`, `SEED_RANDOM=1`, `DRAFT_TEMPERATURE=1.0`, `MAX_TOKENS=65536`), see [DEEPSEEK-1214.md §6](DEEPSEEK-1214.md#6-recommended-production-serveconf-settings-524k--1m-pool--4-streams--agents) and [AGENTS.md](AGENTS.md).
 
 ### Benchmark
 

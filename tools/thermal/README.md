@@ -110,27 +110,63 @@ Both nodes ran the exact same cold real-code corpus (`cached=0`, `dsv41-fitq-unb
 | **`summer-120w`** (`--summer`) | `120W`, BIOS auto while `≤ 50 °C` (kicks in if chassis `≥ 58 °C`) | `120W` (`tctl=86 °C`) + aggressive summer fan (`145→255` PWM) when `gpu_busy ≥ 25%` or `≥ 35W` | `120W` cap + `255` PWM at `≥ 80 °C` | Hot summer ambient cooling without extra watts |
 | **`summer-140w`** (`--summer-boost`) | Same quiet idle as `summer-120w` | `140W` (`tctl=86 °C`) + aggressive summer fan (`145→255` PWM) | `≥ 82 °C → 120W` (resume `≤ 74 °C`) | Max prefill + aggressive summer cooling |
 
-#### Installation & Usage
+#### Step-by-Step Installation & Usage (Fresh Box → Ready)
+
+##### Step 0. Build Prerequisites on `node1` (Once)
+Both nodes need `dkms`, `gcc`, `make`, and running kernel headers (on `node0` too, because `install_thermal.sh` builds the `it87` DKMS module locally on each node). `RyzenAdj` only needs to be built once on `node1` (`install_thermal.sh` copies the binary to `node0`):
+
 ```bash
-# 1. Read-only compatibility check (ZERO TDP/PWM writes — always run first on new units/BIOS)
+# On BOTH node1 and node0:
+sudo apt update && sudo apt install -y git build-essential cmake libpci-dev dkms "linux-headers-$(uname -r)"
+
+# On node1: build RyzenAdj (v0.19.0+ with FAM_STRIXHALO) & clone frankcrawford/it87
+mkdir -p ~/ai/thermal && cd ~/ai/thermal
+
+git clone --depth 1 https://github.com/FlyGoat/RyzenAdj.git
+cd RyzenAdj && mkdir -p build && cd build
+cmake -DCMAKE_BUILD_TYPE=Release ..
+make -j"$(nproc)"
+./ryzenadj --version   # expect v0.19.0+
+
+cd ~/ai/thermal
+git clone --depth 1 https://github.com/frankcrawford/it87.git
+```
+
+*(If you place `RyzenAdj` or `it87` elsewhere, pass `RYZENADJ_SRC=/path/to/ryzenadj IT87_SRC_DIR=/path/to/it87` when running `install_thermal.sh`.)*
+
+##### Step 1. Read-Only Hardware & BIOS Compatibility Check (Zero Writes)
+Always run the zero-write probe first on any new unit or after a BIOS update (also run on `node0` via `ssh -t node0-lan`):
+```bash
 sudo /home/ubuntu/ai/StrixFold/tools/thermal/probe_readonly.sh
+```
 
-# 2. One-time dual-node daemon + it87 DKMS installation (default mode: off)
+##### Step 2. One-Time Dual-Node Daemon + `it87` DKMS Installation
+Installs `/usr/local/bin/ryzenadj`, DKMS `it87` + `/etc/modules-load.d/it87-gtr9pro.conf` (survives reboots & kernel updates), and `strixfold-thermal.service` on **both** `node1` and `node0` (starts in quiet **`off`** mode):
+```bash
 /home/ubuntu/ai/StrixFold/tools/thermal/install_thermal.sh
+```
 
-# 3. Launch LLM with thermal on/off option (hard-errors if NOT Beelink GTR9 Pro when ON!)
-~/llm.sh                                            # Interactive start asks OFF / boost-140w / summer-120w / summer-140w
+##### Step 3. Daily Use via `~/llm.sh` (Passwordless On/Off)
+```bash
+# Interactive menu: start 1~4 asks OFF (default quiet) vs boost-140w / summer-120w / summer-140w
+~/llm.sh
+
+# Direct CLI launch (hard-errors immediately if NOT Beelink GTR9 Pro when ON!)
 ~/llm.sh start 524k --unbound                       # Default: thermal OFF (quiet 120W)
-~/llm.sh start 524k --unbound --thermal=boost-140w  # Dynamic 140W prefill boost
-~/llm.sh start 524k --unbound --thermal=summer-120w # Quiet idle + aggressive summer cooling (120W)
+~/llm.sh start 524k --unbound --thermal=boost-140w  # Quiet idle <-> 140W prefill boost
+~/llm.sh start 524k --unbound --thermal=summer-120w # Quiet idle <-> aggressive summer fan (120W)
+~/llm.sh start 524k --unbound --thermal=summer-140w # Quiet idle <-> 140W boost + summer fan
 
-# 4. Toggle live at any time without restarting the LLM (or menu 10 in ~/llm.sh)
+# Toggle live at any time without restarting the LLM (or menu 10 in ~/llm.sh)
 ~/llm.sh thermal status
 ~/llm.sh thermal boost-140w
 ~/llm.sh thermal summer-120w
 ~/llm.sh thermal off
+```
 
-# 5. Uninstall cleanly (restores 120W + BIOS auto fan and removes service + it87 DKMS)
+##### Step 4. Clean Uninstall (Optional)
+Stops the service (restoring `120W` + BIOS SmartGuardian auto fan) and removes the unit + `it87` DKMS from both nodes:
+```bash
 /home/ubuntu/ai/StrixFold/tools/thermal/install_thermal.sh --uninstall
 ```
 
