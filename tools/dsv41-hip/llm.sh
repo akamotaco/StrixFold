@@ -10,6 +10,7 @@
 #   ~/llm.sh test                                    (HTTPS + API Key + 실시간 스트리밍 응답 테스트)
 #   ~/llm.sh info                                    (접속 URL, API Key, CA 인증서, pi models.json 안내)
 #   ~/llm.sh ip [wired|lan|<IP>|status]              (node0 IP / 유선 Standalone 전환)
+#   ~/llm.sh poweroff | reboot [-y]                  (양쪽 노드 동시 안전 종료 / 재부팅)
 set -euo pipefail
 
 NODE0_SSH="node0-lan"
@@ -17,6 +18,7 @@ STATE_DIR="${HOME}/.config/strixfold"
 NODE0_IP_FILE="${STATE_DIR}/node0_ip"
 SCRIPT_REAL_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SET_NODE0_IP_SCRIPT="${SCRIPT_REAL_DIR}/set_node0_ip.sh"
+CLUSTER_POWER_SCRIPT="${SCRIPT_REAL_DIR}/cluster_power.sh"
 HTTP_PORT="8080"
 HTTPS_PORT="8443"
 
@@ -705,11 +707,12 @@ interactive_menu() {
     echo "  5) 서버 상태 상세 확인   (USB4 · 메모리 · GPU · HTTPS) (status)"
     echo "  6) HTTPS + API Key 테스트                             (test)"
     echo "  7) 접속 정보 & pi agent 설정 보기                     (info)"
-    echo "  8) 안전 종료                                          (stop)"
+    echo "  8) 안전 종료 (LLM 서버만 중지)                         (stop)"
     echo "  9) node0 IP / Standalone 전환 (유선 10.42.0.1 ↔ LAN) (ip)"
+    echo " 10) 양쪽 노드 동시 종료 / 재부팅 (장비 전원)            (poweroff/reboot)"
     echo "  0) 나가기"
     echo "============================================================"
-    read -r -p "번호를 선택하세요 [0-9]: " choice || exit 0
+    read -r -p "번호를 선택하세요 [0-10]: " choice || exit 0
     case "${choice:-}" in
       1) menu_start_profile 524k ;;
       2) menu_start_profile 1m ;;
@@ -720,8 +723,9 @@ interactive_menu() {
       7) cmd_info || true ;;
       8) cmd_stop || true ;;
       9) "$SET_NODE0_IP_SCRIPT" || true; refresh_node0_urls ;;
+      10) "$CLUSTER_POWER_SCRIPT" || true ;;
       0) exit 0 ;;
-      *) warn "0~9 중에서 선택해 주세요." ;;
+      *) warn "0~10 중에서 선택해 주세요." ;;
     esac
   done
 }
@@ -734,8 +738,10 @@ case "${1:-menu}" in
   test)    cmd_test ;;
   info)    cmd_info ;;
   ip)      shift; exec "$SET_NODE0_IP_SCRIPT" "$@" ;;
+  poweroff|off|shutdown) shift; exec "$CLUSTER_POWER_SCRIPT" off "$@" ;;
+  reboot)  shift; exec "$CLUSTER_POWER_SCRIPT" reboot "$@" ;;
   *)
-    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] | stop | status | test | info | ip [wired|lan|<IP>|status]]"
+    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] | stop | status | test | info | ip [wired|lan|<IP>|status] | poweroff | reboot]"
     exit 2
     ;;
 esac
