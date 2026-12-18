@@ -133,3 +133,8 @@ sudo /home/ubuntu/ai/StrixFold/tools/thermal/probe_readonly.sh
 # 5. Uninstall cleanly (restores 120W + BIOS auto fan and removes service + it87 DKMS)
 /home/ubuntu/ai/StrixFold/tools/thermal/install_thermal.sh --uninstall
 ```
+
+#### Verified Live E2E (`2 × Beelink GTR9 Pro`, `it87` DKMS MOK-signed, `strixfold-thermal.service`)
+- **`boost-140w` Idle**: `node0 10.3W / 32.0°C / BIOS_AUTO (1,403 RPM)` · `node1 10.8W / 33.8°C / BIOS_AUTO (1,442 RPM)` (dead-silent)
+- **During 14.3K Cold Prefill (`+4s`)**: `node0 ACTIVE 136.4W / 51.0°C / pwm=136 (2,272 RPM) / 2,577 MHz` · `node1 ACTIVE 135.8W / 64.0°C / pwm=172 (2,710 RPM) / 2,606 MHz` (`1,852.0 tok/s`)
+- **15s Post-Prefill Cooldown**: automatically returned to `IDLE 120W / BIOS_AUTO (1,403 / 1,424 RPM)` on both nodes with zero PWM latching.

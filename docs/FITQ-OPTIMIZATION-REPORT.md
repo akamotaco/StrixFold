@@ -1431,7 +1431,9 @@ Phase 7 실측 텔레메트리(`speculative.proposer.rounds_by_rows` / `draft_ms
   - `strixfold_thermald.py`: 노드별 독립 `systemd` 데몬 (`strixfold-thermal.service`). 시작 시 비-GTR9 Pro 보드면 즉시 오류 종료(`exit 1`). `O_NOFOLLOW` 화이트리스트로 `/var/lib/strixfold-thermal/mode` (`off` / `boost-140w` / `summer-120w` / `summer-140w`)를 읽고, 2 Hz sysfs 폴링(`gpu_busy`, `power1_average`, `max(amdgpu, k10temp)`)으로 유휴 시 완전 정숙(`120W` + BIOS 자동 팬) ↔ LLM 부하 시 동적 `140W` 및 능동/여름 팬 제어, 과열 백스톱(`≥82–84°C → 120W` 강등), `SIGTERM`/`EXIT` 시 무조건 `120W + 90°C + BIOS 자동 팬` 복원.
   - `install_thermal.sh`: 양쪽 노드 1회 원클릭 설치기 (`ryzenadj`, `it87` DKMS + `/etc/modules-load.d/it87-gtr9pro.conf` 부팅 영속화, `strixfold-thermal.service` 기본 `off` 기동, `--uninstall` 지원).
   - `thermal_ctl.sh` & `llm.sh` 통합: `llm.sh start ... [--thermal=off|boost-140w|summer-120w|summer-140w]`, 대화형 시작 시 ON/OFF 선택(기본 `OFF` 정숙), 메인 메뉴 `10)` 및 `~/llm.sh thermal ...` 실시간 전환. **`off` 이외의 모드를 선택하면 양쪽 노드 GTR9 Pro 여부를 먼저 검증하며, 비-GTR9 Pro 보드에서는 즉시 에러(`exit 1`)로 차단**.
-- **검증**: `strixfold_thermald.py --self-test`(비-GTR9 Pro `Framework`·잘못된 CPU 거부 + 상태 머신 + 과열 백스톱 + `IT8613E` 복원), `hw_guard.sh` 부정 테스트(`GMKtec EVO-X2` 거부 `rc=1`), `thermal_ctl.sh check`(양 노드 `GTRPRPI1001C` + `GTRPR09` 모두 통과), `llm.sh status`/`--thermal=invalid`/`--thermal=boost-140w`(데몬 미설치 시 실행 중 LLM 무영향 차단) 전원 PASS.
+- **검증**:
+  - 단위·부정 테스트: `strixfold_thermald.py --self-test`(비-GTR9 Pro `Framework`·잘못된 CPU 거부 + 상태 머신 + 과열 백스톱 + `IT8613E` 복원), `hw_guard.sh` 부정 테스트(`GMKtec EVO-X2` 거부 `rc=1`), `thermal_ctl.sh check`(양 노드 `GTRPRPI1001C` + `GTRPR09` 모두 통과).
+  - 실장비 E2E 설치·동작 검증: `install_thermal.sh`로 양 노드 `it87` DKMS (MOK 자동 서명) + `strixfold-thermal.service` 1회 설치 성공. `boost-140w` 실측 결과 유휴 시 `IDLE 120W / BIOS_AUTO (1,403 / 1,442 RPM)` 정숙 유지 → 14.3K 콜드 프리필 진입 시 자동 `ACTIVE 140W` (`node0 136.4W / 51°C / pwm=136 2,272 RPM`, `node1 135.8W / 64°C / pwm=172 2,710 RPM`, `1,852.0 tok/s`) → 종료 15초 후 래치 없이 자동 `IDLE 120W / BIOS_AUTO (1,403 / 1,424 RPM)` 복귀 및 `off` 원복 확인.
 
 
 
