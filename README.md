@@ -76,9 +76,9 @@ Because DeepSeek-V4.1-Flash uses a compressed FP4 MLA KV cache (**`890 B/token`*
 
 | Profile | Launch Command | `CONTEXT` / `POOL` | Concurrency | `MAX_IMAGE_TOKENS` | `PROMPT_CACHE` | `LIMIT` / `RESERVE` | Est. `node0` Free RAM (cache full) | Best For |
 | --- | --- | --- | --- | ---: | ---: | --- | ---: | --- |
-| **`524k`** *(Default)* | `~/llm.sh start` *(or `start [stock] 524k`)* | `524,288` / `1,048,576` (`1M`) | `4` streams (`R=16`) | `65,536` (`128` imgs) | `0.5 GiB` | `111G` / `8G` | **`~7.8 GiB`** (`~7.3G`) | Daily coding & agent use with maximum OS headroom |
-| **`1m`** *(Full Spec)* | `~/llm.sh start 1m` *(or `start stock 1m`)* | **`1,046,528`** (`~1M`) / **`2,097,152`** (`2M`) | `4` streams (`R=16`) | **`65,536`** (`128` imgs) | `0.5 GiB` | `113G` / `6G` | **`~6.8 GiB`** (`~6.3G`) | 1–2 ultra-long sessions (up to full 1M context each) + heavy Vision |
-| **`wide`** *(3–4 Users)* | `~/llm.sh start wide` *(or `start stock wide`)* | `524,288` / **`2,097,152`** (`2M`) | `4` streams (`R=16`) | **`65,536`** (`128` imgs) | **`1.0 GiB`** | `113G` / `6G` | **`~7.3 GiB`** (`~6.3G`) | 3–4 concurrent users (`4 × 512K` contention-free KV pool + 2× GPU prefix cache) |
+| **`524k`** *(Default)* | `~/llm.sh start 524k [--unbound]` | `524,288` / `1,048,576` (`1M`) | `4` streams (`R=16`) | `65,536` (`128` imgs) | `0.5 GiB` | `111G` / `8G` | **`~7.8 GiB`** (`~7.3G`) | Daily coding & agent use with maximum OS headroom |
+| **`1m`** *(Full Spec)* | `~/llm.sh start 1m [--unbound]` | **`1,046,528`** (`~1M`) / **`2,097,152`** (`2M`) | `4` streams (`R=16`) | **`65,536`** (`128` imgs) | `0.5 GiB` | `113G` / `6G` | **`~6.8 GiB`** (`~6.3G`) | 1–2 ultra-long sessions (up to full 1M context each) + heavy Vision |
+| **`wide`** *(3–4 Users)* | `~/llm.sh start wide [--unbound]` | `524,288` / **`2,097,152`** (`2M`) | `4` streams (`R=16`) | **`65,536`** (`128` imgs) | **`1.0 GiB`** | `113G` / `6G` | **`~7.3 GiB`** (`~6.3G`) | 3–4 concurrent users (`4 × 512K` contention-free KV pool + 2× GPU prefix cache) |
 
 > **Why `MEMORY_LIMIT_GB` & `MEMORY_RESERVE_GIB` change in `1m`/`wide`**: On `node0` (which also hosts the `1.22 GiB` ViT tower), raising `MEMORY_LIMIT_GB` to `113` prevents HIP admission refusal, and lowering `MEMORY_RESERVE_GIB` from `8` → `6` ensures the Engram OOM guard (`NonCmaAvail - (reserve + 1.5 GiB ViT margin)`) preserves 100% of `ENGRAM_PIN_SCALES` (`732 MiB`) and `ENGRAM_ROW_CACHE_MIB` (`256 MiB`). Keeping `ROUND_ROWS=16` (`4` streams) stays inside the Phase 5–7 `R<=16` kernel sweet spot (`115.8 tok/s` aggregate).
 

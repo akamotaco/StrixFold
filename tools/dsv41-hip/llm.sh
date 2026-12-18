@@ -2,13 +2,13 @@
 # llm.sh — 초보자용 StrixFold 2노드 DeepSeek-V4.1-Flash-1214 클러스터 원클릭 제어 스크립트
 #
 # 사용법:
-#   ~/ai/scripts/llm.sh                                   (대화형 메뉴 실행)
-#   ~/ai/scripts/llm.sh start [unbound|stock] [524k|1m|wide]
-#   ~/ai/scripts/llm.sh start [524k|1m|wide|unbound-16k]  (단축 실행 — 기본 unbound)
-#   ~/ai/scripts/llm.sh stop                              (안전 종료)
-#   ~/ai/scripts/llm.sh status                            (USB4 · 메모리 · GPU · HTTPS 상태 확인)
-#   ~/ai/scripts/llm.sh test                              (HTTPS + API Key + 실시간 스트리밍 응답 테스트)
-#   ~/ai/scripts/llm.sh info                              (접속 URL, API Key, CA 인증서, pi models.json 안내)
+#   ~/llm.sh                                         (대화형 제어판 — searxng.sh 스타일)
+#   ~/llm.sh start [524k|1m|wide|16k] [--unbound]    (프로필 + 선택적 --unbound 옵션; 기본 원본 Stock)
+#   ~/llm.sh start [stock|unbound] [524k|1m|wide|16k] (기존 순서도 호환)
+#   ~/llm.sh stop                                    (안전 종료)
+#   ~/llm.sh status                                  (USB4 · 메모리 · GPU · HTTPS 상태 확인)
+#   ~/llm.sh test                                    (HTTPS + API Key + 실시간 스트리밍 응답 테스트)
+#   ~/llm.sh info                                    (접속 URL, API Key, CA 인증서, pi models.json 안내)
 set -euo pipefail
 
 NODE0_SSH="node0-lan"
@@ -28,6 +28,7 @@ PI_MODELS="/home/ubuntu/ai/serving/pi-agent/models.json"
 CONF_UNBOUND="${CONF_DIR}/fitq1214-dspark-524k-1mcache-vision-unbound.conf"
 CONF_STOCK="${CONF_DIR}/fitq1214-dspark-524k-1mcache-vision.conf"
 CONF_UNBOUND_16K="${CONF_DIR}/fitq1214-dspark-unbound.conf"
+CONF_STOCK_16K="${CONF_DIR}/fitq1214-dspark.conf"
 
 mkdir -p "$STATE_DIR"
 
@@ -44,7 +45,7 @@ err()   { echo -e "${c_red}[ERR ]${c_reset} $*" >&2; }
 
 wait_node0() {
   local tries=0
-  while ! ssh -o BatchMode=yes -o ConnectTimeout=3 "$NODE0_SSH" "true" 2>/dev/null; do
+  while ! ssh -n -o BatchMode=yes -o ConnectTimeout=3 "$NODE0_SSH" "true" 2>/dev/null; do
     tries=$((tries + 1))
     if [ "$tries" -ge 10 ]; then
       err "node0 ($NODE0_LAN_IP) SSH 연결 실패. node0 전원이 켜져 있는지 확인하세요."
@@ -77,7 +78,7 @@ check_mem_host() {
 check_running() {
   local p1 p0
   p1=$(pgrep -x 'tf-dsv41-lanes' 2>/dev/null || true)
-  p0=$(ssh -o ConnectTimeout=3 "$NODE0_SSH" "pgrep -x 'tensorfold-nati' 2>/dev/null || true" 2>/dev/null || true)
+  p0=$(ssh -n -o ConnectTimeout=3 "$NODE0_SSH" "pgrep -x 'tensorfold-nati' 2>/dev/null || true" 2>/dev/null || true)
   if [ -n "$p1" ] || [ -n "$p0" ]; then
     return 0
   fi
@@ -373,68 +374,53 @@ PY
 }
 
 cmd_start() {
-  local arg1="${1:-unbound}"
-  local arg2="${2:-}"
-  local variant=""
-  local profile=""
+  local variant="stock"
+  local profile="524k"
   local conf=""
   local base_conf=""
   local model_id=""
   local desc=""
   local pi_ctx=524288
+  local arg
 
-  # 단축 인자 지원: start 524k | start 1m | start wide -> 기본 unbound
-  case "$arg1" in
-    524k|default|std)
-      variant="unbound"; profile="524k" ;;
-    1m|1M|full|max)
-      variant="unbound"; profile="1m" ;;
-    wide|4s|4session|multi)
-      variant="unbound"; profile="wide" ;;
-    unbound|u|1)
-      variant="unbound"; profile="${arg2:-524k}" ;;
-    stock|s|orig|2)
-      variant="stock"; profile="${arg2:-524k}" ;;
-    unbound-16k|16k|fast|3)
-      variant="unbound-16k"; profile="16k" ;;
-    *)
-      err "알 수 없는 모드: $arg1 (사용 가능: [unbound|stock] [524k|1m|wide] 또는 unbound-16k)"
-      exit 2
-      ;;
-  esac
-
-  # 프로필 별칭 정규화
-  if [ "$variant" != "unbound-16k" ]; then
-    case "$profile" in
-      524k|default|std|current) profile="524k" ;;
-      1m|1M|full|max)           profile="1m" ;;
-      wide|4s|4session|multi)   profile="wide" ;;
+  # 유연한 인자 파싱: 프로필(524k|1m|wide|16k)과 옵션(--unbound|--stock|unbound|stock) 순서 무관
+  for arg in "$@"; do
+    case "$arg" in
+      --unbound|unbound|u)          variant="unbound" ;;
+      --stock|stock|s|orig)         variant="stock" ;;
+      524k|default|std|current)     profile="524k" ;;
+      1m|1M|full|max)               profile="1m" ;;
+      wide|4s|4session|multi)       profile="wide" ;;
+      16k|fast)                     profile="16k" ;;
+      unbound-16k)                  variant="unbound"; profile="16k" ;;
+      stock-16k)                    variant="stock"; profile="16k" ;;
+      "") ;;
       *)
-        err "알 수 없는 프로필: $profile (사용 가능: 524k | 1m | wide)"
-        exit 2
+        err "알 수 없는 옵션/프로필: $arg (사용 가능: [524k|1m|wide|16k] [--unbound|--stock])"
+        return 2
         ;;
     esac
+  done
+
+  local v_label suffix
+  if [ "$variant" = "unbound" ]; then
+    base_conf="$CONF_UNBOUND"
+    model_id="dsv41-fitq-unbound"
+    v_label="비검열 Unbound v2"
+    suffix="-unbound"
+  else
+    base_conf="$CONF_STOCK"
+    model_id="dsv41-fitq"
+    v_label="원본 Stock"
+    suffix=""
   fi
 
-  if [ "$variant" = "unbound-16k" ]; then
-    conf="$CONF_UNBOUND_16K"
-    model_id="dsv41-fitq-unbound"
-    desc="빠른 테스트 모드 (Unbound v2, 16K 텍스트 전용)"
+  if [ "$profile" = "16k" ]; then
+    conf=$([ "$variant" = "unbound" ] && echo "$CONF_UNBOUND_16K" || echo "$CONF_STOCK_16K")
+    desc="${v_label} · 16K 빠른 테스트 (텍스트 전용)"
     pi_ctx=16384
   else
-    local v_label suffix
-    if [ "$variant" = "unbound" ]; then
-      base_conf="$CONF_UNBOUND"
-      model_id="dsv41-fitq-unbound"
-      v_label="비검열 Unbound v2"
-      suffix="-unbound"
-    else
-      base_conf="$CONF_STOCK"
-      model_id="dsv41-fitq"
-      v_label="원본 Stock"
-      suffix=""
-    fi
-    [ -f "$base_conf" ] || { err "기본 설정 파일이 없습니다: $base_conf"; exit 1; }
+    [ -f "$base_conf" ] || { err "기본 설정 파일이 없습니다: $base_conf"; return 1; }
     case "$profile" in
       524k)
         conf="$base_conf"
@@ -456,17 +442,17 @@ cmd_start() {
     esac
   fi
 
-  [ -f "$conf" ] || { err "설정 파일이 없습니다: $conf"; exit 1; }
-  [ -x "$FIRST_LIGHT" ] || { err "first_light.sh가 없습니다: $FIRST_LIGHT"; exit 1; }
+  [ -f "$conf" ] || { err "설정 파일이 없습니다: $conf"; return 1; }
+  [ -x "$FIRST_LIGHT" ] || { err "first_light.sh가 없습니다: $FIRST_LIGHT"; return 1; }
 
   info "시작 모드: ${desc}"
-  wait_node0
+  wait_node0 || return 1
 
   if check_running; then
     warn "이미 클러스터가 실행 중입니다!"
     cmd_status
-    echo "모드를 바꾸려면 먼저 '~/ai/scripts/llm.sh stop' 을 실행하세요."
-    exit 1
+    echo "모드를 바꾸려면 먼저 '~/llm.sh stop' 을 실행하세요."
+    return 1
   fi
 
   # 1. USB4 링크 확인 (RDMA / TCP 자동 감지 및 설정 정합)
@@ -611,8 +597,29 @@ if usage: print("  토큰:", usage)
   ok "실시간 HTTPS 스트리밍 테스트 통과!"
 }
 
-interactive_menu() {
-  local loc_ok40=0
+menu_status_summary() {
+  local run_str="중지됨 (유휴)"
+  if check_running; then
+    if [ -f "$ACTIVE_FILE" ] && [ -f "$(cat "$ACTIVE_FILE")" ]; then
+      local ac mname ctx pool var_tag prof_tag
+      ac=$(cat "$ACTIVE_FILE")
+      mname=$(awk -F= '/^SERVE_NAME=/{print $2}' "$ac")
+      ctx=$(awk -F= '/^CONTEXT=/{print $2}' "$ac")
+      pool=$(awk -F= '/^POOL=/{print $2}' "$ac")
+      var_tag=$(echo "$ac" | grep -q "unbound" && echo "비검열 Unbound" || echo "원본 Stock")
+      if [ "${ctx:-0}" -ge 1000000 ]; then prof_tag="1M"
+      elif [ "${pool:-0}" -ge 2000000 ]; then prof_tag="wide(4세션)"
+      elif [ "${ctx:-0}" -le 32768 ]; then prof_tag="16K"
+      else prof_tag="524K"
+      fi
+      run_str="${c_green}실행 중${c_reset} [${var_tag} · ${prof_tag} · ${mname:-?}]"
+    else
+      run_str="${c_green}실행 중${c_reset}"
+    fi
+  fi
+
+  local tr_mode loc_ok40=0 iommu_str
+  tr_mode=$(detect_transport)
   for d in /sys/bus/thunderbolt/devices/*-*; do
     [ -f "$d/rx_speed" ] || continue
     if [ "$(cat "$d/rx_speed" 2>/dev/null)" = "20.0 Gb/s" ] && [ "$(cat "$d/rx_lanes" 2>/dev/null)" = "2" ] && \
@@ -620,53 +627,86 @@ interactive_menu() {
       loc_ok40=$((loc_ok40 + 1))
     fi
   done
+  iommu_str=$(grep -qw 'amd_iommu=off' /proc/cmdline && echo "amd_iommu=off" || echo "iommu=on")
+
+  echo -e "  현재 상태 : ${run_str}"
+  echo -e "  USB4 링크 : ${tr_mode^^} | 40G 링크 ${loc_ok40}/2 | ${iommu_str}"
   if [ "$loc_ok40" -lt 2 ]; then
-    warn "USB4 링크가 정상 40G + 40G (80 Gbps) 상태가 아닙니다! (현재 40G 링크 ${loc_ok40}개 — 케이블 불량/접촉 이슈 또는 HW 점검 필요)"
+    warn "USB4 링크가 정상 40G + 40G (80 Gbps) 상태가 아닙니다! (케이블 불량/접촉 이슈 또는 HW 점검 필요)"
   fi
+}
+
+menu_start_profile() {
+  local prof=$1
   echo ""
-  echo "============================================================"
-  echo "  StrixFold DeepSeek-V4.1-Flash-1214 제어 메뉴"
-  echo "============================================================"
-  echo "  1) 시작 - 비검열 524K 기본  (524K / 1M 풀 / 이미지 128장·64K) [기본]"
-  echo "  2) 시작 - 비검열 1M 풀스펙  (1M   / 2M 풀 / 이미지 128장·64K)"
-  echo "  3) 시작 - 비검열 넓게(4세션) (524K / 2M 풀 / 이미지 128장·64K / 캐시 1G)"
-  echo "  4) 시작 - 원본 Stock        (프로필 선택: 524k / 1m / wide)"
-  echo "  5) 시작 - 빠른 테스트       (Unbound v2, 16K 텍스트 전용)"
-  echo "  6) 상태 확인 (USB4 · 메모리 · GPU · HTTPS)"
-  echo "  7) 안전 종료"
-  echo "  8) HTTPS + API Key 실시간 연결 테스트"
-  echo "  9) 접속 정보 & pi agent 설정 보기"
-  echo "  0) 나가기"
-  echo "============================================================"
-  read -r -p "번호 선택 [1]: " choice
-  choice="${choice:-1}"
-  case "$choice" in
-    1) cmd_start unbound 524k ;;
-    2) cmd_start unbound 1m ;;
-    3) cmd_start unbound wide ;;
-    4)
-      read -r -p "Stock 프로필 선택 (524k / 1m / wide) [524k]: " sprof
-      cmd_start stock "${sprof:-524k}"
-      ;;
-    5) cmd_start unbound-16k ;;
-    6) cmd_status ;;
-    7) cmd_stop ;;
-    8) cmd_test ;;
-    9) cmd_info ;;
-    0) exit 0 ;;
-    *) err "잘못된 입력: $choice"; exit 1 ;;
+  echo "  모델 가중치 옵션 선택 (${prof}):"
+  echo "    1) 원본 Stock      (dsv41-fitq)          [기본]"
+  echo "    2) 비검열 Unbound  (dsv41-fitq-unbound)"
+  echo "    0) 취소 (메뉴로 돌아가기)"
+  local vchoice variant
+  read -r -p "  옵션 선택 [1-2, 기본 1]: " vchoice || return 0
+  vchoice="${vchoice:-1}"
+  case "$vchoice" in
+    1|s|stock)   variant="stock" ;;
+    2|u|unbound) variant="unbound" ;;
+    0|q|c)       return 0 ;;
+    *) warn "잘못된 선택입니다: $vchoice"; return 0 ;;
   esac
+
+  if check_running; then
+    local yn
+    read -r -p "  이미 실행 중입니다. 기존 서버를 중지하고 새 설정(${variant}/${prof})으로 전환할까요? [y/N]: " yn || return 0
+    case "$yn" in
+      y|Y|yes|YES) cmd_stop || return 0 ;;
+      *) info "전환을 취소했습니다."; return 0 ;;
+    esac
+  fi
+
+  cmd_start "$prof" "--${variant}" || true
+}
+
+interactive_menu() {
+  while true; do
+    echo ""
+    echo "============================================================"
+    echo "  StrixFold DeepSeek-V4.1-Flash-1214 제어판"
+    menu_status_summary
+    echo "============================================================"
+    echo "  1) 시작 - 524K 기본      (524K / 1M 풀 / 이미지 128장·64K)"
+    echo "  2) 시작 - 1M 풀스펙      (1M   / 2M 풀 / 이미지 128장·64K)"
+    echo "  3) 시작 - 넓게(4세션)    (524K / 2M 풀 / 이미지 128장·64K / 캐시 1G)"
+    echo "  4) 시작 - 16K 빠른테스트 (텍스트 전용)"
+    echo "  5) 서버 상태 상세 확인   (USB4 · 메모리 · GPU · HTTPS) (status)"
+    echo "  6) HTTPS + API Key 테스트                             (test)"
+    echo "  7) 접속 정보 & pi agent 설정 보기                     (info)"
+    echo "  8) 안전 종료                                          (stop)"
+    echo "  0) 나가기"
+    echo "============================================================"
+    read -r -p "번호를 선택하세요 [0-8]: " choice || exit 0
+    case "${choice:-}" in
+      1) menu_start_profile 524k ;;
+      2) menu_start_profile 1m ;;
+      3) menu_start_profile wide ;;
+      4) menu_start_profile 16k ;;
+      5) cmd_status || true ;;
+      6) cmd_test || true ;;
+      7) cmd_info || true ;;
+      8) cmd_stop || true ;;
+      0) exit 0 ;;
+      *) warn "0~8 중에서 선택해 주세요." ;;
+    esac
+  done
 }
 
 case "${1:-menu}" in
-  menu)   interactive_menu ;;
-  start)  cmd_start "${2:-unbound}" "${3:-}" ;;
-  stop)   cmd_stop ;;
-  status) cmd_status ;;
-  test)   cmd_test ;;
-  info)   cmd_info ;;
+  menu|"") interactive_menu ;;
+  start)   shift; cmd_start "$@" ;;
+  stop)    cmd_stop ;;
+  status)  cmd_status ;;
+  test)    cmd_test ;;
+  info)    cmd_info ;;
   *)
-    echo "사용법: $0 [start [unbound|stock] [524k|1m|wide] | start [524k|1m|wide|unbound-16k] | stop | status | test | info]"
+    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] | stop | status | test | info]"
     exit 2
     ;;
 esac
