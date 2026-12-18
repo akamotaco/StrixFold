@@ -97,7 +97,7 @@ Because DeepSeek-V4.1-Flash uses a compressed FP4 MLA KV cache (**`890 B/token`*
 
 ---
 
-## USB4 Link & Cable Troubleshooting
+## Troubleshooting
 
 ### "40 Gbps" Labeled Cables Dropping to 20 Gbps or Losing Frames Under Load
 
@@ -126,6 +126,17 @@ Even cables labeled **`USB4 40Gbps`** can have marginal high-frequency signal in
    - **RDMA (`thunderbolt_ibverbs`)**: Runs `ib_write_bw -b` (`4 MiB` / `1 MiB` / `256 KiB`) across both cables and confirms `/sys/class/infiniband/usb4_rdma*/ports/1/hw_counters/rx_lost_frames` stays **`0`** on every rail on both nodes (a healthy 2 × 40G pair sustains `~74 Gbps` unidirectional / `100+ Gbps` bidirectional with `0` lost frames).
 4. **Fix**: Replace the marginal cable with a short (0.3–0.8 m) USB-IF / Thunderbolt 4 certified passive 40 Gbps (or 80 Gbps) cable.
 
+### Cluster Stops When Closing the Last SSH / PuTTY Session (`systemd` Linger)
+
+- **Symptom**: After starting the cluster over SSH/PuTTY, closing one terminal while another remains open keeps the LLM running — but closing the **last** SSH/PuTTY session immediately stops the entire 2-node cluster (even if `screen` or `tmux` is used).
+- **Cause**: With `SPAWN_UNIT=1`, `rank 0` and `rank 1` run as per-user transient units (`tfp-rank0-*.service`, `tfp-rank1-*.service`) under `user@<uid>.service`. When `systemd-logind` has **`Linger=no`** on either node (`node0` or `node1`), closing the last interactive login session stops `user@<uid>.service`, which kills that rank and triggers peer-disconnect shutdown on the other node.
+- **Fix (permanent across reboots, run on BOTH `node0` and `node1`)**:
+  ```bash
+  sudo loginctl enable-linger "$USER"
+  loginctl show-user "$USER" -p Linger   # expect: Linger=yes
+  ```
+  Once `Linger=yes` is enabled on both nodes, `user@<uid>.service` stays active with zero SSH sessions — no `screen`/`tmux` wrapper needed.
+
 ---
 
 ## Documentation & Guides
@@ -149,7 +160,8 @@ Even cables labeled **`USB4 40Gbps`** can have marginal high-frequency signal in
 | [`make_unbound_override.hip`](tools/dsv41-hip/make_unbound_override.hip) | HIP GPU Sign-Damped Dual-Lagrange FITQ Q-bit re-encoder for `nokeepai/DeepSeek-V4.1-Flash-1214-Unbound` |
 | [`strixfold_https_proxy.py`](tools/dsv41-hip/strixfold_https_proxy.py) | Zero-dependency dual-port API-Key streaming reverse proxy (LAN HTTP `:8080` + TLS 1.3 HTTPS `:8443` → `127.0.0.1:18080`) |
 | [`relay/`](relay/README.md) | Zero-dependency standalone HTTPS relay, OpenAI/Anthropic gateway & mobile-first PWA family chat UI (Windows/IIS intranet direct mode + external VPS outbound WSS tunnel mode) |
-| [`llm.sh`](tools/dsv41-hip/llm.sh) | Reboot-safe interactive 2-node cluster launcher (`start [unbound\|stock] [524k\|1m\|wide]`, auto-detects TCP vs RDMA & auto-pairs `usb4_rdma*`, OOM/USB4/H2H checks) |
+| [`llm.sh`](tools/dsv41-hip/llm.sh) | Reboot-safe interactive 2-node cluster launcher (`start [524k\|1m\|wide] [--unbound\|--stock]`, auto-detects TCP vs RDMA & auto-pairs `usb4_rdma*`, OOM/USB4/H2H/Linger checks) |
+| [`set_node0_ip.sh`](tools/dsv41-hip/set_node0_ip.sh) | Interactive/CLI switcher for `node0` IP (`wired` `10.42.0.1` standalone ↔ LAN IP): updates `~/.ssh/config`, `llm.sh`, `pi-agent/models.json`, and re-signs `server.crt` SAN without restarting the LLM |
 | [`usb4_cable_test.sh`](tools/dsv41-hip/usb4_cable_test.sh) | Dual-node USB4 40 Gbps cable validator (auto-detects RDMA/TCP, verifies `20.0 Gb/s × 2` before & after bidirectional load and `0` per-rail frame/packet loss) |
 | [`tools/usb4-rdma/`](tools/usb4-rdma/README.md) | Optional Option 2 toolkit (`usb4_rdma_ctl.sh`, `0001`/`0003`/`0005` Linux 7.0 `tb_ring_throttling()` backport patches, `iommu-off`/`iommu-on` toggle, `rollback` to TCP) |
 | [`pi_models.template.json`](tools/dsv41-hip/pi_models.template.json) | Ready-to-use `pi agent` provider configuration (`64K` output, `524K` context, Vision + Reasoning) |

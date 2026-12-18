@@ -657,6 +657,9 @@ menu_status_summary() {
   if [ "$loc_ok40" -lt 2 ]; then
     warn "USB4 링크가 정상 40G + 40G (80 Gbps) 상태가 아닙니다! (케이블 불량/접촉 이슈 또는 HW 점검 필요)"
   fi
+  if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || true)" = "no" ]; then
+    warn "node1 systemd Linger=no 상태입니다 — 모든 SSH/PuTTY 종료 시 서버가 꺼질 수 있습니다: sudo loginctl enable-linger $USER"
+  fi
 }
 
 menu_start_profile() {
