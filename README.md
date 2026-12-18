@@ -48,6 +48,11 @@ Choose whichever physical setup fits your desk and maintenance preference — bo
 | **Option 1: Dual USB4 TCP (Default, Cleanest)** | **2 × USB4 40 Gbps cables only** | Stock Ubuntu `thunderbolt_net` + SMU H2H (`0` extra DKMS modules) | Dual-cable `tcp_proxy` + `tcp_host` (`115.8 tok/s` `par4`, `83.4 tok/s` `code`) | Clean minimal wiring, zero custom RDMA kernel maintenance, plug-and-play after OS kernel upgrades |
 | **Option 2: USB4-over-RDMA + Direct Ethernet (Lowest Latency)** | **2 × USB4 40 Gbps cables + 1 × direct Ethernet cable** (e.g. 10GbE `enp198s0` control plane, `0.15 ms` RTT) | [`gufo-org/donnerkeule`](https://github.com/gufo-org/donnerkeule) (`thunderbolt_ibverbs` + Linux 7.0 `tb_ring_throttling()` backport) | **`74.5 Gbps` unidir / `102.9 Gbps` bidir**, `7.7 µs` 64B / `33 µs` 120K / `63 µs` 320K (`118.9 tok/s` `par4`, `84.7 tok/s` `code`, `-35~50 ms` TTFT) | Lowest TTFT, fastest multi-stream & 2K+ prefill (`1,789 tok/s`, `0` host fallback), enthusiasts running `40G + 40G` certified cables |
 
+> **Verified Physical Topology (`2 × Beelink GTR9 Pro`)**:
+> - Rear USB4 port mapping on both units: **Left port = `0-2` (`domain 0`, `usb4_rdma0/1`)**, **Right port = `1-2` (`domain 1`, `usb4_rdma5/6`)**.
+> - Tested 80 Gbps (`40G + 40G`) wiring: **Cable A (`node0 Left` ↔ `node1 Right`)**, **Cable B (`node0 Right` ↔ `node1 Left`)** *(plus optional direct 10GbE Ethernet on `enp198s0` for Option 2)*.
+> - Both crossed (`L↔R / R↔L`) and straight (`L↔L / R↔R`) wiring work identically at full 80 Gbps; for Option 2 (`TRANSPORT=rdma`), pair `RDMA_DEV0` and `RDMA_DEV1` on the same physical cable (check `/sys/class/infiniband/usb4_rdma*/node_desc` — e.g. `RDMA_DEV0=usb4_rdma0`, `RDMA_DEV1=usb4_rdma5` when crossed, or `usb4_rdma0` / `usb4_rdma0` when straight) and `donnerkeule` automatically stripes across all 4 rails.
+
 ---
 
 ## Recommended Launch Profiles (2 × 128 GB Strix Halo)
