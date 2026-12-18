@@ -161,3 +161,133 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_gate_logits_d5120(tf
 extern "C" __global__ __launch_bounds__(128) void tf_ds_aux_gate_logits_n32_d5120(tf_ds_aux_gate_args a) {
     gate_logits<32, 32, 2, 2>(a);
 }
+
+namespace {
+__device__ inline float sqrt_softplus(float lg) {
+    if (lg < -16.0f) return expf(0.5f * lg);
+    const float sp = (lg > 20.0f) ? lg : log1pf(expf(lg));
+    return sqrtf(sp);
+}
+}  // namespace
+
+/* Phase 7B: 8-wave MoE router (ne <= 512, topk <= 16, slots <= 32), replacing Triton _route_parts (kc > 0) and _route
+ * (kc == 0). Sums chunk partials S[r, t, e] in exact t = 0..kc-1 order (bit-identical to _route_parts) with 4-in-flight
+ * loads and double-buffered wave argmax (2 barriers/topk step, 24 VGPR, 0 scratch). Grid (rows, 1, 1), block 256. */
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_route_parts_512(tf_ds_aux_route_args a) {
+    const int r = blockIdx.x;
+    if (r >= a.rows) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int ne = a.ne;
+    const int kc = a.kc;
+    const int topk = a.topk;
+    const int slots = a.slots;
+
+    const TF_GLOBAL float* s_g = gp<const float>(a.src);
+    const TF_GLOBAL float* b_g = gp<const float>(a.bias);
+
+    const bool ok0 = (tid < ne);
+    const bool ok1 = (tid + 256 < ne);
+    const float b0 = ok0 ? b_g[tid] : 0.0f;
+    const float b1 = ok1 ? b_g[tid + 256] : 0.0f;
+
+    float lg0 = 0.0f, lg1 = 0.0f;
+    if (kc > 0) {
+        const TF_GLOBAL float* base0 = s_g + (int64_t)r * kc * ne + tid;
+        const TF_GLOBAL float* base1 = base0 + 256;
+        int t = 0;
+        for (; t + 3 < kc; t += 4) {
+            const float a0 = ok0 ? base0[(int64_t)(t + 0) * ne] : 0.0f;
+            const float a1 = ok0 ? base0[(int64_t)(t + 1) * ne] : 0.0f;
+            const float a2 = ok0 ? base0[(int64_t)(t + 2) * ne] : 0.0f;
+            const float a3 = ok0 ? base0[(int64_t)(t + 3) * ne] : 0.0f;
+            const float c0 = ok1 ? base1[(int64_t)(t + 0) * ne] : 0.0f;
+            const float c1 = ok1 ? base1[(int64_t)(t + 1) * ne] : 0.0f;
+            const float c2 = ok1 ? base1[(int64_t)(t + 2) * ne] : 0.0f;
+            const float c3 = ok1 ? base1[(int64_t)(t + 3) * ne] : 0.0f;
+            lg0 = (((lg0 + a0) + a1) + a2) + a3;
+            lg1 = (((lg1 + c0) + c1) + c2) + c3;
+        }
+        for (; t < kc; ++t) {
+            if (ok0) lg0 += base0[(int64_t)t * ne];
+            if (ok1) lg1 += base1[(int64_t)t * ne];
+        }
+    } else {
+        if (ok0) lg0 = s_g[(int64_t)r * ne + tid];
+        if (ok1) lg1 = s_g[(int64_t)r * ne + tid + 256];
+    }
+
+    const float sc0 = ok0 ? sqrt_softplus(lg0) : 0.0f;
+    const float sc1 = ok1 ? sqrt_softplus(lg1) : 0.0f;
+    float sel0 = ok0 ? (sc0 + b0) : -__builtin_inff();
+    float sel1 = ok1 ? (sc1 + b1) : -__builtin_inff();
+
+    __shared__ float s_wv[2][8];
+    __shared__ int32_t s_we[2][8];
+    __shared__ float s_wsc[2][8];
+    __shared__ int32_t s_pick[16];
+    __shared__ float s_wts[16];
+
+    for (int k = 0; k < topk; ++k) {
+        const int buf = k & 1;
+        float bv = sel0;
+        int be = tid;
+        float bsc = sc0;
+        if (sel1 > bv) {
+            bv = sel1;
+            be = tid + 256;
+            bsc = sc1;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(bv, off, 32);
+            const int oe = __shfl_xor(be, off, 32);
+            const float osc = __shfl_xor(bsc, off, 32);
+            if (ov > bv || (ov == bv && oe < be)) {
+                bv = ov;
+                be = oe;
+                bsc = osc;
+            }
+        }
+        if (lane == 0) {
+            s_wv[buf][wave] = bv;
+            s_we[buf][wave] = be;
+            s_wsc[buf][wave] = bsc;
+        }
+        lds_sync();
+        if (wave == 0) {
+            float gv = (lane < 8) ? s_wv[buf][lane] : -__builtin_inff();
+            int ge = (lane < 8) ? s_we[buf][lane] : ne;
+            float gsc = (lane < 8) ? s_wsc[buf][lane] : 0.0f;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float ov = __shfl_xor(gv, off, 32);
+                const int oe = __shfl_xor(ge, off, 32);
+                const float osc = __shfl_xor(gsc, off, 32);
+                if (ov > gv || (ov == gv && oe < ge)) {
+                    gv = ov;
+                    ge = oe;
+                    gsc = osc;
+                }
+            }
+            if (lane == 0) {
+                s_pick[k] = ge;
+                s_wts[k] = gsc;
+            }
+        }
+        lds_sync();
+        const int win_e = s_pick[k];
+        if (win_e == tid) sel0 = -__builtin_inff();
+        else if (win_e == tid + 256) sel1 = -__builtin_inff();
+    }
+
+    if (tid < slots) {
+        float tot = 0.0f;
+        for (int k = 0; k < topk; ++k) tot += s_wts[k];
+        TF_GLOBAL int32_t* pk_r = gp<int32_t>(a.pick) + (int64_t)r * slots;
+        TF_GLOBAL float* wt_r = gp<float>(a.wts) + (int64_t)r * slots;
+        pk_r[tid] = (tid < topk) ? s_pick[tid] : a.shared_id;
+        wt_r[tid] = (tid < topk) ? (s_wts[tid] / (tot + 1e-20f) * a.scale) : 1.0f;
+    }
+}

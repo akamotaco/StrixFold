@@ -166,6 +166,13 @@ pub fn rowmmGate(t: Tri, x: u64, xs: usize, w: u64, out: u64, rows: usize, k: us
 
 /// route: picks [R, SLOTS] i32 and weights [R, SLOTS] fp32 (shared expert last) from logits [R, NE] (kc 0) or chunk sums [R, kc, NE].
 pub fn route(t: Tri, logits: u64, kc: usize, bias: u64, topk: usize, scale: f32, shared_id: usize, pick: u64, wts: u64, rows: usize, ne: usize, slots: usize) !void {
+    if (t.aux) |ax| if (ax.route) |f| if (ne <= tri_aux.route_max_ne and topk <= tri_aux.route_max_topk and slots <= tri_aux.route_max_slots) {
+        return t.runHipBlock("aux.route", f, .{ u(rows), 1, 1 }, tri_aux.route_block, tri_aux.RouteArgs{
+            .src = logits, .bias = bias, .pick = pick, .wts = wts, .scale = scale,
+            .shared_id = @intCast(shared_id), .ne = @intCast(ne), .topk = @intCast(topk),
+            .slots = @intCast(slots), .kc = @intCast(kc), .rows = @intCast(rows),
+        });
+    };
     if (kc > 0) return t.run("_route_parts", .{ u(rows), 1, 1 }, &.{
         p("S", "*fp32", logits), p("BIAS", "*fp32", bias), p("PICK", "*i32", pick), p("WTS", "*fp32", wts), aot.float("scale", scale), aot.int("shared_id", @intCast(shared_id)),
     }, &.{ ci("NE", ne), ci("NB", tri.pow2(ne)), ci("TOPK", topk), ci("SLOTS", slots), ci("SP", tri.pow2(slots)), ci("KC", kc), t.pdlConst() });
@@ -357,4 +364,24 @@ test "route (logits) launches _route as recorded" {
 
 test "route (rowmm_gate's chunk sums) launches _route_parts as recorded" {
     try tri.conform("_route_parts", callRoute);
+}
+
+test "aux.route takes _route_parts and _route for ne <= 512; Triton keeps wider shapes" {
+    var log: tri.Log = .{ .gpa = std.testing.allocator };
+    defer log.deinit();
+    const f: gpu.Function = undefined;
+    const aux: tri_aux.Aux = .{ .route = f };
+    const t: Tri = .{ .log = &log, .aux = &aux };
+    try route(t, 0x1000, 20, 0x2000, 6, 1.5, 384, 0x3000, 0x4000, 6, 384, 7);
+    try route(t, 0x1000, 0, 0x2000, 3, 1.0, 128, 0x3000, 0x4000, 1024, 128, 4);
+    try route(t, 0x1000, 20, 0x2000, 6, 1.5, 768, 0x3000, 0x4000, 4, 768, 7);
+    const it = log.items.items;
+    try std.testing.expectEqualStrings("aux.route", it[0].name);
+    try std.testing.expectEqual([3]u32{ 6, 1, 1 }, it[0].grid);
+    try std.testing.expectEqual(@as(u32, tri_aux.route_block), it[0].block);
+    try std.testing.expectEqual(@as(i32, 20), log.hipArgs(tri_aux.RouteArgs, 0).kc);
+    try std.testing.expectEqualStrings("aux.route", it[1].name);
+    try std.testing.expectEqual([3]u32{ 1024, 1, 1 }, it[1].grid);
+    try std.testing.expectEqual(@as(i32, 0), log.hipArgs(tri_aux.RouteArgs, 1).kc);
+    try std.testing.expectEqualStrings("_route_parts", it[2].name);
 }

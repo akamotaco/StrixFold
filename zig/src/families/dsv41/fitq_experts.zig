@@ -247,7 +247,7 @@ pub fn decodeFp8(
         .inter = ex.inter,
         .ldx = @intCast(ldx),
         .ldo = @intCast(ldo),
-        .max_group = 4,
+        .max_group = 16,
         .unit_gu = 0.0,
         .unit_down = 0.0,
         .c_shift = 0.0,
@@ -255,7 +255,7 @@ pub fn decodeFp8(
     };
     const slots: u32 = @intCast(rows * top_k);
     try launchOne(fk.decode_route, s, 1, 1, 512, args);
-    try launchOne(gu_fn, s, (ex.inter + 7) / 8, slots, 256, args);
-    try launchOne(dn_fn, s, (ex.d + 7) / 8, slots, 256, args);
+    try launchOne(gu_fn, s, (ex.inter + 15) / 16, slots, 256, args);
+    try launchOne(dn_fn, s, (ex.d + 15) / 16, slots, 128, args);
     try launchOne(fk.combine, s, ((ex.d / 4) + 255) / 256, @intCast(rows), 256, args);
 }

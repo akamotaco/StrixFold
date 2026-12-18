@@ -215,3 +215,226 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_hc_mix_pf_d5120(tf_d
         }
     }
 }
+
+namespace {
+__device__ inline float wave_sum32(float v) {
+    v += __shfl_xor(v, 16, 32);
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    return v;
+}
+__device__ inline float bf16_round_f32(float f) { return __uint_as_float(bf16_rne(f) << 16); }
+}  // namespace
+
+/* Phase 7B: low-VGPR decode mHC mix (rows <= 16, d == 5120, nb == 40, world <= 2), replacing Triton _hc_mix_part.
+ * Grid (40, 1, 1), block 384 (12 waves, 2 outputs m/wave): reads X/G/FN once for all rows and all 24 mixes (51 VGPR,
+ * 16 KiB LDS, 0 scratch). Posted streams xo are bit-identical to _hc_mix_part. */
+extern "C" __global__ __launch_bounds__(384) void tf_ds_aux_hc_mix_dec_d5120(tf_ds_aux_hc_mix_args a) {
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int b = blockIdx.x;
+    const int s = b / NC;
+    const int col0 = (b % NC) * KB;
+    const int rows = a.rows;
+    const bool posted = (a.flags & 1) != 0;
+
+    __shared__ __attribute__((aligned(16))) uint16_t xs[16][KB];
+
+    const int total_q = rows * NQ;
+    for (int idx = tid; idx < total_q; idx += 384) {
+        const int r = idx / NQ;
+        const int q = idx % NQ;
+        const int col = col0 + q * 4;
+        tf_u32x2 packed;
+        if (posted) {
+            const float c0 = gp<const float>(a.comb)[(int64_t)r * 16 + 0 * 4 + s];
+            const float c1 = gp<const float>(a.comb)[(int64_t)r * 16 + 1 * 4 + s];
+            const float c2 = gp<const float>(a.comb)[(int64_t)r * 16 + 2 * 4 + s];
+            const float c3 = gp<const float>(a.comb)[(int64_t)r * 16 + 3 * 4 + s];
+            const float ps = gp<const float>(a.post)[(int64_t)r * 4 + s];
+            const TF_GLOBAL float* gr = gp<const float>(a.g) + (int64_t)r * D + col;
+            tf_f32x4 ya = *reinterpret_cast<const TF_GLOBAL tf_f32x4*>(gr);
+            if (a.world > 1) {
+                const tf_f32x4 gb = *reinterpret_cast<const TF_GLOBAL tf_f32x4*>(gr + a.rs);
+                ya.x += gb.x;
+                ya.y += gb.y;
+                ya.z += gb.z;
+                ya.w += gb.w;
+            }
+            const TF_GLOBAL uint16_t* xr = gp<const uint16_t>(a.x) + (int64_t)r * WIDE + col;
+            const tf_u32x2 x0p = *reinterpret_cast<const TF_GLOBAL tf_u32x2*>(xr + 0 * D);
+            const tf_u32x2 x1p = *reinterpret_cast<const TF_GLOBAL tf_u32x2*>(xr + 1 * D);
+            const tf_u32x2 x2p = *reinterpret_cast<const TF_GLOBAL tf_u32x2*>(xr + 2 * D);
+            const tf_u32x2 x3p = *reinterpret_cast<const TF_GLOBAL tf_u32x2*>(xr + 3 * D);
+            auto mix1 = [&](float y_f, float v0, float v1, float v2, float v3) -> uint32_t {
+                return bf16_rne(fmaf(ps, bf16_round_f32(y_f), fmaf(c3, v3, fmaf(c2, v2, fmaf(c0, v0, c1 * v1)))));
+            };
+            const uint32_t o0 = mix1(ya.x, lo_f(x0p.x), lo_f(x1p.x), lo_f(x2p.x), lo_f(x3p.x));
+            const uint32_t o1 = mix1(ya.y, hi_f(x0p.x), hi_f(x1p.x), hi_f(x2p.x), hi_f(x3p.x));
+            const uint32_t o2 = mix1(ya.z, lo_f(x0p.y), lo_f(x1p.y), lo_f(x2p.y), lo_f(x3p.y));
+            const uint32_t o3 = mix1(ya.w, hi_f(x0p.y), hi_f(x1p.y), hi_f(x2p.y), hi_f(x3p.y));
+            packed = {o0 | (o1 << 16), o2 | (o3 << 16)};
+            *reinterpret_cast<TF_GLOBAL tf_u32x2*>(gp<uint16_t>(a.xo) + (int64_t)r * WIDE + s * D + col) = packed;
+        } else {
+            packed = *reinterpret_cast<const TF_GLOBAL tf_u32x2*>(gp<const uint16_t>(a.x) + (int64_t)r * WIDE + s * D + col);
+        }
+        *reinterpret_cast<tf_u32x2*>(&xs[r][q * 4]) = packed;
+    }
+    lds_sync();
+
+    for (int ml = 0; ml < 2; ++ml) {
+        const int m = wave + ml * 12;
+        const TF_GLOBAL tf_f32x4* fn_m = reinterpret_cast<const TF_GLOBAL tf_f32x4*>(gp<const float>(a.fn) + (int64_t)m * WIDE + b * KB);
+        const tf_f32x4 w0 = fn_m[0 * 32 + lane];
+        const tf_f32x4 w1 = fn_m[1 * 32 + lane];
+        const tf_f32x4 w2 = fn_m[2 * 32 + lane];
+        const tf_f32x4 w3 = fn_m[3 * 32 + lane];
+
+        for (int r = 0; r < rows; ++r) {
+            const tf_u32x2 x0 = *reinterpret_cast<const tf_u32x2*>(&xs[r][0 * 128 + lane * 4]);
+            const tf_u32x2 x1 = *reinterpret_cast<const tf_u32x2*>(&xs[r][1 * 128 + lane * 4]);
+            const tf_u32x2 x2 = *reinterpret_cast<const tf_u32x2*>(&xs[r][2 * 128 + lane * 4]);
+            const tf_u32x2 x3 = *reinterpret_cast<const tf_u32x2*>(&xs[r][3 * 128 + lane * 4]);
+            float acc = 0.0f;
+            acc = fmaf(lo_f(x0.x), w0.x, acc);
+            acc = fmaf(hi_f(x0.x), w0.y, acc);
+            acc = fmaf(lo_f(x0.y), w0.z, acc);
+            acc = fmaf(hi_f(x0.y), w0.w, acc);
+            acc = fmaf(lo_f(x1.x), w1.x, acc);
+            acc = fmaf(hi_f(x1.x), w1.y, acc);
+            acc = fmaf(lo_f(x1.y), w1.z, acc);
+            acc = fmaf(hi_f(x1.y), w1.w, acc);
+            acc = fmaf(lo_f(x2.x), w2.x, acc);
+            acc = fmaf(hi_f(x2.x), w2.y, acc);
+            acc = fmaf(lo_f(x2.y), w2.z, acc);
+            acc = fmaf(hi_f(x2.y), w2.w, acc);
+            acc = fmaf(lo_f(x3.x), w3.x, acc);
+            acc = fmaf(hi_f(x3.x), w3.y, acc);
+            acc = fmaf(lo_f(x3.y), w3.z, acc);
+            acc = fmaf(hi_f(x3.y), w3.w, acc);
+            const float tot_m = wave_sum32(acc);
+            if (lane == 0) gp<float>(a.part)[((int64_t)r * NB + b) * 32 + m] = tot_m;
+            if (m == 0) {
+                float ss = 0.0f;
+                auto add_sq = [&](tf_u32x2 xp) {
+                    const float a0 = lo_f(xp.x), a1 = hi_f(xp.x), a2 = lo_f(xp.y), a3 = hi_f(xp.y);
+                    ss = fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, fmaf(a3, a3, ss))));
+                };
+                add_sq(x0);
+                add_sq(x1);
+                add_sq(x2);
+                add_sq(x3);
+                const float tot_s = wave_sum32(ss);
+                if (lane == 0) gp<float>(a.part)[((int64_t)r * NB + b) * 32 + 24] = tot_s;
+            }
+        }
+    }
+}
+
+/* Phase 7B: single-pass non-temporal mHC finish for prefill (d == 5120, nb == 40), replacing Triton _hc_finish.
+ * Reads X[r, 4, 5120] ONCE (16 cols/thread in registers, 320 threads = 10 waves exact), cutting memory traffic nearly
+ * in half (37 VGPR, 148 B LDS, 0 scratch). Grid (rows, 1, 1), block 320. */
+extern "C" __global__ __launch_bounds__(320) void tf_ds_aux_hc_finish_d5120(tf_ds_aux_hc_finish_args a) {
+    const int r = blockIdx.x;
+    if (r >= a.rows) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    const TF_GLOBAL uint16_t* x = gp<const uint16_t>(a.x) + (int64_t)r * WIDE;
+    const TF_GLOBAL float* pre_in = gp<const float>(a.pre_in) + (int64_t)r * 4;
+    const TF_GLOBAL uint16_t* nw = gp<const uint16_t>(a.nw);
+    TF_GLOBAL uint16_t* out = gp<uint16_t>(a.out) + (int64_t)r * D;
+
+    __shared__ float s_wsum[10];
+    __shared__ float s_mix[25];
+
+    const float p0 = pre_in[0], p1 = pre_in[1], p2 = pre_in[2], p3 = pre_in[3];
+    float c[16];
+    float ss_c = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int col = k * 2560 + tid * 8;
+        const tf_u32x4 x0p = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 0 * D + col));
+        const tf_u32x4 x1p = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 1 * D + col));
+        const tf_u32x4 x2p = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 2 * D + col));
+        const tf_u32x4 x3p = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 3 * D + col));
+        const uint32_t a0[4] = {x0p.x, x0p.y, x0p.z, x0p.w};
+        const uint32_t a1[4] = {x1p.x, x1p.y, x1p.z, x1p.w};
+        const uint32_t a2[4] = {x2p.x, x2p.y, x2p.z, x2p.w};
+        const uint32_t a3[4] = {x3p.x, x3p.y, x3p.z, x3p.w};
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const float vl = bf16_round_f32(((p0 * lo_f(a0[u]) + p1 * lo_f(a1[u])) + p2 * lo_f(a2[u])) + p3 * lo_f(a3[u]));
+            const float vh = bf16_round_f32(((p0 * hi_f(a0[u]) + p1 * hi_f(a1[u])) + p2 * hi_f(a2[u])) + p3 * hi_f(a3[u]));
+            c[k * 8 + u * 2 + 0] = vl;
+            c[k * 8 + u * 2 + 1] = vh;
+            ss_c = fmaf(vl, vl, fmaf(vh, vh, ss_c));
+        }
+    }
+    const float w_ss = wave_sum32(ss_c);
+    if (lane == 0) s_wsum[wave] = w_ss;
+    if (tid < 25) {
+        const TF_GLOBAL float* part = gp<const float>(a.part) + (int64_t)r * NB * 32;
+        float acc = 0.0f;
+#pragma unroll 4
+        for (int b = 0; b < NB; ++b) acc += part[b * 32 + tid];
+        s_mix[tid] = acc;
+    }
+    lds_sync();
+
+    float total_ss = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 10; ++w) total_ss += s_wsum[w];
+    const float rinv = 1.0f / sqrtf(total_ss / static_cast<float>(D) + a.eps);
+
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int col = k * 2560 + tid * 8;
+        const tf_u32x4 wp = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(nw + col);
+        const uint32_t ww[4] = {wp.x, wp.y, wp.z, wp.w};
+        uint32_t ow[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint32_t ol = bf16_rne(lo_f(ww[u]) * (c[k * 8 + u * 2 + 0] * rinv));
+            const uint32_t oh = bf16_rne(hi_f(ww[u]) * (c[k * 8 + u * 2 + 1] * rinv));
+            ow[u] = ol | (oh << 16);
+        }
+        __builtin_nontemporal_store(tf_u32x4{ow[0], ow[1], ow[2], ow[3]},
+                                    reinterpret_cast<TF_GLOBAL tf_u32x4*>(out + col));
+    }
+
+    if (wave == 0) {
+        const TF_GLOBAL float* base = gp<const float>(a.base);
+        const TF_GLOBAL float* sc = gp<const float>(a.scale);
+        const float inv_norm = 1.0f / sqrtf(s_mix[24] / static_cast<float>(WIDE) + a.eps);
+        const float s0 = sc[0], s1 = sc[1], s2 = sc[2];
+        const float hc_eps = a.hc_eps;
+        if (lane < 4) {
+            gp<float>(a.pre_out)[(int64_t)r * 4 + lane] = 1.0f / (1.0f + expf(-(s_mix[lane] * inv_norm * s0 + base[lane]))) + hc_eps;
+            gp<float>(a.post)[(int64_t)r * 4 + lane] = 2.0f * (1.0f / (1.0f + expf(-(s_mix[4 + lane] * inv_norm * s1 + base[4 + lane]))));
+        }
+        float v = (lane < 16) ? (s_mix[8 + lane] * inv_norm * s2 + base[8 + lane]) : 0.0f;
+        float rmax = fmaxf(v, __shfl_xor(v, 1, 32));
+        rmax = fmaxf(rmax, __shfl_xor(rmax, 2, 32));
+        float ce = expf(v - rmax);
+        float rsum = ce + __shfl_xor(ce, 1, 32);
+        rsum += __shfl_xor(rsum, 2, 32);
+        float comb = ce / rsum + hc_eps;
+        float csum = comb + __shfl_xor(comb, 4, 32);
+        csum += __shfl_xor(csum, 8, 32);
+        comb = comb / (csum + hc_eps);
+        for (int it = 1; it < a.iters; ++it) {
+            float rs = comb + __shfl_xor(comb, 1, 32);
+            rs += __shfl_xor(rs, 2, 32);
+            comb = comb / (rs + hc_eps);
+            float cs = comb + __shfl_xor(comb, 4, 32);
+            cs += __shfl_xor(cs, 8, 32);
+            comb = comb / (cs + hc_eps);
+        }
+        if (lane < 16) gp<float>(a.comb)[(int64_t)r * 16 + lane] = comb;
+    }
+}

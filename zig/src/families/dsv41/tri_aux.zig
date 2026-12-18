@@ -50,6 +50,42 @@ pub const IndexArgs = extern struct { q: u64, k: u64, ks: u64, w: u64, vis: u64,
 /// tf_ds_aux_hc_mix_args. flags: 1 posted (xo written from x, the gathered g, post and comb).
 pub const HcMixArgs = extern struct { x: u64, xo: u64, g: u64, post: u64, comb: u64, @"fn": u64, part: u64, rs: i64, rows: i32, world: i32, flags: i32, pad0: i32 = 0 };
 
+/// tf_ds_aux_hc_finish_args: single-pass non-temporal mHC collapse + RMSNorm + Sinkhorn for prefill chunks.
+pub const HcFinishArgs = extern struct {
+    x: u64,
+    part: u64,
+    base: u64,
+    scale: u64,
+    pre_in: u64,
+    nw: u64,
+    out: u64,
+    pre_out: u64,
+    post: u64,
+    comb: u64,
+    eps: f32,
+    hc_eps: f32,
+    rows: i32,
+    iters: i32,
+    flags: i32 = 0,
+    pad0: i32 = 0,
+};
+
+/// tf_ds_aux_route_args: 8-wave MoE top-k router (kc > 0: chunk partials S[R, kc, ne]; kc == 0: logits L[R, ne]).
+pub const RouteArgs = extern struct {
+    src: u64,
+    bias: u64,
+    pick: u64,
+    wts: u64,
+    scale: f32,
+    shared_id: i32,
+    ne: i32,
+    topk: i32,
+    slots: i32,
+    kc: i32,
+    rows: i32,
+    pad0: i32 = 0,
+};
+
 /// tf_ds_aux_gate_args: out fp32 [rows, ne] = x bf16 [rows, 5120] . w fp16 [ne, 5120]^T. flags 0.
 pub const GateArgs = extern struct { x: u64, w: u64, out: u64, rows: i32, ne: i32, flags: i32 = 0, pad0: i32 = 0 };
 
@@ -81,6 +117,15 @@ pub const hc_nb = 40;
 /// aux.hc_mix_pf: rows a workgroup, and the column blocks of a row group.
 pub const hc_rows_wg = 32;
 pub const hc_cols = 10;
+/// aux.hc_mix_dec (decode mHC mix) and aux.hc_finish (single-pass prefill mHC finish).
+pub const hc_dec_max_rows = 16;
+pub const hc_dec_block = 384;
+pub const hc_finish_block = 320;
+/// aux.route (8-wave MoE router, ne <= 512, topk <= 16, slots <= 32).
+pub const route_max_ne = 512;
+pub const route_max_topk = 16;
+pub const route_max_slots = 32;
+pub const route_block = 256;
 /// aux.gate_logits: the row width both builds are compiled for; the router build's experts a workgroup (ne a multiple
 /// of it) and rows a workgroup; the indexer build's ne, rows a workgroup and block.
 pub const gate_d = 5120;
@@ -148,8 +193,11 @@ pub const Aux = struct {
     attn: ?gpu.Function = null,
     index: ?gpu.Function = null,
     hc_mix: ?gpu.Function = null,
+    hc_mix_dec: ?gpu.Function = null,
+    hc_finish: ?gpu.Function = null,
     gate: ?gpu.Function = null, // aux.gate_logits, ne a multiple of 64 (the router)
     gate32: ?gpu.Function = null, // aux.gate_logits, ne = 32 (the indexer's head weights)
+    route: ?gpu.Function = null, // aux.route, ne <= 512 (replacing _route_parts and _route)
     rope: ?gpu.Function = null,
     markov_race: ?gpu.Function = null, // the drafter's Markov step of a sampled pass (tri_markov.raceBest; no Triton form)
 };

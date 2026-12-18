@@ -22,17 +22,17 @@ cd ~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw && sha256sum -c model.fitq.s
 
 ## Verified Performance & Production Spec
 
-Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X each, dual USB4 `thunderbolt_net` + SMU H2H, ROCm 10.1 / HIP 7.16, Linux 7.0 with `kho=off`, Zig 0.17.0, commit `9a88907c7`):
+Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X each, dual USB4 `thunderbolt_net` + SMU H2H, ROCm 10.1 / HIP 7.16, Linux 7.0 with `kho=off`, Zig 0.17.0, Phase 7 `kit a5a0c45b6e56`, Unbound v2 production config):
 
 | Metric | Measured (FITQ 3.0 bpw + Native FP8/Q4 DSpark) | Notes |
 | --- | ---: | --- |
-| **Code Decode (`DRAFTS=1`, 400t)** | **79.06 tok/s** | `5.06 tok/round`, 100% row-invariant across `R=1..20` |
-| **Prose Decode (`DRAFTS=1`, 372t)** | **47.14 tok/s** | Identical speed in Stock and Unbound v2 modes |
-| **Korean Decode (`DRAFTS=1`, 200t)** | **46.63 tok/s** | `AR R=1`: **32.72 tok/s** |
-| **2-Stream Parallel (`2×200t`, sum / agg)** | **88.31 / 67.87 tok/s** | Coalesced `KSplit` FP8 + 1-pass `t4` + `WCols=4` head |
-| **4-Stream Parallel (`4×200t`, sum / agg)** | **110.41 / 84.48 tok/s** | `AR_N4` (`DRAFTS=0`): **69.57 / 62.47 tok/s** |
-| **Prompt Prefill (`2K` / real Zig `2.4K`)** | **1,703 / 1,319 tok/s** | `BM=128` 2×2 `t4` WMMA (`35.1 TOPS`) + `BK=64` FP8 + Engram accel |
-| **Context / KV Pool / Concurrency** | **524,288 / 1,048,576 pool / 4 streams** | `sf-disk` 64 GiB persistent prefix cache on both nodes |
+| **Code Decode (`DRAFTS=1`, 400t)** | **83.36 tok/s** | `5.33 tok/round`, 100% deterministic & row-invariant across `R=1..20` |
+| **Prose Decode (`DRAFTS=1`, 372t)** | **44.11–44.28 tok/s** | `+3.3~+3.7%` vs Phase 6 on same Unbound v2 config (`42.69 tok/s`) |
+| **Korean Decode (`DRAFTS=1`, 200t)** | **48.72 tok/s** | `AR R=1`: **33.60–33.75 tok/s** (`+3.2%`, `30.0 ms/rnd`) |
+| **2-Stream Parallel (`2×200t`, sum / agg)** | **94.19 / 65.04 tok/s** | Native HIP `aux.route` + `aux.hc_mix_dec` + Coalesced `KSplit` FP8 |
+| **4-Stream Parallel (`4×200t`, sum / agg)** | **115.82 / 86.54 tok/s** | `94.2 ms/rnd` (`-10.3 ms`), Hybrid Q4_0 drafter (`-18%`), `AR_N4`: **71.04 / 63.68 tok/s** |
+| **Prompt Prefill (`2K` / `2.4K` Zig / `20K` Zig)** | **1,747 / 1,335 / 1,761 tok/s** | Adaptive WideBK `t3` MoE + 4×4-wave FP8 WMMA + single-pass `aux.hc_finish` |
+| **Context / KV Pool / Concurrency** | **524,288 / 1,048,576 pool / 4 streams** | `sf-disk` 64 GiB persistent prefix cache on both nodes (`PREFILL_SPLIT=256`) |
 | **Multimodal Vision** | **Enabled (`MODALITIES=text_image`)** | Up to 4 simultaneous images (`MAX_IMAGE_TOKENS=4096`), HIP ViT tower on `node0` (`+1.25 GiB`) |
 | **Unbound v2 Weight Override** | **0.0% speed loss / +0 MiB VRAM** | `4.25 GiB`/node sidecar (`114` whole tensors + `1,856` sparse expert slices) |
 | **Per-node GPU Weight & RAM Footprint** | **`108.16 GiB` (`node1`) / `109.39 GiB` (`node0` w/ ViT)** | **`9.0–10.1 GiB`** non-CMA RAM free (`CmaFree = 0.00 GiB`, incl. `988 MiB` Engram accel) |
@@ -41,8 +41,9 @@ Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx11
 
 ## Key FITQ Architecture Features
 
-- **Pure `TP=2` FITQ `t3` Routed MoE** ([`fitq_moe.hip`](zig/kernels/hip/dsv41/fitq_moe.hip), [`fitq_experts.zig`](zig/src/families/dsv41/fitq_experts.zig)): All 384 experts split across intermediate dim (`inter_local=1152`) with `addrspace(1)` `DirectB64` decode (`MaxGroup=8`, `KSplit=4`, `waves_per_eu(16,16)` prefill, `0` spills), zero EP straggler imbalance.
-- **Coalesced `KSplit` LDS-WMMA FP8 Decode & `BK=64` Prefill** ([`fp8.hip`](zig/kernels/hip/dsv41/fp8.hip), [`dense.zig`](zig/src/families/dsv41/dense.zig)): 0-bit lossless E4M3fn + UE8M0 BF16 WMMA decode (`ks4`/`ks8`, 2-barrier `shared_swiglu`, 100% row-invariant across `R=1..20`, `2.0–2.7×` faster at `R=16`) and unified `BK=64` prefill GEMMs (`27.7–30.7 TFLOPS`), plus Q4_0 DSpark MTP drafter.
+- **Pure `TP=2` FITQ `t3` Routed MoE** ([`fitq_moe.hip`](zig/kernels/hip/dsv41/fitq_moe.hip), [`fitq_experts.zig`](zig/src/families/dsv41/fitq_experts.zig)): All 384 experts split across intermediate dim (`inter_local=1152`) with `addrspace(1)` `DirectB64` decode (`MaxGroup=8`, `KSplit=4`, `0` spills) and Adaptive WideBK (`BK=64/48/32/24/16`) 2× pipelined prefill with 1-barrier wave-fused register epilogue (`89/77 VGPR`, `0` spills), zero EP straggler imbalance.
+- **Coalesced `KSplit` LDS-WMMA FP8 Decode, 4×4/2×4-Wave Prefill & Hybrid Q4_0 Drafter** ([`fp8.hip`](zig/kernels/hip/dsv41/fp8.hip), [`dense.zig`](zig/src/families/dsv41/dense.zig)): 0-bit lossless E4M3fn + UE8M0 BF16 WMMA decode (`ks4`/`ks8`, 2-barrier `shared_swiglu`, 100% row-invariant across `R=1..20`), `addrspace(1)` 16B-vectorized `4×4`/`2×4`-wave `128_*`/`64_*` prefill GEMMs (`106/82 VGPR`, `+10–68%` microbench), and Hybrid `BN=16/MaxGroup=16` Q4_0 DSpark MTP drafter (zero-LDS scalar for `rr<=2` + coalesced `KSplit` LDS-WMMA for `rr=3..16`, `0` spills).
+- **Native HIP Routing & HyperConn** ([`aux_gate.hip`](zig/kernels/hip/dsv41/aux_gate.hip), [`aux_hc.hip`](zig/kernels/hip/dsv41/aux_hc.hip), [`tri_aux.zig`](zig/src/families/dsv41/tri_aux.zig)): `0-ULP` bit-exact `aux.route` (`22 VGPR, 0` spills, `4.3×` faster than Triton `_route_parts`), `aux.hc_mix_dec` (`51 VGPR`, `+46.6%` at `R=16` / 97% LPDDR5X peak), and single-pass non-temporal `aux.hc_finish` prefill (`37 VGPR`, `1.62×` faster than Triton `_hc_finish`), all toggleable via `TF_DS_AUX=triton`.
 - **Native FITQ `t4` Attention & `plain8` LM Head** ([`fitq_linear.hip`](zig/kernels/hip/dsv41/fitq_linear.hip), [`fitq_linear.zig`](zig/src/families/dsv41/fitq_linear.zig)): Rotated-space WHT + A8 execution with `s_load_b128` 1-pass `R=1..16` decode (`168–198 GB/s`), `BM=128`/`BM=64` cooperative-dequant `2×2` INT8-WMMA prefill (`33.1–35.1 TOPS`, 3-barrier fused epilogue), and LDS `WCols=4` pure-FP32 `plain8` LM head (`232 GB/s` at `R=1`, `186 GB/s` at `R=16`, `0` spills).
 - **Accelerated `int8row` Engram AIO** ([`engram_io.zig`](zig/src/families/dsv41/engram_io.zig), [`engram_cache.zig`](zig/src/families/dsv41/engram_cache.zig), [`engram.zig`](zig/src/families/dsv41/engram.zig)): Linux `io_submit` `O_DIRECT` with L1/L14 split submission, drafter-hidden NVMe APST keep-awake, rank-local `O_DIRECT` `ScalePin` (`732 MiB`/node, `-50%` cold IOPS), bounded 2-way LRU host-RAM `RowCache` (`256 MiB`/node, OOM-guarded), and generational in-batch deduplication (`-85% ~ -94%` total NVMe IOPS).
 - **Zero-Overhead `WEIGHT_OVERRIDE` Sidecar** ([`rank_cache.zig`](zig/src/families/dsv41/rank_cache.zig), [`weights.zig`](zig/src/families/dsv41/weights.zig)): Overwrites whole tensors and sparse expert slices directly on rank-cache upload with SHA-256 verification and `sf-disk` namespace isolation.

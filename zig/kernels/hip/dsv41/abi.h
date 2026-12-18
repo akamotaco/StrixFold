@@ -141,6 +141,52 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, world) == 68, "world");
 TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, flags) == 72, "flags");
 TF_DS_ASSERT(offsetof(tf_ds_aux_hc_mix_args, pad0) == 76, "pad0");
 
+/* Phase 7B: single-pass non-temporal mHC finish (aux_hc.hip, tf_ds_aux_hc_finish_d5120), replacing _hc_finish on
+ * prefill chunks (reads X once instead of twice). Grid (rows, 1, 1), block 320. flags: 0. */
+typedef struct {
+    uint64_t x, part, base, scale, pre_in, nw, out, pre_out, post, comb;
+    float eps, hc_eps;
+    int32_t rows, iters, flags, pad0;
+} tf_ds_aux_hc_finish_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_hc_finish_args) == 104, "tf_ds_aux_hc_finish_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, x) == 0, "x");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, part) == 8, "part");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, base) == 16, "base");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, scale) == 24, "scale");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, pre_in) == 32, "pre_in");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, nw) == 40, "nw");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, out) == 48, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, pre_out) == 56, "pre_out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, post) == 64, "post");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, comb) == 72, "comb");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, eps) == 80, "eps");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, hc_eps) == 84, "hc_eps");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, rows) == 88, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, iters) == 92, "iters");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, flags) == 96, "flags");
+TF_DS_ASSERT(offsetof(tf_ds_aux_hc_finish_args, pad0) == 100, "pad0");
+
+/* Phase 7B: 8-wave MoE router (aux_gate.hip, tf_ds_aux_route_parts_512), replacing Triton _route_parts (kc > 0) and
+ * _route (kc == 0) for ne <= 512, topk <= 16, slots <= 32. Grid (rows, 1, 1), block 256. */
+typedef struct {
+    uint64_t src, bias, pick, wts;
+    float scale;
+    int32_t shared_id, ne, topk, slots, kc, rows, pad0;
+} tf_ds_aux_route_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_route_args) == 64, "tf_ds_aux_route_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, src) == 0, "src");
+TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, bias) == 8, "bias");
+TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, pick) == 16, "pick");
+TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, wts) == 24, "wts");
+TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, scale) == 32, "scale");
+TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, shared_id) == 36, "shared_id");
+TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, ne) == 40, "ne");
+TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, topk) == 44, "topk");
+TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, slots) == 48, "slots");
+TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, kc) == 52, "kc");
+TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, rows) == 56, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, pad0) == 60, "pad0");
+
 /* w-link: tcp_proxy's mapped coherent slab header (coll.hip; tcp_proxy.zig Shared/Slot). One slot per gather in flight:
  * ready/done/consumed are generations (the gather's sequence number), bytes and site describe the gather for the host
  * proxy thread. seq counts staged gathers (the stage kernel's last block advances it); staged/collected count the

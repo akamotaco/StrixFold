@@ -188,10 +188,10 @@ pub fn gemmOut(dk: ?*const Kernels, s: gpu.Stream, b: *const blas.Blas, l: weigh
             if (want_64) {
                 const fn64 = (if (out_bf16) k.fp8_gemm_wmma_64_bf16 else k.fp8_gemm_wmma_64_f32) orelse return error.MissingKernel;
                 const g64 = ((rows + 63) / 64) * ((l.n + 63) / 64);
-                return gpu.launch.launch(fn64, .{ .grid = .{ .x = @intCast(g64) }, .block = .{ .x = 128 } }, s, &a);
+                return gpu.launch.launch(fn64, .{ .grid = .{ .x = @intCast(g64) }, .block = .{ .x = 256 } }, s, &a);
             }
             const fn128 = (if (out_bf16) k.fp8_gemm_wmma_128_bf16 else k.fp8_gemm_wmma_128_f32) orelse return error.MissingKernel;
-            return gpu.launch.launch(fn128, .{ .grid = .{ .x = @intCast(g128) }, .block = .{ .x = 256 } }, s, &a);
+            return gpu.launch.launch(fn128, .{ .grid = .{ .x = @intCast(g128) }, .block = .{ .x = 512 } }, s, &a);
         }
         if (!out_bf16 and l.k % 32 == 0 and ldx % 8 == 0 and l.dense % 16 == 0 and x % 16 == 0) {
             if (dk) |k| {
