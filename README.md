@@ -53,6 +53,7 @@ Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx11
 
 ## Documentation & Guides
 
+- **[`docs/FITQ-OPTIMIZATION-REPORT.md`](docs/FITQ-OPTIMIZATION-REPORT.md)** — Full engineering log & profiling report (Korean, Sections 1–33): FITQ TP=2 bring-up, lossless FP8/Q4 DSpark, Linux 7.0 KHO OOM postmortem, `524K`/Vision/Unbound v2, `donnerkeule` USB4-over-RDMA audit, and Phase 1–7 `rocprofv3`/ISA kernel optimizations.
 - **[`docs/DEEPSEEK-1214.md`](docs/DEEPSEEK-1214.md)** — Full FITQ-1214 setup: downloading `AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`, building rank-caches (`prepare_fitq_inputs.cpp`), generating 524K/1M RoPE tables, extracting Vision sidecars (`extract_fitq_vision.py`), deploying, and recommended agent sampling settings.
 - **[`docs/UNCENSORED.md`](docs/UNCENSORED.md)** — Generating and running the zero-overhead FITQ Q-bit Unbound v2 override from `nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`.
 - **[`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md)** — Bringing up two fresh Strix Halo boxes (OS, ROCm, USB4 dual-link, build, FITQ bundle, deploy, serve).
