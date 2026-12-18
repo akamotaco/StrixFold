@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  IIS Reverse Proxy web.config for StrixFold Relay (Option B: clean https://ai.yourdomain.com on port 443).
+  Prerequisites on Windows Server (IIS):
+    1. URL Rewrite Module 2.1
+    2. Application Request Routing (ARR) 3.0 -> Server Proxy Settings -> "Enable proxy" checked
+       and "Response buffer threshold (KB)" = 0 (critical for real-time SSE token streaming!)
+    3. (Only if using Mode 2 outbound tunnel over IIS) Windows Feature: IIS WebSocket Protocol
+    4. Run relay_server.py with LISTEN_HOST=127.0.0.1, LISTEN_PORT=8088, TLS_CERT="", TRUST_PROXY=1
+-->
+<configuration>
+  <system.webServer>
+    <security>
+      <requestFiltering>
+        <!-- Allow up to 36 MiB multimodal image uploads -->
+        <requestLimits maxAllowedContentLength="37748736" />
+      </requestFiltering>
+    </security>
+
+    <rewrite>
+      <rules>
+        <rule name="ProxyToStrixFoldRelay" stopProcessing="true">
+          <match url="(.*)" />
+          <serverVariables>
+            <set name="HTTP_X_FORWARDED_PROTO" value="https" />
+            <set name="HTTP_X_FORWARDED_FOR" value="{REMOTE_ADDR}" />
+          </serverVariables>
+          <action type="Rewrite" url="http://127.0.0.1:8088/{R:1}" />
+        </rule>
+      </rules>
+    </rewrite>
+
+    <!-- Disable compression & response buffering so SSE tokens stream immediately -->
+    <urlCompression doStaticCompression="false" doDynamicCompression="false" />
+    <handlers>
+      <remove name="ExtensionlessUrlHandler-Integrated-4.0" />
+    </handlers>
+  </system.webServer>
+</configuration>

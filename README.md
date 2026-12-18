@@ -85,6 +85,7 @@ Because DeepSeek-V4.1-Flash uses a compressed FP4 MLA KV cache (**`890 B/token`*
 | [`extract_fitq_vision.py`](tools/dsv41-hip/extract_fitq_vision.py) | Extracts HIP ViT vision sidecar (`SHA256SUMS`) and `vision/gate_bias_vl.safetensors` from `model.fitq` |
 | [`make_unbound_override.hip`](tools/dsv41-hip/make_unbound_override.hip) | HIP GPU Sign-Damped Dual-Lagrange FITQ Q-bit re-encoder for `nokeepai/DeepSeek-V4.1-Flash-1214-Unbound` |
 | [`strixfold_https_proxy.py`](tools/dsv41-hip/strixfold_https_proxy.py) | Zero-dependency dual-port API-Key streaming reverse proxy (LAN HTTP `:8080` + TLS 1.3 HTTPS `:8443` → `127.0.0.1:18080`) |
+| [`relay/`](relay/README.md) | Zero-dependency standalone HTTPS relay, OpenAI/Anthropic gateway & mobile-first PWA family chat UI (Windows/IIS intranet direct mode + external VPS outbound WSS tunnel mode) |
 | [`llm.sh`](tools/dsv41-hip/llm.sh) | Reboot-safe interactive 2-node cluster launcher (`start [unbound\|stock] [524k\|1m\|wide]`, `stop`, `status`, `test`, `info`) with OOM, USB4 & `models.json` sync |
 | [`pi_models.template.json`](tools/dsv41-hip/pi_models.template.json) | Ready-to-use `pi agent` provider configuration (`64K` output, `524K` context, Vision + Reasoning) |
 | [`searxng.sh`](tools/dsv41-hip/searxng.sh) | Auto-updating rootless Podman/Docker SearXNG helper pinned to idle CPU cores (`22-23`) with `1 GiB` RAM cap |

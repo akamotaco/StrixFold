@@ -1,0 +1,28 @@
+# Optional: systemd user service for home node0 (ONLY needed in Mode 2: External VPS Tunnel).
+# Not needed when Windows IIS and StrixFold are on the same home intranet!
+#
+# Install on node0:
+#   mkdir -p ~/.config/systemd/user
+#   cp strixfold-tunnel.service.example ~/.config/systemd/user/strixfold-tunnel.service
+#   # Edit Environment= values below, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now strixfold-tunnel.service
+#   loginctl enable-linger "$USER"
+
+[Unit]
+Description=StrixFold Outbound WSS Reverse-Tunnel Client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/ai/StrixFold/relay
+Environment=RELAY_WS_URL=wss://ai.example.com:8443/_tunnel
+Environment=TUNNEL_SECRET=replace-with-same-secret-as-relay
+Environment=LOCAL_UPSTREAM=http://127.0.0.1:18080
+ExecStart=/usr/bin/python3 %h/ai/StrixFold/relay/tunnel_client.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,9 @@
+.env
+certs/
+*.pem
+*.key
+*.crt
+*.pfx
+web.config
+__pycache__/
+*.pyc
