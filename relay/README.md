@@ -4,6 +4,8 @@
 
 Windows(IIS) 도메인 서버에 `git clone`만 해서 바로 띄울 수 있으며, **같은 인트라넷 직결 모드**와 **외부 VPS 아웃바운드 역방향 터널 모드**를 모두 지원합니다.
 
+> **상세 설치 · API Key 자동 생성 · 공인/Self-Signed 인증서 · Windows 상시 서비스 가이드**: **[`SETUP.md`](SETUP.md)** 를 참고하세요!
+
 ---
 
 ## 1. 지원하는 2가지 구성 모드
@@ -36,20 +38,18 @@ Windows(IIS) 도메인 서버에 `git clone`만 해서 바로 띄울 수 있으�
 
 ## 2. Windows(IIS) 서버 설치 가이드 (모드 1 — 같은 인트라넷)
 
-### 공통 1단계: 저장소 클론 및 `.env` 생성
+### 공통 1단계: 저장소 클론 및 `--init` 자동 설정
 Windows 서버에서 PowerShell을 열고 실행합니다 (Python 3.10 이상 필요, 추가 패키지 설치 불필요):
 
 ```powershell
 git clone https://github.com/akamotaco/StrixFold.git
 cd StrixFold\relay
 
-# 랜덤 비밀키 생성
-python relay_server.py --gen-secrets
-
-# 설정 파일 복사 후 편집
-copy .env.example .env
-notepad .env
+# 대화형 초기 설정 마법사 (API Key · 세션키 · 터널키 자동 생성 + .env 자동 작성)
+python relay_server.py --init
 ```
+
+*(수동 편집을 원하면 `python relay_server.py --gen-secrets` 출력값을 `.env.example` 복사본에 넣어도 됩니다. Self-signed 테스트 인증서 생성법과 Windows 서비스 등록법은 [`SETUP.md`](SETUP.md) 참고.)*
 
 `.env`에서 아래 항목을 본인 환경에 맞게 입력합니다:
 - `UPSTREAM_URL=http://<NODE0_LAN_IP>:8080` *(집 `node0`의 LAN IP)*

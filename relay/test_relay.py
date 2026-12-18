@@ -427,8 +427,34 @@ async def test_tunnel_mode(cert_pair: tuple[str, str] | None) -> None:
         await mock.stop()
 
 
+async def test_init_wizard() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        env_file = Path(td) / ".env"
+        # Mode 1 (direct), HTTPS option 3 (self-signed auto-gen), domain localhost, default title, custom pw
+        answers = "1\nhttp://192.168.1.100:8080\nnode0-internal-key\n3\n8443\nlocalhost\n우리집 AI\nmom-pw\n"
+        res = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent / "relay_server.py"), "--init", "--env", str(env_file)],
+            input=answers,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert env_file.is_file(), "Expected --init to create .env"
+        txt = env_file.read_text(encoding="utf-8")
+        assert "UPSTREAM_URL=http://192.168.1.100:8080" in txt
+        assert "API_KEYS=sk-strix-" in txt
+        assert "CHAT_PASSWORD=mom-pw" in txt
+        assert "APP_TITLE=우리집 AI" in txt
+        assert "외부 API Key" in res.stdout
+        if shutil.which("openssl"):
+            assert (Path(td) / "certs" / "selfsigned-cert.pem").is_file()
+            assert (Path(td) / "certs" / "selfsigned-key.pem").is_file()
+    print("[PASS] init_wizard (--init .env + random API_KEYS + self-signed cert)")
+
+
 async def main() -> None:
     await test_protocol_units()
+    await test_init_wizard()
     with tempfile.TemporaryDirectory() as td:
         cert_pair = make_temp_cert(Path(td))
         await test_direct_mode(cert_pair)
