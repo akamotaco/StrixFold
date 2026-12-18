@@ -70,6 +70,8 @@ pub const Attn = struct {
     parts: Parts = .{ .pm = 0, .pl = 0, .po = 0 },
     /// a small prompt chunk run as a large one (one split, out directly: the prompt chunks' variant)
     one_split: bool = false,
+    /// skip the post-split merge launch (used when FITQ fuses merge + inverse RoPE + rot_q_1024)
+    skip_merge: bool = false,
 };
 
 /// sparse_attn: q -> out (o [R, H, HD]); window keys from wsrc, compressed keys comp[idx[r, j]].
@@ -127,7 +129,7 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
         cb("RING", a.ring), cb("HAS_COMP", has),   cb("PACKED", pack), ci("SPLITS", sp),    ci("NBLK", nblk),
         cb("FINAL", final), cb("HAS_BASE", based), t.pdlConst(),       cb("WPF", wpf),
     });
-    if (final) return;
+    if (final or a.skip_merge) return;
     const merged = [_]aot.Arg{ p("PM", "*fp32", pp.pm), p("PL", "*fp32", pp.pl), p("PO", "*fp32", pp.po), p("SINK", "*fp32", a.sink), p("OUT", "*bf16", a.out) };
     if (a.rot) |r| {
         // switch "merge_reg" (on in the served build): the head's row kept in registers when HD is a power of two

@@ -96,6 +96,32 @@ struct Quarter {
     tf_u32x4 c0, c1;
     uint32_t scale;
 };
+
+// Shared FP4 E2M1 + E8M0 quarter decoder into double-buffered LDS kc[b][sk][sq * 32] (used by index_rows & index_dec).
+__device__ inline void stage_quarter(const Quarter& cur, __bf16 kc[2][NT][KPAD], int b, int sk, int sq) {
+    const bool upper = sq >= 2;
+    const uint32_t cw[8] = {cur.c0.x, cur.c0.y, cur.c0.z, cur.c0.w, cur.c1.x, cur.c1.y, cur.c1.z, cur.c1.w};
+    uint32_t wd[16];
+    const int e = (int)cur.scale;
+    if (e >= 2 && e <= 252) {
+        const uint32_t o16 = (uint32_t)((e - 127) << 7) & 0xFFFFu;
+#pragma unroll
+        for (int iw = 0; iw < 8; ++iw)
+            fp4x4_e8(upper ? cw[iw] >> 4 : cw[iw], o16 | (o16 << 16), wd[2 * iw], wd[2 * iw + 1]);
+    } else {
+        const float sc = __uint_as_float(cur.scale << 23);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const uint32_t word = cw[i >> 1];
+            const uint32_t b0 = (word >> (16 * (i & 1))) & 0xFFu, b1 = (word >> (16 * (i & 1) + 8)) & 0xFFu;
+            wd[i] = bf16_exact(e2m1(upper ? b0 >> 4 : b0 & 15u) * sc) |
+                    (bf16_exact(e2m1(upper ? b1 >> 4 : b1 & 15u) * sc) << 16);
+        }
+    }
+    tf_u32x4* dst = reinterpret_cast<tf_u32x4*>(&kc[b][sk][sq * 32]);
+#pragma unroll
+    for (int v = 0; v < 4; ++v) dst[v] = tf_u32x4{wd[4 * v], wd[4 * v + 1], wd[4 * v + 2], wd[4 * v + 3]};
+}
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(tf_ds_aux_index_args a) {
@@ -148,31 +174,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(
         qd.scale = gp<const uint8_t>(a.ks)[t * (ID / 32) + sq];
     };
     // decode a staged quarter exactly to bf16 into buffer b
-    auto stage = [&](const Quarter& cur, int b) {
-        const bool upper = sq >= 2;                           // elements 64..127: the high nibbles
-        const uint32_t cw[8] = {cur.c0.x, cur.c0.y, cur.c0.z, cur.c0.w, cur.c1.x, cur.c1.y, cur.c1.z, cur.c1.w};
-        uint32_t wd[16];
-        const int e = (int)cur.scale;
-        if (e >= 2 && e <= 252) {
-            // the scale only moves the exponent: the E2M1 values' bf16 bits by table, plus (e - 127) on the exponent
-            const uint32_t o16 = (uint32_t)((e - 127) << 7) & 0xFFFFu;
-#pragma unroll
-            for (int w = 0; w < 8; ++w)
-                fp4x4_e8(upper ? cw[w] >> 4 : cw[w], o16 | (o16 << 16), wd[2 * w], wd[2 * w + 1]);
-        } else {
-            const float sc = __uint_as_float(cur.scale << 23);   // E8M0: 2^(byte - 127) (byte 0: 0, 255: inf)
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                const uint32_t word = cw[i >> 1];
-                const uint32_t b0 = (word >> (16 * (i & 1))) & 0xFFu, b1 = (word >> (16 * (i & 1) + 8)) & 0xFFu;
-                wd[i] = bf16_exact(e2m1(upper ? b0 >> 4 : b0 & 15u) * sc) |
-                        (bf16_exact(e2m1(upper ? b1 >> 4 : b1 & 15u) * sc) << 16);
-            }
-        }
-        tf_u32x4* dst = reinterpret_cast<tf_u32x4*>(&kc[b][sk][sq * 32]);
-#pragma unroll
-        for (int v = 0; v < 4; ++v) dst[v] = tf_u32x4{wd[4 * v], wd[4 * v + 1], wd[4 * v + 2], wd[4 * v + 3]};
-    };
+    auto stage = [&](const Quarter& cur, int b) { stage_quarter(cur, kc, b, sk, sq); };
 
     Quarter nxt;
     // this workgroup's key tiles tb .. te - 1: split blockIdx.y of gridDim.y (a chunk of few rows spreads its keys over
@@ -252,5 +254,172 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(
             if (kt + 2 < le) load(kt + 2, nxt);
         }
         lds_sync();
+    }
+}
+
+/* Phase 8C: Native HIP decode indexer for gfx1151 (wave32 WMMA, 0 scratch), reusing fp4x4_e8/score_key above.
+ * Replaces Triton _index_score (base, cand mask, tmax, dead_pad) and _index_score_cand (flags bit 5).
+ * 8 waves = 2 head-halves (g=0,1) x 4 key subtiles of 16 (64 keys/tile). Grid (rows, splits, 1), block 256. */
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(tf_ds_aux_index_dec_args a) {
+    __shared__ __attribute__((aligned(32))) __bf16 kc[2][NT][KPAD];
+    __shared__ float s_half[2][NT];
+    __shared__ int64_t s_tmax[4];
+
+    const int row = blockIdx.x;
+    if (row >= a.rows) return;
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+    const int g = w >> 2;   // 0 or 1 (16 heads each)
+    const int j = w & 3;    // 0..3 (16 keys each)
+    const bool keys = (a.flags & 1) != 0, tmax_on = (a.flags & 2) != 0, has_base = (a.flags & 4) != 0;
+    const bool has_cand = (a.flags & 8) != 0, dead_pad = (a.flags & 16) != 0, cand_blks = (a.flags & 32) != 0;
+
+    const int n = a.n, nout = a.nout, nt = a.nt, cs = a.cs, cb = a.cb;
+    const int64_t vis = gp<const int64_t>(a.vis)[row];
+    const int64_t kb = has_base ? gp<const int64_t>(a.kb)[row] : 0;
+
+    tf_bf16x16 qf[8];
+    float wv[8];
+    {
+        const TF_GLOBAL __bf16* q = gp<const __bf16>(a.q) + ((int64_t)row * IH + g * 16 + l16) * ID;
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) qf[ks] = frag_g(q + ks * 16);
+        const TF_GLOBAL uint16_t* wr = gp<const uint16_t>(a.w) + (int64_t)row * IH + g * 16;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) wv[i] = __uint_as_float((uint32_t)wr[2 * i + hi] << 16);
+    }
+
+    const int total_nt = cand_blks ? ((nout + NT - 1) / NT) : nt;
+    const int per = (total_nt + (int)gridDim.y - 1) / (int)gridDim.y;
+    const int tb = (int)blockIdx.y * per;
+    const int te = (tb + per < total_nt) ? (tb + per) : total_nt;
+    const int live_tiles = cand_blks ? total_nt : (vis <= 0 ? 0 : (int)((vis + NT - 1) / NT));
+    const int le = (live_tiles < te) ? live_tiles : te;
+
+    const int sk = tid >> 2, sq = tid & 3;
+    auto load = [&](int kt, Quarter& qd) {
+        const int64_t pos_j = (int64_t)kt * NT + sk;
+        int64_t t = pos_j;
+        bool ok = false;
+        if (cand_blks) {
+            if (pos_j < nout) {
+                const int32_t blk = gp<const int32_t>(a.cand)[(int64_t)row * cs + (pos_j / cb)];
+                if (blk >= 0) {
+                    t = (int64_t)blk * cb + (pos_j % cb);
+                    ok = (t < n) && (t < vis);
+                }
+            }
+        } else {
+            ok = (t < n) && (t < vis);
+        }
+        if (!ok) {
+            qd.c0 = qd.c1 = tf_u32x4{0, 0, 0, 0};
+            qd.scale = 0;
+            return;
+        }
+        const int64_t phys = kb + t;
+        const TF_GLOBAL tf_u32x4* cp = reinterpret_cast<const TF_GLOBAL tf_u32x4*>(
+            gp<const uint8_t>(a.k) + phys * (ID / 2) + (sq & 1) * 32);
+        qd.c0 = cp[0];
+        qd.c1 = cp[1];
+        qd.scale = gp<const uint8_t>(a.ks)[phys * (ID / 32) + sq];
+    };
+    auto stage = [&](const Quarter& cur, int b) { stage_quarter(cur, kc, b, sk, sq); };
+
+    Quarter nxt;
+    if (tb < le) {
+        load(tb, nxt);
+        stage(nxt, 0);
+        if (tb + 1 < le) load(tb + 1, nxt);
+    }
+    lds_sync();
+
+    for (int kt = tb; kt < te; ++kt) {
+        const int64_t t0 = (int64_t)kt * NT;
+        if (!cand_blks && kt >= live_tiles) {
+            if (keys) {
+                if (dead_pad) {
+                    if (tid == 0 && tmax_on) gp<int64_t>(a.tmax)[(int64_t)row * nt + kt] = INT64_MIN;
+                } else {
+                    if (g == 0 && hi == 0) {
+                        const int64_t t = t0 + j * 16 + l16;
+                        if (t < n) gp<int64_t>(a.out)[(int64_t)row * n + t] = score_key(-__builtin_inff(), t);
+                    }
+                    if (tid == 0 && tmax_on) gp<int64_t>(a.tmax)[(int64_t)row * nt + kt] = score_key(-__builtin_inff(), t0);
+                }
+            } else if (g == 0 && hi == 0) {
+                const int64_t t = t0 + j * 16 + l16;
+                if (t < n) gp<float>(a.out)[(int64_t)row * n + t] = -__builtin_inff();
+            }
+            continue;
+        }
+        const int b = (kt - tb) & 1;
+        tf_f32x8 acc = tf_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const tf_bf16x16 kf = frag(&kc[b][j * 16 + l16][ks * 16]);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[ks], kf, acc);
+        }
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s += fmaxf(acc[i], 0.f) * wv[i];
+        s += __shfl_xor(s, 16, 32);
+        if (g == 1 && hi == 0) s_half[b][j * 16 + l16] = s;
+        if (kt + 1 < le) {
+            stage(nxt, b ^ 1);
+            if (kt + 2 < le) load(kt + 2, nxt);
+        }
+        lds_sync();
+
+        if (g == 0 && hi == 0) {
+            float sc = s + s_half[b][j * 16 + l16];
+            const int64_t pos_j = t0 + j * 16 + l16;
+            if (cand_blks) {
+                if (pos_j < nout) {
+                    const int32_t blk = gp<const int32_t>(a.cand)[(int64_t)row * cs + (pos_j / cb)];
+                    const int64_t t = (int64_t)blk * cb + (pos_j % cb);
+                    const bool ok = (blk >= 0) && (t < n);
+                    if (!ok) {
+                        gp<int64_t>(a.out)[(int64_t)row * nout + pos_j] = INT64_MIN;
+                    } else {
+                        if (t >= vis) sc = -__builtin_inff();
+                        gp<int64_t>(a.out)[(int64_t)row * nout + pos_j] = score_key(sc, t);
+                    }
+                }
+            } else {
+                const int64_t t = pos_j;
+                if (t >= vis) sc = -__builtin_inff();
+                if (has_cand && t < n) {
+                    if (gp<const uint8_t>(a.cand)[(int64_t)row * cs + (t / cb)] == 0)
+                        sc = -__builtin_inff();
+                }
+                if (keys) {
+                    int64_t key = INT64_MIN;
+                    if (t < n) {
+                        key = score_key(sc, t);
+                        gp<int64_t>(a.out)[(int64_t)row * n + t] = key;
+                    }
+                    if (tmax_on) {
+                        int64_t best = key;
+#pragma unroll
+                        for (int o = 1; o < 16; o <<= 1) {
+                            const int64_t oth = __shfl_xor(best, o, 32);
+                            best = oth > best ? oth : best;
+                        }
+                        if (l16 == 0) s_tmax[j] = best;
+                    }
+                } else if (t < n) {
+                    gp<float>(a.out)[(int64_t)row * n + t] = sc;
+                }
+            }
+        }
+        if (!cand_blks && keys && tmax_on) {
+            lds_sync();
+            if (tid == 0) {
+                int64_t best = s_tmax[0];
+#pragma unroll
+                for (int q = 1; q < 4; ++q) best = s_tmax[q] > best ? s_tmax[q] : best;
+                gp<int64_t>(a.tmax)[(int64_t)row * nt + kt] = best;
+            }
+        }
     }
 }

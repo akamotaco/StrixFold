@@ -594,9 +594,18 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     const idx_all = has_idx and li != c.candidate_source and nb <= c.index_topk;
     const need_iq = has_idx and !idx_all;
     // q_proj with kv: rmsnorm + kv_norm_rope + FITQ/dense linear + ropeHeads.
-    try tri_basic.rmsnorm(t, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
+    const fused_qnorm = fitq_linear.canFuseRmsnormRot256(e.fql, lay.wq_b, lay.wq_a.n);
+    if (fused_qnorm) {
+        const fql = e.fql.?;
+        const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+        try fitq_linear.rmsnormRot256(fql, e.s, lay.wq_b, fsc, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, c.eps, R);
+    } else {
+        try tri_basic.rmsnorm(t, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
+    }
     try tri_norm.kvNormRope(t, rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), c.eps, true, rd_dim, rd.kout, R, hd);
-    if (lay.wq_b.fitq != null) {
+    if (fused_qnorm) {
+        try fitq_linear.linearPreRotated(e.fql.?, e.s, lay.wq_b, ch.fql.?, rd.q, lay.wq_b.n, R, true, false);
+    } else if (lay.wq_b.fitq != null) {
         const fql = e.fql orelse return error.NoFitqLinearKernels;
         const fsc = ch.fql orelse return error.NoFitqLinearScratch;
         try fitq_linear.linear(fql, e.s, lay.wq_b, fsc, rd.qr, lay.wq_a.n, rd.q, lay.wq_b.n, R, true, false);
@@ -727,6 +736,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     }
     try rd.mark(e, .a_idx);
     const gk = lay.wo_a[0].k;
+    const fused_woa = fitq_linear.canFuseWoaAttnParts(e.fql, lay.wo_a[0..lay.groups], R, hl, hd, rd_dim);
     try tri_attn.sparseAttn(t, .{
         .q = rd.q,
         .out = rd.o,
@@ -749,11 +759,16 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         .ring_rows = ring_rows,
         .rot = null,
         .parts = .{ .pm = rd.pm_, .pl = rd.pl_, .po = rd.po_ },
+        .skip_merge = fused_woa,
     });
-    try tri_norm.ropeHeads(t, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
+    if (!fused_woa) try tri_norm.ropeHeads(t, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
     try rd.mark(e, .a_core);
     const uw = lay.groups * lay.wo_a[0].n;
-    if (lay.wo_a[0].fitq != null) {
+    if (fused_woa) {
+        const fql = e.fql.?;
+        const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+        try fitq_linear.woaFromAttnParts(fql, e.s, lay.wo_a[0..lay.groups], fsc, rd.pm_, rd.pl_, rd.po_, lay.sink, rope.cos, rope.sin, pos, tri_attn.attn_splits, rd_dim, rd.u, uw, R);
+    } else if (lay.wo_a[0].fitq != null) {
         const fql = e.fql orelse return error.NoFitqLinearKernels;
         const fsc = ch.fql orelse return error.NoFitqLinearScratch;
         try fitq_linear.woa(fql, e.s, lay.wo_a[0..lay.groups], fsc, rd.o, hl * hd, rd.u, uw, R);

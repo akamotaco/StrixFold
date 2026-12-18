@@ -118,6 +118,56 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, n) == 60, "n");
 TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, nt) == 64, "nt");
 TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, flags) == 68, "flags");
 
+/* Phase 8C: Native HIP decode indexer (aux_index.hip, tf_ds_aux_index_dec_h32_d128), replacing Triton _index_score
+ * (with per-row bases, candidate masks, dead_pad) and _index_score_cand. flags: 1 keys, 2 tmax, 4 has_base,
+ * 8 has_cand, 16 dead_pad, 32 cand_blocks. Grid (rows, splits, 1), block 256. */
+typedef struct {
+    uint64_t q, k, ks, w, vis, kb, cand, out, tmax;
+    int32_t rows, n, nout, nt, cs, cb, flags, pad0;
+} tf_ds_aux_index_dec_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_index_dec_args) == 104, "tf_ds_aux_index_dec_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, q) == 0, "q");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, k) == 8, "k");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, ks) == 16, "ks");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, w) == 24, "w");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, vis) == 32, "vis");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, kb) == 40, "kb");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, cand) == 48, "cand");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, out) == 56, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, tmax) == 64, "tmax");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, rows) == 72, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, n) == 76, "n");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, nout) == 80, "nout");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, nt) == 84, "nt");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, cs) == 88, "cs");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, cb) == 92, "cb");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, flags) == 96, "flags");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, pad0) == 100, "pad0");
+
+/* Phase 8B: Fused FITQ attention split-merge + inverse RoPE + rot_in=1024 A8 quant (fitq_linear.hip).
+ * Eliminates _sparse_attn_merge + aux_rope_heads(inv) + rot_q_1024 and two rd.o VRAM round-trips per layer.
+ * Grid (rows, groups, 1), block 512. */
+typedef struct {
+    uint64_t pm, pl, po, sink, cos_t, sin_t, pos, sign_in, act_i8, act_scale, act_sum;
+    int32_t rows, groups, splits, rd;
+} tf_ds_fitq_attn_rot1024_args;
+TF_DS_ASSERT(sizeof(tf_ds_fitq_attn_rot1024_args) == 104, "tf_ds_fitq_attn_rot1024_args size");
+TF_DS_ASSERT(offsetof(tf_ds_fitq_attn_rot1024_args, pm) == 0, "pm");
+TF_DS_ASSERT(offsetof(tf_ds_fitq_attn_rot1024_args, pl) == 8, "pl");
+TF_DS_ASSERT(offsetof(tf_ds_fitq_attn_rot1024_args, po) == 16, "po");
+TF_DS_ASSERT(offsetof(tf_ds_fitq_attn_rot1024_args, sink) == 24, "sink");
+TF_DS_ASSERT(offsetof(tf_ds_fitq_attn_rot1024_args, cos_t) == 32, "cos_t");
+TF_DS_ASSERT(offsetof(tf_ds_fitq_attn_rot1024_args, sin_t) == 40, "sin_t");
+TF_DS_ASSERT(offsetof(tf_ds_fitq_attn_rot1024_args, pos) == 48, "pos");
+TF_DS_ASSERT(offsetof(tf_ds_fitq_attn_rot1024_args, sign_in) == 56, "sign_in");
+TF_DS_ASSERT(offsetof(tf_ds_fitq_attn_rot1024_args, act_i8) == 64, "act_i8");
+TF_DS_ASSERT(offsetof(tf_ds_fitq_attn_rot1024_args, act_scale) == 72, "act_scale");
+TF_DS_ASSERT(offsetof(tf_ds_fitq_attn_rot1024_args, act_sum) == 80, "act_sum");
+TF_DS_ASSERT(offsetof(tf_ds_fitq_attn_rot1024_args, rows) == 88, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_fitq_attn_rot1024_args, groups) == 92, "groups");
+TF_DS_ASSERT(offsetof(tf_ds_fitq_attn_rot1024_args, splits) == 96, "splits");
+TF_DS_ASSERT(offsetof(tf_ds_fitq_attn_rot1024_args, rd) == 100, "rd");
+
 /* w-tri: the mHC posted streams and mixes of a prompt chunk (aux_hc.hip, tf_ds_aux_hc_mix_pf_d5120). Device addresses:
  * x bf16 [rows, 4, 5120]; xo bf16 [rows, 4, 5120] (flags bit 0, posted); g fp32 [world, rows, 5120], rank q at
  * g + q rs elements; post fp32 [rows, 4]; comb fp32 [rows, 4, 4]; fn fp32 [24, 20480]; part fp32 [rows, 40, 32]

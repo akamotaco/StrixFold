@@ -22,16 +22,16 @@ cd ~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw && sha256sum -c model.fitq.s
 
 ## Verified Performance & Production Spec
 
-Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X each, SMU H2H, ROCm 10.1 / HIP 7.16, Linux 7.0 with `kho=off`, Zig 0.17.0, Phase 7 `kit a5a0c45b6e56`, Unbound v2 production config):
+Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X each, SMU H2H, ROCm 10.1 / HIP 7.16, Linux 7.0 with `kho=off`, Zig 0.17.0, **Phase 8 `kit 558e19f60906`**, production 524K config):
 
 | Metric | **Option 1: Dual USB4 TCP** *(2× USB4 only)* | **Option 2: 80G USB4-over-RDMA** *(2× USB4 + 10GbE + `amd_iommu=off`)* | Notes |
 | --- | ---: | ---: | --- |
-| **Code Decode (`DRAFTS=1`, 400t)** | **83.36 tok/s** | **85.41 tok/s** | `5.33 tok/round` (`84.71` w/ IOMMU on), 100% deterministic & row-invariant |
-| **Prose Decode (`DRAFTS=1`, 372t)** | **44.11–44.28 tok/s** | **44.10 tok/s** | Short-prompt TTFT `-40~55 ms` faster on RDMA (`0.158–0.191 s`) |
-| **Korean Decode (`DRAFTS=1`, 200t)** | **48.72 tok/s** | **48.72 tok/s** | `AR R=1`: `33.60–33.75` (TCP) / **`33.65 tok/s`** (RDMA) |
-| **2-Stream Parallel (`2×200t`, sum / agg)** | **94.19 / 65.04 tok/s** | **96.82 / 66.49 tok/s** | Native HIP `aux.route` + `aux.hc_mix_dec` + Coalesced `KSplit` FP8 |
-| **4-Stream Parallel (`4×200t`, sum / agg)** | **115.82 / 86.54 tok/s** | **118.85 / 88.83 tok/s** | `AR_N4`: `71.04 / 63.68` (TCP) → **`71.73 / 64.84 tok/s`** (RDMA) |
-| **Prompt Prefill (`2K` / `20K` Zig)** | **1,747 / 1,761 tok/s** | **1,801 tok/s (`2K`, `1.121 s`)** | Adaptive WideBK `t3` MoE + `COLL_SLOT_KIB=41024` (`0` host fallback) |
+| **Code Decode (`DRAFTS=1`, 400t)** | **83.36 tok/s** | **85.41 tok/s** *(62.2 ms/rnd)* | `5.2–5.3 tok/round`, 100% deterministic & row-invariant |
+| **Prose Decode (`DRAFTS=1`, 372t)** | **44.11–44.28 tok/s** | **46.98 tok/s** | Phase 8B fusions (`-120` launches/rnd, `-80` Triton) |
+| **Korean Decode (`DRAFTS=1`, 200t)** | **48.72 tok/s** | **52.48 tok/s** | `AR R=1`: **`33.82–33.83 tok/s`** (`30.09 ms/rnd`) on Phase 8 RDMA |
+| **2-Stream Parallel (`2×200t`, sum / agg)** | **94.19 / 65.04 tok/s** | **96.82 / 68.59 tok/s** | `AR_N2`: **`50.18 / 46.26 tok/s`** |
+| **4-Stream Parallel (`4×200t`, sum / agg)** | **115.82 / 86.54 tok/s** | **118.85 / 89.37 tok/s** | `AR_N4`: **`71.53 / 64.90 tok/s`** |
+| **Prompt Prefill (`2K` / `32K` real code)** | **1,747 / 1,761 tok/s** | **1,801 (`2K`) / 1,794 (`32K`) tok/s** | Adaptive WideBK `t3` MoE + `COLL_SLOT_KIB=41024` (`0` host fallback) |
 | **Context / KV Pool / Concurrency** | **524,288 / 1,048,576 pool / 4 streams** | *(same)* | `sf-disk` 64 GiB persistent prefix cache on both nodes (`PREFILL_SPLIT=256`) |
 | **Multimodal Vision** | **Enabled (`MODALITIES=text_image`)** | *(same)* | `MAX_IMAGES=128`, `MAX_IMAGE_TOKENS=65536` (~64–128 imgs/session), ViT on `node0` (`+1.22 GiB`) |
 | **Unbound v2 Weight Override** | **0.0% speed loss / +0 MiB VRAM** | *(same)* | `4.25 GiB`/node sidecar (`114` whole tensors + `1,856` sparse expert slices) |
@@ -43,13 +43,14 @@ Measured with `temperature=0`, non-repeating real Zig/HIP source files, unique n
 
 | Context Depth (`N`) | Cold Prefill `pp` (`tok/s`) | Cold `TTFT` | Pure AR `tg128` (`draft=off`) | `TPOT` (AR) | Native DSpark MTP `tg128` (`draft=on`) | Notes |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **`0K`** *(29t)* | — | `0.15 s` | **`33.55 tok/s`** | `29.8 ms` | **`57.28 – 85.41 tok/s`** | `57.3` (`56%` acc, `tg128`) · `85.4` (`91%` acc, `code_400`) |
-| **`512`** *(485t)* | **`683.5 tok/s`** | `0.71 s` | **`33.22 tok/s`** | `30.1 ms` | — | Cold Engram lookup startup |
-| **`2K`** *(2,035t)* | **`1,553.3 tok/s`** | `1.31 s` | **`32.70 tok/s`** | `30.6 ms` | — | Real code (`1,801 tok/s` on repetitive `prefill_2k`) |
-| **`8K`** *(8,176t)* | **`1,758.6 tok/s`** | `4.65 s` | **`32.88 tok/s`** | `30.4 ms` | **`54.52 tok/s`** (`62.8%` acc) | Warm-prefix follow-up TTFT: `1.33 s` |
-| **`16K`** *(16,362t)* | **`1,780.1 tok/s`** | `9.20 s` | **`32.70 tok/s`** | `30.6 ms` | **`44.92 tok/s`** (`50.3%` acc) | Warm-prefix follow-up TTFT: `1.32 s` |
-| **`32K`** *(32,753t)* | **`1,793.8 tok/s`** | `18.27 s` | **`32.54 tok/s`** | `30.7 ms` | **`47.19 tok/s`** (`57.1%` acc) | Peak real-code cold prefill (`1,794 tok/s`) |
-| **`64K`** *(65,500t)* | **`1,773.9 tok/s`** | `36.95 s` | **`32.33 tok/s`** | `30.9 ms` | **`53.61 tok/s`** (`65.6%` acc) | Only **`-3.6%`** AR decode drop `0K → 64K`; cached follow-up TTFT **`1.42 s`** |
+| **`0K`** *(29t)* | — | `0.15 s` | **`33.82 tok/s`** | `29.6 ms` | **`62.70 – 85.41 tok/s`** | `62.7` (`63%` acc, `tg128`) · `85.4` (`91%` acc, `code_400`) |
+| **`512`** *(483t)* | **`683.2 tok/s`** | `0.71 s` | **`33.00 tok/s`** | `30.3 ms` | — | Cold Engram lookup startup |
+| **`2K`** *(2,035t)* | **`1,546.9–1,555.4 tok/s`** | `1.31 s` | **`32.97 tok/s`** | `30.3 ms` | — | Real code (`1,801 tok/s` on repetitive `prefill_2k`) |
+| **`8K`** *(8,178t)* | **`1,745.2–1,758.6 tok/s`** | `4.69 s` | **`33.12 tok/s`** | `30.2 ms` | **`50.28–54.52 tok/s`** | Warm-prefix follow-up TTFT: `1.34 s` |
+| **`16K`** *(16,362t)* | **`1,774.3–1,780.1 tok/s`** | `9.23 s` | **`32.95 tok/s`** | `30.4 ms` | **`50.70 tok/s`** (`68.1%` acc) | Warm-prefix follow-up TTFT: `1.33 s` |
+| **`32K`** *(32,753t)* | **`1,776.4–1,793.8 tok/s`** | `18.45 s` | **`32.81 tok/s`** | `30.5 ms` | **`46.73–47.19 tok/s`** | Peak real-code cold prefill (`1,794 tok/s`) |
+| **`64K`** *(65,502t)* | **`1,761.0–1,775.7 tok/s`** | `37.22 s` | **`32.63 tok/s`** | `30.6 ms` | **`50.99–53.61 tok/s`** | Warm-prefix follow-up TTFT **`1.42 s`** (`47.1k tok/s` eff.) |
+| **`128K`** *(131,062t)* | **`1,703.8 tok/s`** | `76.99 s` | **`32.32 tok/s`** | `30.9 ms` | **`49.68 tok/s`** (`64.3%` acc) | **Phase 8C `aux.index_dec`**: only **`+0.61 ms`** TPOT from `2K → 128K` (`4.8 µs/1K`); cached TTFT **`1.54 s`** (`88.1k tok/s` eff.) |
 
 ---
 
@@ -88,8 +89,8 @@ Because DeepSeek-V4.1-Flash uses a compressed FP4 MLA KV cache (**`890 B/token`*
 
 - **Pure `TP=2` FITQ `t3` Routed MoE** ([`fitq_moe.hip`](zig/kernels/hip/dsv41/fitq_moe.hip), [`fitq_experts.zig`](zig/src/families/dsv41/fitq_experts.zig)): All 384 experts split across intermediate dim (`inter_local=1152`) with `addrspace(1)` `DirectB64` decode (`MaxGroup=8`, `KSplit=4`, `0` spills) and Adaptive WideBK (`BK=64/48/32/24/16`) 2× pipelined prefill with 1-barrier wave-fused register epilogue (`89/77 VGPR`, `0` spills), zero EP straggler imbalance.
 - **Coalesced `KSplit` LDS-WMMA FP8 Decode, 4×4/2×4-Wave Prefill & Hybrid Q4_0 Drafter** ([`fp8.hip`](zig/kernels/hip/dsv41/fp8.hip), [`dense.zig`](zig/src/families/dsv41/dense.zig)): 0-bit lossless E4M3fn + UE8M0 BF16 WMMA decode (`ks4`/`ks8`, 2-barrier `shared_swiglu`, 100% row-invariant across `R=1..20`), `addrspace(1)` 16B-vectorized `4×4`/`2×4`-wave `128_*`/`64_*` prefill GEMMs (`106/82 VGPR`, `+10–68%` microbench), and Hybrid `BN=16/MaxGroup=16` Q4_0 DSpark MTP drafter (zero-LDS scalar for `rr<=2` + coalesced `KSplit` LDS-WMMA for `rr=3..16`, `0` spills).
-- **Native HIP Routing & HyperConn** ([`aux_gate.hip`](zig/kernels/hip/dsv41/aux_gate.hip), [`aux_hc.hip`](zig/kernels/hip/dsv41/aux_hc.hip), [`tri_aux.zig`](zig/src/families/dsv41/tri_aux.zig)): `0-ULP` bit-exact `aux.route` (`22 VGPR, 0` spills, `4.3×` faster than Triton `_route_parts`), `aux.hc_mix_dec` (`51 VGPR`, `+46.6%` at `R=16` / 97% LPDDR5X peak), and single-pass non-temporal `aux.hc_finish` prefill (`37 VGPR`, `1.62×` faster than Triton `_hc_finish`), all toggleable via `TF_DS_AUX=triton`.
-- **Native FITQ `t4` Attention & `plain8` LM Head** ([`fitq_linear.hip`](zig/kernels/hip/dsv41/fitq_linear.hip), [`fitq_linear.zig`](zig/src/families/dsv41/fitq_linear.zig)): Rotated-space WHT + A8 execution with `s_load_b128` 1-pass `R=1..16` decode (`168–198 GB/s`), `BM=128`/`BM=64` cooperative-dequant `2×2` INT8-WMMA prefill (`33.1–35.1 TOPS`, 3-barrier fused epilogue), and LDS `WCols=4` pure-FP32 `plain8` LM head (`232 GB/s` at `R=1`, `186 GB/s` at `R=16`, `0` spills).
+- **Native HIP Routing, HyperConn & Long-Context Decode Indexer** ([`aux_gate.hip`](zig/kernels/hip/dsv41/aux_gate.hip), [`aux_hc.hip`](zig/kernels/hip/dsv41/aux_hc.hip), [`aux_index.hip`](zig/kernels/hip/dsv41/aux_index.hip), [`tri_aux.zig`](zig/src/families/dsv41/tri_aux.zig)): `0-ULP` bit-exact `aux.route` (`22 VGPR, 0` spills, `4.3×` faster than Triton `_route_parts`), `aux.hc_mix_dec` (`51 VGPR`, `+46.6%` at `R=16`), single-pass non-temporal `aux.hc_finish` prefill (`37 VGPR`, `1.62×` faster), and Wave32 WMMA `aux.index_dec` (`172 VGPR, 0` spills, `s_half[2][64]` double-buffered, supports `base`/`cand`/`tmax`/`dead_pad`/`cand_blocks`, keeping **128K** AR decode at `32.32 tok/s`), all toggleable via `TF_DS_AUX=triton`.
+- **Native FITQ `t4` Attention & `plain8` LM Head** ([`fitq_linear.hip`](zig/kernels/hip/dsv41/fitq_linear.hip), [`fitq_linear.zig`](zig/src/families/dsv41/fitq_linear.zig)): Rotated-space WHT + A8 execution with fused `rmsnorm_rot_q_256` (`q_norm` + `wq_b` rot/quant, decode + prefill) and `attn_merge_rope_rot1024` (fused split-merge + inv-RoPE + `rot_q_1024`, zero `rd.o` VRAM round-trips, `-120` launches/round), `s_load_b128` 1-pass `R=1..16` decode (`168–198 GB/s`), `BM=128`/`BM=64` cooperative-dequant `2×2` INT8-WMMA prefill (`33.1–35.1 TOPS`), and LDS `WCols=4` pure-FP32 `plain8` LM head (`232 GB/s` at `R=1`, `0` spills).
 - **Accelerated `int8row` Engram AIO** ([`engram_io.zig`](zig/src/families/dsv41/engram_io.zig), [`engram_cache.zig`](zig/src/families/dsv41/engram_cache.zig), [`engram.zig`](zig/src/families/dsv41/engram.zig)): Linux `io_submit` `O_DIRECT` with L1/L14 split submission, drafter-hidden NVMe APST keep-awake, rank-local `O_DIRECT` `ScalePin` (`732 MiB`/node, `-50%` cold IOPS), bounded 2-way LRU host-RAM `RowCache` (`256 MiB`/node, OOM-guarded), and generational in-batch deduplication (`-85% ~ -94%` total NVMe IOPS).
 - **Zero-Overhead `WEIGHT_OVERRIDE` Sidecar** ([`rank_cache.zig`](zig/src/families/dsv41/rank_cache.zig), [`weights.zig`](zig/src/families/dsv41/weights.zig)): Overwrites whole tensors and sparse expert slices directly on rank-cache upload with SHA-256 verification and `sf-disk` namespace isolation.
 - **Linux 7.0 KHO OOM Guard**: Subtracts `CmaFree` from `MemAvailable` across load/arena guards; pair with `kho=off` in GRUB on Linux 7.0+ kernels to recover ~13.3 GiB/node.
@@ -129,7 +130,7 @@ Even cables labeled **`USB4 40Gbps`** can have marginal high-frequency signal in
 
 ## Documentation & Guides
 
-- **[`docs/FITQ-OPTIMIZATION-REPORT.md`](docs/FITQ-OPTIMIZATION-REPORT.md)** — Full engineering log & profiling report (Korean, Sections 1–34): FITQ TP=2 bring-up, lossless FP8/Q4 DSpark, Linux 7.0 KHO OOM postmortem, `524K`/Vision/Unbound v2, Phase 1–7 `rocprofv3`/ISA kernel optimizations, `donnerkeule` 80G USB4-over-RDMA + Linux 7.0 `tb_ring_throttling()` backport & marginal USB4 cable forensics.
+- **[`docs/FITQ-OPTIMIZATION-REPORT.md`](docs/FITQ-OPTIMIZATION-REPORT.md)** — Full engineering log & profiling report (Korean, Sections 1–35): FITQ TP=2 bring-up, lossless FP8/Q4 DSpark, Linux 7.0 KHO OOM postmortem, `524K`/Vision/Unbound v2, Phase 1–8 `rocprofv3`/ISA kernel optimizations (including Phase 8A/8B/8C fused attention/indexer & 128K scaling), `donnerkeule` 80G USB4-over-RDMA + Linux 7.0 `tb_ring_throttling()` backport & marginal USB4 cable forensics.
 - **[`docs/DEEPSEEK-1214.md`](docs/DEEPSEEK-1214.md)** — Full FITQ-1214 setup: downloading `AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`, building rank-caches (`prepare_fitq_inputs.cpp`), generating 524K/1M RoPE tables, extracting Vision sidecars (`extract_fitq_vision.py`), deploying, and recommended agent sampling settings.
 - **[`docs/UNCENSORED.md`](docs/UNCENSORED.md)** — Generating and running the zero-overhead FITQ Q-bit Unbound v2 override from `nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`.
 - **[`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md)** — Bringing up two fresh Strix Halo boxes (OS, ROCm, USB4 dual-link, build, FITQ bundle, deploy, serve).

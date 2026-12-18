@@ -47,6 +47,27 @@ pub const AttnArgs = extern struct {
 /// tf_ds_aux_index_args. flags: 1 int64 keys, 2 (with keys) tile maxima into tmax.
 pub const IndexArgs = extern struct { q: u64, k: u64, ks: u64, w: u64, vis: u64, out: u64, tmax: u64, rows: i32, n: i32, nt: i32, flags: i32 };
 
+/// tf_ds_aux_index_dec_args. flags: 1 keys, 2 tmax, 4 has_base, 8 has_cand, 16 dead_pad, 32 cand_blocks.
+pub const IndexDecArgs = extern struct {
+    q: u64,
+    k: u64,
+    ks: u64,
+    w: u64,
+    vis: u64,
+    kb: u64,
+    cand: u64,
+    out: u64,
+    tmax: u64,
+    rows: i32,
+    n: i32,
+    nout: i32,
+    nt: i32,
+    cs: i32,
+    cb: i32,
+    flags: i32,
+    pad0: i32 = 0,
+};
+
 /// tf_ds_aux_hc_mix_args. flags: 1 posted (xo written from x, the gathered g, post and comb).
 pub const HcMixArgs = extern struct { x: u64, xo: u64, g: u64, post: u64, comb: u64, @"fn": u64, part: u64, rs: i64, rows: i32, world: i32, flags: i32, pad0: i32 = 0 };
 
@@ -192,6 +213,7 @@ pub const Which = struct {
 pub const Aux = struct {
     attn: ?gpu.Function = null,
     index: ?gpu.Function = null,
+    index_dec: ?gpu.Function = null,
     hc_mix: ?gpu.Function = null,
     hc_mix_dec: ?gpu.Function = null,
     hc_finish: ?gpu.Function = null,
@@ -207,6 +229,12 @@ pub fn indexGrid(rows: usize, nt: usize) [3]u32 {
     const groups = (rows + index_rows_wg - 1) / index_rows_wg;
     const splits = @max(1, @min(nt, index_target_wgs / groups));
     return .{ @intCast(groups), @intCast(splits), 1 };
+}
+
+/// aux.index_dec's grid: 1 row a workgroup by key-tile ranges, about 240 workgroups in all.
+pub fn indexDecGrid(rows: usize, nt: usize) [3]u32 {
+    const splits = @max(1, @min(nt, index_target_wgs / @max(rows, 1)));
+    return .{ @intCast(rows), @intCast(splits), 1 };
 }
 
 /// aux.hc_mix_pf's grid: 10 column blocks a group of 32 rows.

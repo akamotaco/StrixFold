@@ -67,14 +67,26 @@ pub const Cand = struct { mask: u64, stride: usize };
 /// index_score: q [R, IH, ID], k, w [R, IH], vis [R] -> out [R, n] fp32 scores; `keys`: int64 keys; `tmax`: tile maxima.
 pub fn indexScore(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u64, base: ?u64, keys: bool, tmax: ?u64, rowwise: bool, rows: usize, ih: usize, id: usize) !void {
     const nt = tri.cdiv(n, tile);
-    if (t.aux) |x| if (x.index) |f| if (base == null and !rowwise and k == .fp4 and ih == tri_aux.index_heads and id == tri_aux.index_dim) {
-        // aux.index_rows: the same scores (or keys and tile maxima) a row, whatever the row count
-        const flags = @as(i32, @intFromBool(keys)) | @as(i32, @intFromBool(keys and tmax != null)) << 1;
-        return t.runHip("aux.index_rows", f, tri_aux.indexGrid(rows, nt), tri_aux.IndexArgs{
-            .q = q, .k = k.codes(), .ks = k.scales(), .w = w, .vis = vis, .out = out, .tmax = tmax orelse out,
-            .rows = @intCast(rows), .n = @intCast(n), .nt = @intCast(nt), .flags = flags,
-        });
-    };
+    if (t.aux) |x| {
+        if (x.index) |f| if (base == null and !rowwise and k == .fp4 and ih == tri_aux.index_heads and id == tri_aux.index_dim) {
+            // aux.index_rows: the same scores (or keys and tile maxima) a row, whatever the row count
+            const flags = @as(i32, @intFromBool(keys)) | @as(i32, @intFromBool(keys and tmax != null)) << 1;
+            return t.runHip("aux.index_rows", f, tri_aux.indexGrid(rows, nt), tri_aux.IndexArgs{
+                .q = q, .k = k.codes(), .ks = k.scales(), .w = w, .vis = vis, .out = out, .tmax = tmax orelse out,
+                .rows = @intCast(rows), .n = @intCast(n), .nt = @intCast(nt), .flags = flags,
+            });
+        };
+        if (x.index_dec) |f| if ((rows <= tri.decode_rows or rowwise) and k == .fp4 and ih == tri_aux.index_heads and id == tri_aux.index_dim) {
+            const flags = @as(i32, @intFromBool(keys)) |
+                (@as(i32, @intFromBool(keys and tmax != null)) << 1) |
+                (@as(i32, @intFromBool(base != null)) << 2);
+            return t.runHip("aux.index_dec", f, tri_aux.indexDecGrid(rows, nt), tri_aux.IndexDecArgs{
+                .q = q, .k = k.codes(), .ks = k.scales(), .w = w, .vis = vis, .kb = base orelse vis, .cand = vis,
+                .out = out, .tmax = tmax orelse out, .rows = @intCast(rows), .n = @intCast(n), .nout = @intCast(n),
+                .nt = @intCast(nt), .cs = 0, .cb = 8, .flags = flags,
+            });
+        };
+    }
     const ot: []const u8 = if (keys) "*i64" else "*fp32";
     // tmax [R, cdiv(n, 64)] int64 (its maxima only with keys); without it the kernel gets out there
     const tm = p("TMAX", if (tmax != null) "*i64" else ot, tmax orelse out);
@@ -108,6 +120,20 @@ pub fn indexKeys(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, base: ?u
     const nt = tri.cdiv(n, tile);
     // switch "tile_skip" (served on): dead tiles skip their dots, and write no keys when only the pruned selection reads
     const skip = true;
+    const dead_pad = skip and tmax != null and prunes(n, pruned_k);
+    if (t.aux) |x| if (x.index_dec) |f| if (k == .fp4 and ih == tri_aux.index_heads and id == tri_aux.index_dim) {
+        const flags: i32 = 1 |
+            (@as(i32, @intFromBool(tmax != null)) << 1) |
+            (@as(i32, @intFromBool(base != null)) << 2) |
+            (@as(i32, @intFromBool(cand != null)) << 3) |
+            (@as(i32, @intFromBool(dead_pad)) << 4);
+        return t.runHip("aux.index_dec", f, tri_aux.indexDecGrid(rows, nt), tri_aux.IndexDecArgs{
+            .q = q, .k = k.codes(), .ks = k.scales(), .w = w, .vis = vis, .kb = base orelse vis,
+            .cand = if (cand) |m| m.mask else vis, .out = out, .tmax = tmax orelse out,
+            .rows = @intCast(rows), .n = @intCast(n), .nout = @intCast(n), .nt = @intCast(nt),
+            .cs = @intCast(if (cand) |m| m.stride else 0), .cb = @intCast(cand_block), .flags = flags,
+        });
+    };
     // the mask as u8 (cand.view(torch.uint8)), its row stride; without one vis stands in, stride 0
     const cv = if (cand) |m| p("CAND", "*u8", m.mask) else p("CAND", "*i64", vis);
     const cs: usize = if (cand) |m| m.stride else 0;
@@ -117,7 +143,7 @@ pub fn indexKeys(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, base: ?u
         cv,                    int("cs", cs),             p("TMAX", "*i64", tmax orelse out), int("nt", nt),
     }, &.{
         ci("IH", ih),                 ci("ID", id),         ci("BN", tile),   cb("PACKED", k == .fp4),      cb("HAS_BASE", base != null), t.pdlConst(),
-        cb("HAS_CAND", cand != null), ci("CB", cand_block), cb("KEYS", true), cb("HAS_TMAX", tmax != null), cb("SKIP_DEAD", skip),        cb("DEAD_PAD", skip and tmax != null and prunes(n, pruned_k)),
+        cb("HAS_CAND", cand != null), ci("CB", cand_block), cb("KEYS", true), cb("HAS_TMAX", tmax != null), cb("SKIP_DEAD", skip),        cb("DEAD_PAD", dead_pad),
     });
 }
 
@@ -125,7 +151,17 @@ pub fn indexKeys(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, base: ?u
 pub fn indexKeysCand(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, cblk: u64, cbs: usize, nblk: usize, cand_block: usize, base: ?u64, out: u64, rows: usize, ih: usize, id: usize) !void {
     std.debug.assert(rows <= tri.decode_rows);
     const nout = nblk * cand_block;
-    try t.run("_index_score_cand", .{ u(rows), tri.cdiv(nout, tile), 1 }, &.{
+    const nt_out = tri.cdiv(nout, tile);
+    if (t.aux) |x| if (x.index_dec) |f| if (k == .fp4 and ih == tri_aux.index_heads and id == tri_aux.index_dim) {
+        const flags: i32 = 1 | (@as(i32, @intFromBool(base != null)) << 2) | 32;
+        return t.runHip("aux.index_dec", f, tri_aux.indexDecGrid(rows, nt_out), tri_aux.IndexDecArgs{
+            .q = q, .k = k.codes(), .ks = k.scales(), .w = w, .vis = vis, .kb = base orelse vis,
+            .cand = cblk, .out = out, .tmax = out,
+            .rows = @intCast(rows), .n = @intCast(n), .nout = @intCast(nout), .nt = @intCast(nt_out),
+            .cs = @intCast(cbs), .cb = @intCast(cand_block), .flags = flags,
+        });
+    };
+    try t.run("_index_score_cand", .{ u(rows), nt_out, 1 }, &.{
         p("Q", "*bf16", q),               p("K", k.ty(), k.codes()), p("KS", k.ty(), k.scales()), p("Wt", "*bf16", w),
         p("VIS", "*i64", vis),            p("OUT", "*i64", out),     int("n", n),                 int("nout", nout),
         p("KB", "*i64", base orelse vis), p("CBLK", "*i32", cblk),   int("cbs", cbs),

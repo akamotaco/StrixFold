@@ -1309,3 +1309,62 @@ Phase 7 실측 텔레메트리(`speculative.proposer.rounds_by_rows` / `draft_ms
   - `tools/usb4-rdma/`에 이식 가능한 `usb4_rdma_ctl.sh`(`build`/`install`/`iommu-off`/`iommu-on`/`rollback`) + 패치 3종(`0001`/`0003`/`0005`) + 템플릿 + `README.md` 패키징.
   - `tools/dsv41-hip/llm.sh`가 부팅된 커널의 전송 모드(`RDMA` vs `TCP`)를 자동 감지하고, `node_desc` UUID로 `RDMA_DEV0`/`RDMA_DEV1`을 자동 페어링(교차/일자 배선 모두 지원)하며, 양 노드 40G 링크 속도와 `amd_iommu` 상태를 실시간 점검하도록 통합.
   - 프로덕션 `.conf` 6종(`524k`/`1m`/`wide` × `unbound`/`stock`)을 80G RDMA 보정값(`ROUND_MS`, `COLL_SLOT_KIB=41024`, `COLL_PROXY_CPU=15`)으로 전환하고 기존 TCP 원본은 `~/tfp/run/conf/tcp-backup/`에 보존.
+
+
+---
+
+## 35. Post-Phase 7 + 80G RDMA `rocprofv3` 프로파일링 · `PREFILL_SPLIT` 80G A/B · Phase 8 (8A/8B/8C) 커널 퓨전 & 장문 128K 디코드 신기록 (2026-12-18)
+
+### 35.1 Post-Phase 7 + 80G RDMA `rocprofv3` 전 구간 프로파일 (`run 20261218T144215Z`, 368,253 디스패치)
+- **프로파일 수집 절차 확립**: `first_light.sh down`은 `rank 0`을 먼저 종료해 `rank 1`이 `_exit(0)`으로 빠져나가 `rocprofv3` CSV 플러시를 생략하므로, `kill -TERM $(cat "$RUN_DIR/rank1.pid")` 선행 후 `down` 호출 + `L2_PREFETCH=0`으로 7개 윈도우(`A_ar_R1`, `B_code_mtp`, `C_par4`, `D_prefill_2k`, `E_longctx_20k`, `F_prefill_64k`, `G_decode_64k_R1`) 완전 수집.
+- **Phase 6 TCP(60G) 대비 핵심 변화**:
+  - `A_ar_R1`: `38.96 → 36.55 ms/rnd` (`-6.2%`, GPU busy `86.7%`)
+  - `D_prefill_2k`: `1,310.3 → 1,178.9 ms` (`-10.0%`, GPU busy `86.8% → 97.8%`, `Coll_Stage_Collect` `190.4 → 33.7 ms`, **5.6× 단축**)
+  - `E_longctx_20k`: `13,198.5 → 12,487.4 ms` (`-5.4%`, GPU busy `91.6% → 98.4%`)
+  - 신규 `F_prefill_64k`: `37.37s` (`99.3%` GPU busy) · `G_decode_64k_R1`: `31.78 ms/rnd` (0K→64K에서 `Attn_Index_RoPE` 증가분은 `+0.58 ms/rnd`, 단 Triton `_index_score` / `_index_score_cand`가 64K→524K에서 선형 병목).
+- **80G RDMA `TF_DS_PREFILL_SPLIT=256 vs 0` A/B (`dsv41-fitq`, SHA `c2cc4212e1ad` 100% 동일)**:
+  - `2K`: `1,555.4` vs `970.5 tok/s` (`-37.6%`) · `10K`: `1,767.8` vs `1,083.7` (`-38.7%`) · `20K`: `1,795.2` vs `1,101.9` (`-38.6%`) · `64K`: `1,775.7 (36.887s)` vs `1,098.9 tok/s (59.604s, -38.1%)`.
+  - **결론**: 80G RDMA에서도 `fillSplit`의 반-청크 RDMA 오버랩 이득이 중복 MoE 읽기 비용을 `+61%` 압도하므로 **`PREFILL_SPLIT=256` 유지 확정**.
+
+### 35.2 Phase 8 (8A / 8B / 8C) FITQ-네이티브 설계 · 중복 제거 · ISA 감사 (`kit 558e19f60906`)
+- **FITQ 양자화 적합성 & 중복 코드 감사**:
+  - 모든 변경은 **FITQ t4 회전·A8 양자화(`rot_in=256/1024`)** 및 **FP4 E2M1+E8M0 인덱서 키**에 직접 맞춘 네이티브 커널 퓨전이며, 가중치 분포·양자화 스킴을 일절 변경하지 않음 (`AR == MTP` 0-ULP, 행 불변성 100%).
+  - **공용 헬퍼 통합(중복 제거)**: `fitq_linear.hip`(`FqlBf16Rne`, `FqlRoundBf16`, `FqlRot256QuantTail`, `FqlRot1024Epilogue`), `aux_index.hip`(`stage_quarter`, `fp4x4_e8`, `score_key`), `fitq_linear.zig`(`launchT4`, `launchWoaT4`, `validateWoa`, `canFuseRmsnormRot256`, `canFuseWoaAttnParts`).
+- **구현 커널 3종 및 v1→v2 정밀 교정**:
+  1. **Phase 8A (`coll.hip` — `tf_ds_coll_stage`)**: `send`를 1회만 읽고 `tx`와 `own`에 동시 기록하는 단일-읽기 퓨전(`tf_ds_coll_copy_stage_dual`) + `address_space(1)` 글로벌 포인터(`VGPR=14`, `flat=0`, `Scratch=0`).
+     - *v1 교정*: v1의 non-temporal `tx` store 및 `coll_collect` `s_sleep(2)`는 `1–4 MiB` UMA coherent slab에서 오히려 `42–48%` 느려지고(`4 MiB: 21.28 vs 15.01 µs`), `R=1` 81회 gather에 `+0.45 ms/rnd` 회귀를 유발함을 실측 확인 → cached temporal store + 전 블록 `s_sleep(1)`로 즉시 교정.
+  2. **Phase 8B (`fitq_linear.hip` — `rmsnorm_rot_q_256` & `attn_merge_rope_rot1024`)**:
+     - `tf_ds_fitq_rmsnorm_rot_q_256_bf16` (`VGPR=79, SGPR=32, LDS=64 B, Scratch=0, flat=0`): `q_norm` RMSNorm + `wq_b` `rot_in=256` A8 양자화를 단일 패스로 융합(디코드 `round.zig` 및 프리필 `prompt.zig` 공용, 라운드당 40회 Triton `_rmsnorm` 제거, `idx_wq_b`용 `rd.qr` 동시 출력, `fmaf` 정합).
+     - `tf_ds_fitq_attn_merge_rope_rot1024` (`VGPR=68, SGPR=36, LDS=16,800 B, Scratch=0, flat=0`): `_sparse_attn_merge`(Triton) + `aux_rope_heads(inv)` + `rot_q_1024` 3개 커널을 1개로 융합해 `rd.o` VRAM 왕복 2회 및 라운드당 80회 런치 제거.
+     - *v1→v2 교정*: 구조체 `uint64_t` 포인터 전체에 `address_space(1)` 명시(`flat=0`), 512 스레드 중복 `expf` 계산을 wave 0(8 스레드) 사전계산(`s_w[8][8]`, `s_gl[8]`)으로 축소(명령어 `2,200 → 1,502`, `v_exp 18 → 2`), `fmaf` 적용으로 Triton `_sparse_attn_merge`와 FMA 순서 일치 → `code_400` SHA `e33caf596e65` 100% 비트 일치 회복.
+     - **총 디코드 런치 감축**: 라운드당 **-120 런치** (Triton **-80 런치/라운드**).
+  3. **Phase 8C (`aux_index.hip` — `tf_ds_aux_index_dec_h32_d128`)**:
+     - `VGPR=172, SGPR=58, LDS=35,360 B (kc[2][64][136] + s_half[2][64] 더블버퍼링), Scratch=0`.
+     - Wave32 WMMA + `stage_quarter` 공유 디코더로 Triton `_index_score`(base/cand/tmax/dead_pad) 및 `_index_score_cand`(cand_blocks)를 완전 대체. 5종 차분 GPU 테스트(비-64배수 `N=1000`, `vis=0`, `dead_pad`, `cand_blocks`, 0-ULP split/row 불변성) 전원 PASS.
+- **검증 영수증**: `test-dsv41-hip-host` PASS (`sameLayout`, `expectPacked`, `registry.json` 스펙, `isa-lint` 90개 커널 `0` 오류, `no-cuda` PASS), `run_gpu_tests.sh` (`smoke=0`, `abi=0`, `glue=0` PASS).
+
+### 35.3 Phase 8 v2 (`kit 558e19f60906`) 2노드 80G RDMA A/B 실측 결과
+- **단문 / MTP / 동시성 (`Unbound v2 524K`, `bench_phase4.py`)**:
+
+| 벤치마크 (`temperature=0`) | Phase 7 (80G RDMA #4) | **Phase 8 v2 (`kit 558e19f60906`)** | 변화 |
+|---|---:|---:|---:|
+| **`ar_R1_code` (Pass 2, AR 120t)** | `33.65 tok/s` (`aad274f2108c`) | **`33.82 tok/s`** (`aad274f2108c`, 100% 일치) | **`+0.5%` (신기록)** |
+| **`AR_N1..N4` (sum tok/s)** | `33.64 / 49.90 / 62.15 / 71.48` | **`33.83 / 50.18 / 62.21 / 71.53`** | **전 행 신기록 (불변성 100%)** |
+| **`code_400` (`e33caf596e65` 일치)** | `62.46 ms/rnd` (`85.41 tok/s`) | **`62.20 ms/rnd`** (`83.32 tok/s`, SHA 100% 일치) | **`-0.26 ms/rnd` (신기록)** |
+| **`prose_372` / `korean_200` (MTP)** | `44.10` / `48.60 tok/s` | **`46.98`** / **`52.48 tok/s`** | **`+6.5%` / `+8.0%`** |
+| **`par2_200` / `par4_200` (agg wall)** | `66.49` / `88.82 tok/s` | **`68.59`** / **`89.37 tok/s`** | **`+3.2%` / `+0.6%` (신기록)** |
+| **`rounds_by_rows` (`R=1/2/3/4`)** | `30.21 / 37.55 / 42.43 / 48.13 ms` | **`30.09 / 37.42 / 42.34 / 47.08 ms`** | **`-0.12 ~ -1.05 ms/rnd` (신기록)** |
+| **`draft_ms`** | `5.51 ms` | **`5.48 ms`** | `-0.03 ms` |
+
+- **장문 2K~128K 컨텍스트 스위프 (`Stock 524K`, `dsv41-fitq`, `tg128`, Phase 8C `aux_index_dec` 실증)**:
+
+| 컨텍스트 깊이 (`tg128`) | Phase 7 AR (Triton `_index_score`) | **Phase 8 v2 AR (`aux_index_dec` + 8B)** | **Phase 8 v2 MTP (`tg128`, 캐시 적중 TTFT)** |
+|---|---:|---:|---:|
+| **2K** (`2,035t`) | `32.70 tok/s` (`30.58 ms`) | **`32.97 tok/s`** (`30.33 ms`, `-0.25 ms`) | — |
+| **8K** (`8,178t`) | `32.88 tok/s` (`30.41 ms`) | **`33.12 tok/s`** (`30.19 ms`, `-0.22 ms`) | `50.28 tok/s` (`1.34 s`) |
+| **16K** (`16,362t`) | `32.70 tok/s` (`30.58 ms`) | **`32.95 tok/s`** (`30.35 ms`, `-0.23 ms`) | `50.70 tok/s` (`1.33 s`) |
+| **32K** (`32,753t`) | `32.54 tok/s` (`30.73 ms`) | **`32.81 tok/s`** (`30.48 ms`, `-0.25 ms`) | `46.73 tok/s` (`1.37 s`) |
+| **64K** (`65,502t`) | `32.33 tok/s` (`30.93 ms`) | **`32.63 tok/s`** (`30.64 ms`, `-0.29 ms`) | `50.99 tok/s` (`1.42 s`, `47.1k tok/s` eff.) |
+| **128K** (`131,062t`) | *(미측정)* | **`32.32 tok/s`** (**`30.94 ms`** — Phase 7 64K와 동률!) | **`49.68 tok/s`** (`1.54 s`, `88.1k tok/s` eff., `129k` 캐시 적중) |
+
+- **핵심 의의**: `2K → 128K` (**64배** 컨텍스트 확장) 동안 순수 AR TPOT 증가가 단 **`+0.61 ms` (`30.33 → 30.94 ms`, 1K 토큰당 `4.8 µs`)**에 불과하며, **128K 디코드 속도가 기존 Phase 7의 64K 속도와 동일** 수준에 도달. 전 테스트 `host = 0`, 양 노드 RDMA `rx_lost_frames = 0`.

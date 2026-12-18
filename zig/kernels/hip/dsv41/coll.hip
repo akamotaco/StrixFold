@@ -28,18 +28,50 @@ __device__ __forceinline__ void tf_ds_coll_fail(tf_ds_coll_shared* s) {
     __hip_atomic_compare_exchange_strong(&s->abort, &idle, 2u, __ATOMIC_RELEASE, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-// Copies `bytes` (any size; 16-byte words where both ends allow it) with the whole grid.
+// Copies `bytes` (any size; 16-byte global words where both ends allow it) with the whole grid.
+typedef uint32_t tf_ds_u32x4 __attribute__((ext_vector_type(4)));
+#define TF_COLL_GLOBAL __attribute__((address_space(1)))
+
 __device__ __forceinline__ void tf_ds_coll_copy(uint8_t* dst, const uint8_t* src, uint64_t bytes) {
     const uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     const uint64_t step = (uint64_t)gridDim.x * blockDim.x;
     if ((((uintptr_t)dst | (uintptr_t)src) & 15) == 0) {
-        const uint64_t n16 = bytes / 16;
-        const uint4* s4 = reinterpret_cast<const uint4*>(src);
-        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        const uint64_t n16 = bytes >> 4;
+        const TF_COLL_GLOBAL tf_ds_u32x4* __restrict__ s4 = (const TF_COLL_GLOBAL tf_ds_u32x4*)(uintptr_t)src;
+        TF_COLL_GLOBAL tf_ds_u32x4* __restrict__ d4 = (TF_COLL_GLOBAL tf_ds_u32x4*)(uintptr_t)dst;
         for (uint64_t i = tid; i < n16; i += step) d4[i] = s4[i];
-        for (uint64_t i = n16 * 16 + tid; i < bytes; i += step) dst[i] = src[i];
+        for (uint64_t i = (n16 << 4) + tid; i < bytes; i += step) dst[i] = src[i];
     } else {
         for (uint64_t i = tid; i < bytes; i += step) dst[i] = src[i];
+    }
+}
+
+// Phase 8A: fused single-read cached stage copy (reads `send` once, writes `tx` and `own` in one pass).
+// Note: cached temporal store beats non-temporal store across 20 KiB - 4 MiB on gfx1151 UMA coherent slab.
+__device__ __forceinline__ void tf_ds_coll_copy_stage_dual(uint8_t* tx, uint8_t* own, const uint8_t* send, uint64_t bytes) {
+    const uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t step = (uint64_t)gridDim.x * blockDim.x;
+    if ((((uintptr_t)tx | (uintptr_t)own | (uintptr_t)send) & 15) == 0) {
+        const uint64_t n16 = bytes >> 4;
+        const TF_COLL_GLOBAL tf_ds_u32x4* __restrict__ s4 = (const TF_COLL_GLOBAL tf_ds_u32x4*)(uintptr_t)send;
+        TF_COLL_GLOBAL tf_ds_u32x4* __restrict__ t4 = (TF_COLL_GLOBAL tf_ds_u32x4*)(uintptr_t)tx;
+        TF_COLL_GLOBAL tf_ds_u32x4* __restrict__ o4 = (TF_COLL_GLOBAL tf_ds_u32x4*)(uintptr_t)own;
+        for (uint64_t i = tid; i < n16; i += step) {
+            const tf_ds_u32x4 v = s4[i];
+            t4[i] = v;
+            o4[i] = v;
+        }
+        for (uint64_t i = (n16 << 4) + tid; i < bytes; i += step) {
+            const uint8_t v = send[i];
+            tx[i] = v;
+            own[i] = v;
+        }
+    } else {
+        for (uint64_t i = tid; i < bytes; i += step) {
+            const uint8_t v = send[i];
+            tx[i] = v;
+            own[i] = v;
+        }
     }
 }
 
@@ -67,8 +99,8 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_coll_stage(tf_ds_coll_sh
     if (!go) return;
     const uint64_t q = q_s;
     const uint32_t slot = (uint32_t)(q % nslot);
-    tf_ds_coll_copy(tx + (uint64_t)slot * slot_bytes, send, bytes);
-    if (own != send) tf_ds_coll_copy(own, send, bytes);
+    if (own != send) tf_ds_coll_copy_stage_dual(tx + (uint64_t)slot * slot_bytes, own, send, bytes);
+    else tf_ds_coll_copy(tx + (uint64_t)slot * slot_bytes, send, bytes);
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {

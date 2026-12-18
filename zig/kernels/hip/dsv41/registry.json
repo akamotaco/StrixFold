@@ -95,7 +95,8 @@
    "owner": "w-tri",
    "kit": "dsv41",
    "kernels": [
-    {"id": "aux.index_rows", "symbol": "tf_ds_aux_index_rows_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"}
+    {"id": "aux.index_rows", "symbol": "tf_ds_aux_index_rows_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
+    {"id": "aux.index_dec", "symbol": "tf_ds_aux_index_dec_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"}
    ]
   },
   {
@@ -201,7 +202,9 @@
    "kernels": [
     {"id": "fitq.lin.rot_q_128", "symbol": "tf_ds_fitq_rot_q_128_bf16", "block": [256, 1, 1], "numerics": "fitq_a8_rot128"},
     {"id": "fitq.lin.rot_q_256", "symbol": "tf_ds_fitq_rot_q_256_bf16", "block": [256, 1, 1], "numerics": "fitq_a8_rot256"},
+    {"id": "fitq.lin.rmsnorm_rot_q_256", "symbol": "tf_ds_fitq_rmsnorm_rot_q_256_bf16", "block": [256, 1, 1], "numerics": "fitq_a8_rot256"},
     {"id": "fitq.lin.rot_q_1024", "symbol": "tf_ds_fitq_rot_q_1024_bf16", "block": [512, 1, 1], "numerics": "fitq_a8_rot1024"},
+    {"id": "fitq.lin.attn_merge_rope_rot1024", "symbol": "tf_ds_fitq_attn_merge_rope_rot1024", "block": [512, 1, 1], "numerics": "fitq_a8_rot1024"},
     {"id": "fitq.lin.rot_f32_1024", "symbol": "tf_ds_fitq_rot_f32_1024_bf16", "block": [640, 1, 1], "numerics": "fitq_f32_rot1024"},
     {"id": "fitq.lin.dec_t4_f32", "symbol": "tf_ds_fitq_lin_dec_t4_f32", "block": [512, 1, 1], "numerics": "fitq_t4_linear_row_invariant"},
     {"id": "fitq.lin.dec_t4_bf16", "symbol": "tf_ds_fitq_lin_dec_t4_bf16", "block": [512, 1, 1], "numerics": "fitq_t4_linear_row_invariant"},
