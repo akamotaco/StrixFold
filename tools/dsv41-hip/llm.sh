@@ -88,6 +88,116 @@ ensure_https_proxy() {
   ssh "$NODE0_SSH" "systemctl --user is-active --quiet strixfold-https-proxy.service || systemctl --user start strixfold-https-proxy.service"
 }
 
+detect_transport() {
+  if ls /sys/class/infiniband/usb4_rdma* >/dev/null 2>&1; then
+    echo "rdma"
+  elif ip link show thunderbolt0 >/dev/null 2>&1; then
+    echo "tcp"
+  else
+    echo "none"
+  fi
+}
+
+find_rdma_pair() {
+  local peer_desc local_desc
+  peer_desc=$(ssh "$NODE0_SSH" 'for d in /sys/class/infiniband/usb4_rdma*; do [ -e "$d" ] && echo "$(basename "$d") $(cat "$d/node_desc")"; done' 2>/dev/null || true)
+  local_desc=$(for d in /sys/class/infiniband/usb4_rdma*; do [ -e "$d" ] && echo "$(basename "$d") $(cat "$d/node_desc")"; done 2>/dev/null || true)
+  python3 - "$peer_desc" "$local_desc" <<'PY'
+import sys, re
+def parse(txt):
+    out = []
+    for line in txt.splitlines():
+        m = re.match(r'(\S+)\s+tbv\s+l=(\S+)\s+r=(\S+)\s+lane=(\d+)', line.strip())
+        if m:
+            out.append((m.group(1), m.group(2), m.group(3), int(m.group(4))))
+    return out
+peer, loc = parse(sys.argv[1]), parse(sys.argv[2])
+for pd, pl, pr, plane in peer:
+    if plane != 0:
+        continue
+    for ld, ll, lr, llane in loc:
+        if llane == 0 and pl == lr and pr == ll:
+            print(f"{pd} {ld}")
+            sys.exit(0)
+if peer and loc:
+    print(f"{peer[0][0]} {loc[0][0]}")
+PY
+}
+
+show_usb4_speeds() {
+  local cmd='cnt=0; ok40=0; out=""
+  for d in /sys/bus/thunderbolt/devices/*-*; do
+    [ -f "$d/rx_speed" ] || continue
+    cnt=$((cnt + 1))
+    rx=$(cat "$d/rx_speed" 2>/dev/null || echo "?")
+    rxl=$(cat "$d/rx_lanes" 2>/dev/null || echo "?")
+    tx=$(cat "$d/tx_speed" 2>/dev/null || echo "?")
+    txl=$(cat "$d/tx_lanes" 2>/dev/null || echo "?")
+    if [ "$rx" = "20.0 Gb/s" ] && [ "$rxl" = "2" ] && [ "$tx" = "20.0 Gb/s" ] && [ "$txl" = "2" ]; then
+      ok40=$((ok40 + 1))
+      out="${out}$(basename "$d")(40G) "
+    else
+      out="${out}$(basename "$d")(WARN:${rx}x${rxl}/${tx}x${txl}) "
+    fi
+  done
+  printf "%d|%d|%s\n" "$cnt" "$ok40" "${out% }"'
+  local r1 r0 c1 ok1 s1 c0 ok0 s0
+  r1=$(bash -c "$cmd" 2>/dev/null || echo "0|0|")
+  r0=$(ssh "$NODE0_SSH" "$cmd" 2>/dev/null || echo "0|0|")
+  IFS='|' read -r c1 ok1 s1 <<< "$r1"
+  IFS='|' read -r c0 ok0 s0 <<< "$r0"
+  echo "  링크 속도: node1=[${s1:-없음}] | node0=[${s0:-없음}]"
+  if [ "${c1:-0}" -lt 2 ] || [ "${ok1:-0}" -lt 2 ] || [ "${c0:-0}" -lt 2 ] || [ "${ok0:-0}" -lt 2 ]; then
+    warn "USB4 링크가 정상 40G + 40G (80 Gbps) 상태가 아닙니다! (케이블 불량/접촉 이슈 또는 HW 점검 필요)"
+    warn "  정밀 점검: ~/ai/StrixFold/tools/dsv41-hip/usb4_cable_test.sh"
+  fi
+}
+
+apply_transport_to_conf() {
+  local conf=$1 mode=$2
+  if [ "$mode" = "rdma" ]; then
+    local pair dev0 dev1
+    pair=$(find_rdma_pair)
+    read -r dev0 dev1 <<< "$pair"
+    dev0="${dev0:-usb4_rdma0}"
+    dev1="${dev1:-usb4_rdma0}"
+    sed -i \
+      -e "s|^RANK0_HOST=.*|RANK0_HOST=${NODE0_SSH}|" \
+      -e 's|^MASTER_IP=.*|MASTER_IP=10.42.0.1|' \
+      -e 's|^TRANSPORT=.*|TRANSPORT=rdma|' \
+      -e "s|^RDMA_DEV0=.*|RDMA_DEV0=${dev0}|" \
+      -e "s|^RDMA_DEV1=.*|RDMA_DEV1=${dev1}|" \
+      -e 's|^RDMA_GID=.*|RDMA_GID=1|' \
+      -e 's|^TP_STRIPE=.*|TP_STRIPE=|' \
+      -e 's|^COLL_KIND=.*|COLL_KIND=rdma|' \
+      -e 's|^COLL_PROXY_CPU=.*|COLL_PROXY_CPU=15|' \
+      -e 's|^ENGINE_CPUS=.*|ENGINE_CPUS=0-5,8-14,16-21,24-31|' \
+      -e 's|^COLL_SLOT_KIB=.*|COLL_SLOT_KIB=41024|' \
+      -e 's|^COLL_PROXY_STRIPE_KIB=.*|COLL_PROXY_STRIPE_KIB=0|' \
+      -e 's|^ROUND_MS=.*|ROUND_MS=30.2,37.6,42.4,47.8,52.3,54.4,58.6,62.8,66.9,71.0,74.8,78.4,81.9,85.3,88.6,91.9|' \
+      -e 's|^DRAFT_MS=.*|DRAFT_MS=5.5|' \
+      "$conf"
+  else
+    sed -i \
+      -e 's|^RANK0_HOST=.*|RANK0_HOST=node0|' \
+      -e 's|^MASTER_IP=.*|MASTER_IP=10.40.0.1|' \
+      -e 's|^TRANSPORT=.*|TRANSPORT=tcp|' \
+      -e 's|^RDMA_DEV0=.*|RDMA_DEV0=|' \
+      -e 's|^RDMA_DEV1=.*|RDMA_DEV1=|' \
+      -e 's|^RDMA_GID=.*|RDMA_GID=3|' \
+      -e 's|^TP_STRIPE=.*|TP_STRIPE=10.40.1.1|' \
+      -e 's|^COLL_KIND=.*|COLL_KIND=proxy|' \
+      -e 's|^COLL_PROXY_CPU=.*|COLL_PROXY_CPU=6|' \
+      -e 's|^COLL_PROXY_CPU2=.*|COLL_PROXY_CPU2=7|' \
+      -e 's|^ENGINE_CPUS=.*|ENGINE_CPUS=0-5,8-21,24-31|' \
+      -e 's|^COLL_SLOT_KIB=.*|COLL_SLOT_KIB=4352|' \
+      -e 's|^COLL_PROXY_STRIPE_KIB=.*|COLL_PROXY_STRIPE_KIB=16|' \
+      -e 's|^ROUND_MS=.*|ROUND_MS=30.0,37.9,42.4,47.8,52.3,56.6,60.6,64.6,68.6,72.6,76.5,80.2,83.8,87.3,90.8,94.2|' \
+      -e 's|^DRAFT_MS=.*|DRAFT_MS=5.4|' \
+      "$conf"
+  fi
+}
+
 cmd_status() {
   echo "============================================================"
   echo " StrixFold 2노드 클러스터 상태"
@@ -131,11 +241,26 @@ cmd_status() {
     warn "프록시 중지됨 (start 시 자동 기동됨)"
   fi
 
-  echo "[3] USB4 고속 직결 링크 (thunderbolt0 / thunderbolt1):"
-  local p0_ok="FAIL" p1_ok="FAIL"
-  ping -c1 -W1 10.40.0.1 >/dev/null 2>&1 && p0_ok="OK (10.40.0.1)"
-  ping -c1 -W1 10.40.1.1 >/dev/null 2>&1 && p1_ok="OK (10.40.1.1)"
-  echo "  thunderbolt0: ${p0_ok} | thunderbolt1: ${p1_ok}"
+  local tr_mode
+  tr_mode=$(detect_transport)
+  echo "[3] USB4 고속 직결 링크 (감지 모드: ${tr_mode^^}):"
+  if [ "$tr_mode" = "rdma" ]; then
+    local ctrl_ok="FAIL" pair dev0 dev1 iommu1 iommu0
+    ping -c1 -W1 10.42.0.1 >/dev/null 2>&1 && ctrl_ok="OK (10.42.0.1)"
+    pair=$(find_rdma_pair)
+    read -r dev0 dev1 <<< "$pair"
+    iommu1=$(grep -qw 'amd_iommu=off' /proc/cmdline && echo "off" || echo "on")
+    iommu0=$(ssh "$NODE0_SSH" "grep -qw 'amd_iommu=off' /proc/cmdline && echo off || echo on")
+    echo "  전송 방식: USB4-over-RDMA (donnerkeule) | 10GbE 제어망: ${ctrl_ok}"
+    echo "  RDMA 페어: node0=${dev0:-?} <-> node1=${dev1:-?} | amd_iommu: node1=${iommu1}, node0=${iommu0}"
+  else
+    local p0_ok="FAIL" p1_ok="FAIL"
+    ping -c1 -W1 10.40.0.1 >/dev/null 2>&1 && p0_ok="OK (10.40.0.1)"
+    ping -c1 -W1 10.40.1.1 >/dev/null 2>&1 && p1_ok="OK (10.40.1.1)"
+    echo "  전송 방식: USB4 Dual TCP (thunderbolt_net)"
+    echo "  thunderbolt0: ${p0_ok} | thunderbolt1: ${p1_ok}"
+  fi
+  show_usb4_speeds
   echo -n "  node1 H2H: "; [ -f /run/gtr9-usb4-h2h.applied ] && echo "적용됨" || echo "미적용 (재부팅 직후라면 확인 필요)"
   echo -n "  node0 H2H: "; ssh "$NODE0_SSH" "[ -f /run/gtr9-usb4-h2h.applied ] && echo 적용됨 || echo 미적용"
 
@@ -341,17 +466,40 @@ cmd_start() {
     exit 1
   fi
 
-  # 1. USB4 링크 확인
-  info "USB4 직결 링크 확인 중..."
-  if ! ping -c1 -W2 10.40.0.1 >/dev/null 2>&1; then
-    err "thunderbolt0 (10.40.0.1) 응답 없음! USB4 케이블 연결 및 'sudo gtr9-usb4-h2h apply'를 확인하세요."
+  # 1. USB4 링크 확인 (RDMA / TCP 자동 감지 및 설정 정합)
+  local tr_mode
+  tr_mode=$(detect_transport)
+  info "USB4 직결 링크 확인 중... (감지 모드: ${tr_mode^^})"
+  if [ "$tr_mode" = "rdma" ]; then
+    if ! ping -c1 -W2 10.42.0.1 >/dev/null 2>&1; then
+      err "RDMA 제어망 10GbE (10.42.0.1) 응답 없음! 노드 간 직결 이더넷 케이블을 확인하세요."
+      exit 1
+    fi
+    local pair dev0 dev1
+    pair=$(find_rdma_pair)
+    read -r dev0 dev1 <<< "$pair"
+    if [ -z "$dev0" ] || [ -z "$dev1" ]; then
+      err "양 노드에서 usb4_rdma* 페어를 찾을 수 없습니다! USB4 케이블 및 thunderbolt_ibverbs 모듈을 확인하세요."
+      exit 1
+    fi
+    apply_transport_to_conf "$conf" "rdma"
+    ok "USB4-over-RDMA 정상 (제어망 10.42.0.1, 페어 node0=${dev0} <-> node1=${dev1})"
+  elif [ "$tr_mode" = "tcp" ]; then
+    if ! ping -c1 -W2 10.40.0.1 >/dev/null 2>&1; then
+      err "thunderbolt0 (10.40.0.1) 응답 없음! USB4 케이블 연결 및 'sudo gtr9-usb4-h2h apply'를 확인하세요."
+      exit 1
+    fi
+    if ! ping -c1 -W2 10.40.1.1 >/dev/null 2>&1; then
+      warn "thunderbolt1 (10.40.1.1) 미응답 — 단일 링크 상태일 수 있습니다 (케이블 확인 권장)."
+    else
+      ok "USB4 듀얼 TCP 링크(10.40.0.1 / 10.40.1.1) 정상"
+    fi
+    apply_transport_to_conf "$conf" "tcp"
+  else
+    err "USB4 RDMA(usb4_rdma*)와 TCP(thunderbolt0) 모두 감지되지 않았습니다! 케이블 및 드라이버를 확인하세요."
     exit 1
   fi
-  if ! ping -c1 -W2 10.40.1.1 >/dev/null 2>&1; then
-    warn "thunderbolt1 (10.40.1.1) 미응답 — 단일 링크 상태일 수 있습니다 (케이블 확인 권장)."
-  else
-    ok "USB4 듀얼 링크(10.40.0.1 / 10.40.1.1) 정상"
-  fi
+  show_usb4_speeds
 
   # 2. H2H 상태 확인 (미적용 시 경고)
   if [ ! -f /run/gtr9-usb4-h2h.applied ] || ! ssh "$NODE0_SSH" "[ -f /run/gtr9-usb4-h2h.applied ]"; then
@@ -461,6 +609,17 @@ if usage: print("  토큰:", usage)
 }
 
 interactive_menu() {
+  local loc_ok40=0
+  for d in /sys/bus/thunderbolt/devices/*-*; do
+    [ -f "$d/rx_speed" ] || continue
+    if [ "$(cat "$d/rx_speed" 2>/dev/null)" = "20.0 Gb/s" ] && [ "$(cat "$d/rx_lanes" 2>/dev/null)" = "2" ] && \
+       [ "$(cat "$d/tx_speed" 2>/dev/null)" = "20.0 Gb/s" ] && [ "$(cat "$d/tx_lanes" 2>/dev/null)" = "2" ]; then
+      loc_ok40=$((loc_ok40 + 1))
+    fi
+  done
+  if [ "$loc_ok40" -lt 2 ]; then
+    warn "USB4 링크가 정상 40G + 40G (80 Gbps) 상태가 아닙니다! (현재 40G 링크 ${loc_ok40}개 — 케이블 불량/접촉 이슈 또는 HW 점검 필요)"
+  fi
   echo ""
   echo "============================================================"
   echo "  StrixFold DeepSeek-V4.1-Flash-1214 제어 메뉴"

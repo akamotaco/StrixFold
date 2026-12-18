@@ -1290,3 +1290,22 @@ Phase 7 실측 텔레메트리(`speculative.proposer.rounds_by_rows` / `draft_ms
 - **행별 텔레메트리 (`rounds_by_rows`)**: `R=1` `30.39 ms` (`CPU 15` 분리 `-0.55 ms`), `R=2/3` `37.93 / 42.59 ms`, **`R=4` `47.54 ms`** (TCP `47.80` 역전, RDMA #2 대비 `-2.67 ms`), **`R=6` `55.21 ms`** (TCP `56.60` 대비 **`-1.39 ms/rnd`**, RDMA #2 대비 **`-3.27 ms/rnd`**), `draft_ms` `5.51 ms`.
 - **무결성**: 전 14개 케이스 SHA 100% 일치, 전체 `145,979`회 gather 중 `host = 0`, 벤치마크 종료 후 양 노드 8개 레일 `rx_lost_frames = 0 / 0 / 0 / 0 / 0 / 0 / 0 / 0`, `40G + 40G` 링크 유지.
 - **후속 검증 항목**: (1) `#1 + #3` 케이블 재부팅 후 `40G + 40G` 자동 협상 유지 검증, (2) 선택적 `amd_iommu=off` + RDMA `ROUND_MS` 재보정 추가 이득 확인, (3) `README.md`에 **옵션 1(USB4 2개 TCP)** vs **옵션 2(USB4 2개 + 직결 이더넷 RDMA)** 선택 가이드 제공.
+
+### 34.4 재부팅 영속성 검증 (2/2 연속 통과) · `amd_iommu=off` RDMA 4차 신기록 · 단일 레포 프로덕션 통합
+- **방안 A (순수 재부팅 검증)**: `#1 + #3` 케이블을 건드리지 않은 채 양 노드 재부팅 → `gtr9-usb4-h2h`, `tb_ring_throttling()`, `thunderbolt_ibverbs`, `10GbE (10.42.0.1/2)` 및 **`40G + 40G` 자동 협상 100% 통과**, 재부팅 직후 `usb4_cable_test.sh` **`74.20` 단방향 / `103.55 Gbps` 양방향, `rx_lost_frames = +0` (`RESULT: PASS`)** 확인 → "GTR9 Pro 부팅 시 40+20 고질병" 가설 완전 종결.
+- **방안 B (`amd_iommu=off` 적용 — 원 제안: `gufo-org/donnerkeule` Federico Izzo [`docs/STRIX_HALO_BOARDS.md`](https://github.com/gufo-org/donnerkeule/blob/main/docs/STRIX_HALO_BOARDS.md), `/etc/default/grub.d/95-usb4-rdma-iommu.cfg` 1파일 드롭인)**:
+  - 2회 연속 재부팅 `40G + 40G` 자동 협상 + `IOMMU groups: 0` + `/dev/kfd` 정상.
+  - **`perftest` 대역폭 추가 점프**: `4 MiB` 양방향 `103.55 →` **`115.29 Gbps` (`+11.3%`)**, `1 MiB` 양방향 `101.11 →` **`110.10 Gbps`**, 지연 `64 B` `8.33 µs` / `20 KiB` `15.76 µs` / `120 KiB` `32.48 µs` / `320 KiB` `63.00 µs`, 8개 레일 **`rx_lost_frames = +0`**.
+  - **StrixFold RDMA 4차 실측 (`Unbound v2 524K`, 전 종목 무패 + 신기록 싹쓸이)**:
+    - **`code_400`**: `84.71 →` **`85.19 / 85.41 tok/s`** (**85+ 돌파!**, Phase 7 TCP `83.36` 대비 **`+2.5%`**)
+    - **`ar_R1_code`**: `33.45 →` **`33.12 / 33.65 tok/s`** (TCP `33.60` 추월)
+    - **`prose_372` / `korean_200`**: **`44.10 / 44.10`** · **`48.72 / 48.60 tok/s`** (TCP 동률~우위, 단문 TTFT `0.158–0.191 s` **`-40~55 ms` 단축**)
+    - **`par2_200`**: **`96.82 / 66.49 tok/s`** (`+2.8% / +2.2%`) · **`par4_200`**: **`118.72 / 88.83 tok/s`** (`agg +2.6%`)
+    - **`AR_N1..4`**: **`33.64 / 49.90 (46.08) / 62.15 (56.63) / 71.48 (64.84)`** (`N=2/3/4` 전 구간 신기록)
+    - **`prefill_2k`**: **`1.1206–1.1228 s` (`1,801 tok/s`, 1,800+ 돌파!, `host 0`)** (TCP 대비 **`+3.1%`**)
+    - 실측 `rounds_by_rows`: `R=1` `30.21 ms` · `R=2` `37.55 ms` · `R=3` `42.43 ms` · **`R=6` `54.40 ms`** (TCP 대비 `-2.20 ms/rnd`) · **`par4 (R=16)` `91.91 ms`** (TCP 대비 `-2.3 ms/rnd`) · `draft_ms` `5.51 ms`.
+    - 무결성: `150,943`회 gather 중 `host = 0`, 8개 레일 `rx_lost_frames = 0`, 전 종목 SHA 100% 일치.
+- **단일 저장소(`main` 브랜치) 통합 완료**:
+  - `tools/usb4-rdma/`에 이식 가능한 `usb4_rdma_ctl.sh`(`build`/`install`/`iommu-off`/`iommu-on`/`rollback`) + 패치 3종(`0001`/`0003`/`0005`) + 템플릿 + `README.md` 패키징.
+  - `tools/dsv41-hip/llm.sh`가 부팅된 커널의 전송 모드(`RDMA` vs `TCP`)를 자동 감지하고, `node_desc` UUID로 `RDMA_DEV0`/`RDMA_DEV1`을 자동 페어링(교차/일자 배선 모두 지원)하며, 양 노드 40G 링크 속도와 `amd_iommu` 상태를 실시간 점검하도록 통합.
+  - 프로덕션 `.conf` 6종(`524k`/`1m`/`wide` × `unbound`/`stock`)을 80G RDMA 보정값(`ROUND_MS`, `COLL_SLOT_KIB=41024`, `COLL_PROXY_CPU=15`)으로 전환하고 기존 TCP 원본은 `~/tfp/run/conf/tcp-backup/`에 보존.

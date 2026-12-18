@@ -1,0 +1,26 @@
+ibdev: populate wc.byte_len for multi-fragment RDMA_WRITE_WITH_IMM completions
+
+Single-frame (tbv_rx_data_frame) and reorder-fast (tbv_rx_reorder_complete)
+RDMA_WRITE_WITH_IMM completions set wc.byte_len, but the two multi-fragment
+completion paths (tbv_rx_reorder_apply_write and tbv_rx_write_finish_locked)
+leave wc.byte_len = 0. Strict verbs consumers (including StrixFold rdma_core.zig)
+validate wc.byte_len == wire_len on IB_WC_RECV_RDMA_WITH_IMM.
+
+--- a/kernel/ibdev.c	2026-12-18 01:32:13.154842065 +0000
++++ b/kernel/ibdev.c	2026-12-18 01:32:13.155031705 +0000
+@@ -6196,6 +6196,7 @@
+ 				    IB_WC_RECV_RDMA_WITH_IMM :
+ 				    IB_WC_RECV;
+ 		wc.qp = &tqp->base;
++		wc.byte_len = status == IB_WC_SUCCESS ? msg->total_len : 0;
+ 		wc.src_qp = msg->src_qp;
+ 		wc.pkey_index = 0;
+ 		wc.port_num = 1;
+@@ -7008,6 +7009,7 @@
+ 				    IB_WC_RECV_RDMA_WITH_IMM :
+ 				    IB_WC_RECV;
+ 		wc.qp = &tqp->base;
++		wc.byte_len = status == IB_WC_SUCCESS ? wrx->received : 0;
+ 		wc.src_qp = src_qp;
+ 		wc.pkey_index = 0;
+ 		wc.port_num = 1;

@@ -1,0 +1,65 @@
+thunderbolt: Clear the ring interrupt status in ring_work() (Linux 7.0 backport)
+
+Linux 7.0 adaptation of donnerkeule thunderbolt-ringfix patch 0003 (applied on
+top of 0002): Linux 7.0's ring_work() does not yet have wake_up(&ring->wait).
+
+--- a/drivers/thunderbolt/nhi.c	2026-12-18 01:32:13.181843413 +0000
++++ b/drivers/thunderbolt/nhi.c	2026-12-18 01:32:13.182182735 +0000
+@@ -271,6 +271,8 @@
+  * Otherwise we collect all completed frame from the ring buffer, write new
+  * frame to the ring buffer and invoke the callbacks for the completed frames.
+  */
++static void ring_clear_msix(const struct tb_ring *ring);
++
+ static void ring_work(struct work_struct *work)
+ {
+ 	struct tb_ring *ring = container_of(work, typeof(*ring), work);
+@@ -278,7 +280,10 @@
+ 	bool canceled = false;
+ 	unsigned long flags;
+ 	LIST_HEAD(done);
++	bool cleared = !(ring->irq > 0 && !ring->start_poll &&
++			 !(ring->nhi->quirks & QUIRK_AUTO_CLEAR_INT));
+ 
++again:
+ 	spin_lock_irqsave(&ring->lock, flags);
+ 
+ 	if (!ring->running) {
+@@ -319,6 +324,13 @@
+ 		if (frame->callback)
+ 			frame->callback(ring, frame, canceled);
+ 	}
++
++	if (!cleared) {
++		cleared = true;
++		ring_clear_msix(ring);
++		ioread32(ring->nhi->iobase + REG_RING_INTERRUPT_BASE);
++		goto again;
++	}
+ }
+ 
+ int __tb_ring_enqueue(struct tb_ring *ring, struct ring_frame *frame)
+@@ -444,13 +456,6 @@
+ 		iowrite32(BIT(bit), ring->nhi->iobase + REG_RING_INT_CLEAR +
+ 			  4 * (ring->nhi->hop_count / 32));
+ 
+-	/*
+-	 * Flush the posted write before ring_work() looks at the
+-	 * descriptors. Otherwise the clear can take effect after the next
+-	 * frame has completed and clear its status too, and that frame
+-	 * never raises an interrupt.
+-	 */
+-	ioread32(ring->nhi->iobase + REG_RING_INTERRUPT_BASE);
+ }
+ 
+ static irqreturn_t ring_msix(int irq, void *data)
+@@ -458,7 +463,8 @@
+ 	struct tb_ring *ring = data;
+ 
+ 	spin_lock(&ring->nhi->lock);
+-	ring_clear_msix(ring);
++	if (ring->start_poll)
++		ring_clear_msix(ring);
+ 	spin_lock(&ring->lock);
+ 	__ring_interrupt(ring);
+ 	spin_unlock(&ring->lock);

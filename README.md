@@ -24,14 +24,14 @@ cd ~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw && sha256sum -c model.fitq.s
 
 Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X each, SMU H2H, ROCm 10.1 / HIP 7.16, Linux 7.0 with `kho=off`, Zig 0.17.0, Phase 7 `kit a5a0c45b6e56`, Unbound v2 production config):
 
-| Metric | **Option 1: Dual USB4 TCP** *(2× USB4 only)* | **Option 2: 80G USB4-over-RDMA** *(2× USB4 + 10GbE ctrl)* | Notes |
+| Metric | **Option 1: Dual USB4 TCP** *(2× USB4 only)* | **Option 2: 80G USB4-over-RDMA** *(2× USB4 + 10GbE + `amd_iommu=off`)* | Notes |
 | --- | ---: | ---: | --- |
-| **Code Decode (`DRAFTS=1`, 400t)** | **83.36 tok/s** | **84.71 tok/s** | `5.33 tok/round`, 100% deterministic & row-invariant (`R=1..20`) |
-| **Prose Decode (`DRAFTS=1`, 372t)** | **44.11–44.28 tok/s** | **44.01 tok/s** | Short-prompt TTFT `-35~50 ms` faster on RDMA (`0.161–0.195 s`) |
-| **Korean Decode (`DRAFTS=1`, 200t)** | **48.72 tok/s** | **48.57 tok/s** | `AR R=1`: `33.60–33.75` (TCP) / `33.45 tok/s` (RDMA) |
-| **2-Stream Parallel (`2×200t`, sum / agg)** | **94.19 / 65.04 tok/s** | **96.57 / 66.31 tok/s** | Native HIP `aux.route` + `aux.hc_mix_dec` + Coalesced `KSplit` FP8 |
-| **4-Stream Parallel (`4×200t`, sum / agg)** | **115.82 / 86.54 tok/s** | **118.85 / 88.52 tok/s** | `AR_N4`: `71.04 / 63.68` (TCP) → **`71.73 / 64.81 tok/s`** (RDMA) |
-| **Prompt Prefill (`2K` / `20K` Zig)** | **1,747 / 1,761 tok/s** | **1,789 tok/s (`2K`, `1.128 s`)** | Adaptive WideBK `t3` MoE + `COLL_SLOT_KIB=41024` (`0` host fallback) |
+| **Code Decode (`DRAFTS=1`, 400t)** | **83.36 tok/s** | **85.41 tok/s** | `5.33 tok/round` (`84.71` w/ IOMMU on), 100% deterministic & row-invariant |
+| **Prose Decode (`DRAFTS=1`, 372t)** | **44.11–44.28 tok/s** | **44.10 tok/s** | Short-prompt TTFT `-40~55 ms` faster on RDMA (`0.158–0.191 s`) |
+| **Korean Decode (`DRAFTS=1`, 200t)** | **48.72 tok/s** | **48.72 tok/s** | `AR R=1`: `33.60–33.75` (TCP) / **`33.65 tok/s`** (RDMA) |
+| **2-Stream Parallel (`2×200t`, sum / agg)** | **94.19 / 65.04 tok/s** | **96.82 / 66.49 tok/s** | Native HIP `aux.route` + `aux.hc_mix_dec` + Coalesced `KSplit` FP8 |
+| **4-Stream Parallel (`4×200t`, sum / agg)** | **115.82 / 86.54 tok/s** | **118.85 / 88.83 tok/s** | `AR_N4`: `71.04 / 63.68` (TCP) → **`71.73 / 64.84 tok/s`** (RDMA) |
+| **Prompt Prefill (`2K` / `20K` Zig)** | **1,747 / 1,761 tok/s** | **1,801 tok/s (`2K`, `1.121 s`)** | Adaptive WideBK `t3` MoE + `COLL_SLOT_KIB=41024` (`0` host fallback) |
 | **Context / KV Pool / Concurrency** | **524,288 / 1,048,576 pool / 4 streams** | *(same)* | `sf-disk` 64 GiB persistent prefix cache on both nodes (`PREFILL_SPLIT=256`) |
 | **Multimodal Vision** | **Enabled (`MODALITIES=text_image`)** | *(same)* | `MAX_IMAGE_TOKENS=16384` (~16 imgs; `32768` in `1m`/`wide`), ViT on `node0` (`+1.22 GiB`) |
 | **Unbound v2 Weight Override** | **0.0% speed loss / +0 MiB VRAM** | *(same)* | `4.25 GiB`/node sidecar (`114` whole tensors + `1,856` sparse expert slices) |
@@ -41,12 +41,13 @@ Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx11
 
 ## Interconnect Options: Dual USB4 TCP vs. USB4-over-RDMA
 
-Choose whichever physical setup fits your desk and maintenance preference — both run the exact same StrixFold binary and produce 100% bit-identical outputs:
+Choose whichever physical setup fits your desk and maintenance preference — **all three configurations run from this single `main` branch (zero code fork, identical binary/kernels, auto-detected by [`llm.sh`](tools/dsv41-hip/llm.sh))**:
 
 | Option | Physical Cabling | Kernel / Driver Setup | Link Performance | Best For |
 | --- | --- | --- | --- | --- |
 | **Option 1: Dual USB4 TCP (Default, Cleanest)** | **2 × USB4 40 Gbps cables only** | Stock Ubuntu `thunderbolt_net` + SMU H2H (`0` extra DKMS modules) | Dual-cable `tcp_proxy` + `tcp_host` (`115.8 tok/s` `par4`, `83.4 tok/s` `code`) | Clean minimal wiring, zero custom RDMA kernel maintenance, plug-and-play after OS kernel upgrades |
-| **Option 2: USB4-over-RDMA + Direct Ethernet (Lowest Latency)** | **2 × USB4 40 Gbps cables + 1 × direct Ethernet cable** (e.g. 10GbE `enp198s0` control plane, `0.15 ms` RTT) | [`gufo-org/donnerkeule`](https://github.com/gufo-org/donnerkeule) (`thunderbolt_ibverbs` + Linux 7.0 `tb_ring_throttling()` backport) | **`74.5 Gbps` unidir / `102.9 Gbps` bidir**, `7.7 µs` 64B / `33 µs` 120K / `63 µs` 320K (`118.9 tok/s` `par4`, `84.7 tok/s` `code`, `-35~50 ms` TTFT) | Lowest TTFT, fastest multi-stream & 2K+ prefill (`1,789 tok/s`, `0` host fallback), enthusiasts running `40G + 40G` certified cables |
+| **Option 2: USB4-over-RDMA (Default IOMMU)** | **2 × USB4 40 Gbps cables + 1 × direct Ethernet cable** (10GbE `enp198s0`, `0.15 ms` RTT) | [`tools/usb4-rdma/`](tools/usb4-rdma/README.md) (`donnerkeule` + Linux 7.0 `0001`/`0003`/`0005` backports) | **`74.5 Gbps` unidir / `103.6 Gbps` bidir**, `8.8 / 33.1 / 63.3 µs` (`118.9 tok/s` `par4`, `84.7 tok/s` `code`, `1,789 tok/s` `2K`) | Lower TTFT & faster multi-stream/prefill while keeping default IOMMU enabled |
+| **Option 2+: USB4-over-RDMA + `amd_iommu=off` (Max Perf)** | Same as Option 2 | Same + `sudo ./tools/usb4-rdma/usb4_rdma_ctl.sh iommu-off` (1-file reversible GRUB drop-in; per [`gufo-org/donnerkeule` Strix Halo guide](https://github.com/gufo-org/donnerkeule/blob/main/docs/STRIX_HALO_BOARDS.md)) | **`74.2 Gbps` unidir / `115.3 Gbps` bidir**, `8.3 / 32.5 / 63.0 µs` (**`85.4 tok/s` `code`**, **`118.9 / 88.8` `par4`**, **`1,801 tok/s` `2K`**) | Peak verified performance (`0` lost frames, 2/2 clean cold/warm reboot persistence) |
 
 > **Verified Physical Topology (`2 × Beelink GTR9 Pro`)**:
 > - Rear USB4 port mapping on both units: **Left port = `0-2` (`domain 0`, `usb4_rdma0/1`)**, **Right port = `1-2` (`domain 1`, `usb4_rdma5/6`)**.
@@ -133,8 +134,9 @@ Even cables labeled **`USB4 40Gbps`** can have marginal high-frequency signal in
 | [`make_unbound_override.hip`](tools/dsv41-hip/make_unbound_override.hip) | HIP GPU Sign-Damped Dual-Lagrange FITQ Q-bit re-encoder for `nokeepai/DeepSeek-V4.1-Flash-1214-Unbound` |
 | [`strixfold_https_proxy.py`](tools/dsv41-hip/strixfold_https_proxy.py) | Zero-dependency dual-port API-Key streaming reverse proxy (LAN HTTP `:8080` + TLS 1.3 HTTPS `:8443` → `127.0.0.1:18080`) |
 | [`relay/`](relay/README.md) | Zero-dependency standalone HTTPS relay, OpenAI/Anthropic gateway & mobile-first PWA family chat UI (Windows/IIS intranet direct mode + external VPS outbound WSS tunnel mode) |
-| [`llm.sh`](tools/dsv41-hip/llm.sh) | Reboot-safe interactive 2-node cluster launcher (`start [unbound\|stock] [524k\|1m\|wide]`, `stop`, `status`, `test`, `info`) with OOM, USB4 & `models.json` sync |
+| [`llm.sh`](tools/dsv41-hip/llm.sh) | Reboot-safe interactive 2-node cluster launcher (`start [unbound\|stock] [524k\|1m\|wide]`, auto-detects TCP vs RDMA & auto-pairs `usb4_rdma*`, OOM/USB4/H2H checks) |
 | [`usb4_cable_test.sh`](tools/dsv41-hip/usb4_cable_test.sh) | Dual-node USB4 40 Gbps cable validator (auto-detects RDMA/TCP, verifies `20.0 Gb/s × 2` before & after bidirectional load and `0` per-rail frame/packet loss) |
+| [`tools/usb4-rdma/`](tools/usb4-rdma/README.md) | Optional Option 2 toolkit (`usb4_rdma_ctl.sh`, `0001`/`0003`/`0005` Linux 7.0 `tb_ring_throttling()` backport patches, `iommu-off`/`iommu-on` toggle, `rollback` to TCP) |
 | [`pi_models.template.json`](tools/dsv41-hip/pi_models.template.json) | Ready-to-use `pi agent` provider configuration (`64K` output, `524K` context, Vision + Reasoning) |
 | [`searxng.sh`](tools/dsv41-hip/searxng.sh) | Auto-updating rootless Podman/Docker SearXNG helper pinned to idle CPU cores (`22-23`) with `1 GiB` RAM cap |
 
@@ -145,5 +147,6 @@ Even cables labeled **`USB4 40Gbps`** can have marginal high-frequency signal in
 - **Base Model**: [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (MIT)
 - **FITQ Quantization**: [`AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw`](https://huggingface.co/AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw) (MIT), quantized with [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)
 - **Unbound Override Source**: [`nokeepai/DeepSeek-V4.1-Flash-1214-Unbound`](https://huggingface.co/nokeepai/DeepSeek-V4.1-Flash-1214-Unbound)
+- **USB4-over-RDMA & `amd_iommu=off` Strix Halo Guidance**: [`gufo-org/donnerkeule`](https://github.com/gufo-org/donnerkeule) (Federico Izzo / `gufo-org`, [`docs/STRIX_HALO_BOARDS.md`](https://github.com/gufo-org/donnerkeule/blob/main/docs/STRIX_HALO_BOARDS.md)), forked from [`hellas-ai/thunderbolt-ibverbs`](https://github.com/hellas-ai/thunderbolt-ibverbs), motivated by [`neuhaus/gufo#24`](https://github.com/neuhaus/gufo/issues/24)
 - **Upstream Engine**: [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold), [ashhart/TensorFold](https://github.com/ashhart/TensorFold), [bertholomus/TensorFold](https://github.com/bertholomus/TensorFold)
 - See [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

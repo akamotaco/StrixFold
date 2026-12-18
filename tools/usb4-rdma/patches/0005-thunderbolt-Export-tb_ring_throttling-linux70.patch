@@ -1,0 +1,51 @@
+thunderbolt: export tb_ring_throttling() for low-latency RDMA data rings (Linux 7.0 backport)
+
+Linux 7.0 nhi_enable_int_throttling() hardcodes a 128 us MSI-X interrupt
+throttle (500 x 256 ns) on all 16 NHI vectors, imposing a ~65 us half-RTT
+floor on ping-pong RDMA transfers (ib_write_lat / StrixFold rdma_proxy).
+Export tb_ring_throttling(ring, interval_nsec) so thunderbolt_ibverbs can
+automatically discover it via symbol_get() and disable throttling (0 ns) on
+RDMA data rings while leaving stock throttling untouched elsewhere.
+
+--- a/drivers/thunderbolt/nhi.c
++++ b/drivers/thunderbolt/nhi.c
+@@ -442,6 +442,39 @@
+ }
+ EXPORT_SYMBOL_GPL(tb_ring_poll_complete);
+ 
++/**
++ * tb_ring_throttling() - configure MSI-X interrupt throttling for a DMA ring
++ * @ring: Ring whose MSI-X vector throttling rate should be updated
++ * @interval_nsec: Minimum interval between interrupts in nanoseconds (0 = off)
++ *
++ * Programs REG_INT_THROTTLING_RATE for @ring's MSI-X vector in 256 ns units.
++ * Return: 0 on success, negative errno on failure.
++ */
++int tb_ring_throttling(struct tb_ring *ring, unsigned int interval_nsec)
++{
++	struct tb_nhi *nhi;
++	unsigned long flags;
++	u32 reg, throttle;
++
++	if (!ring || !ring->nhi)
++		return -EINVAL;
++
++	nhi = ring->nhi;
++	if (!nhi->pdev->msix_enabled || ring->vector >= MSIX_MAX_VECS)
++		return -EOPNOTSUPP;
++
++	/* Throttling is specified in 256ns increments */
++	throttle = DIV_ROUND_UP(interval_nsec, 256);
++	reg = REG_INT_THROTTLING_RATE + ring->vector * 4;
++
++	spin_lock_irqsave(&nhi->lock, flags);
++	iowrite32(throttle, nhi->iobase + reg);
++	spin_unlock_irqrestore(&nhi->lock, flags);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(tb_ring_throttling);
++
+ static void ring_clear_msix(const struct tb_ring *ring)
+ {
+ 	int bit;
