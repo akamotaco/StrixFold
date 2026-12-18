@@ -76,7 +76,7 @@ Because DeepSeek-V4.1-Flash uses a compressed FP4 MLA KV cache (**`890 B/token`*
 
 | Profile | Launch Command | `CONTEXT` / `POOL` | Concurrency | `MAX_IMAGE_TOKENS` | `PROMPT_CACHE` | `LIMIT` / `RESERVE` | Est. `node0` Free RAM (cache full) | Best For |
 | --- | --- | --- | --- | ---: | ---: | --- | ---: | --- |
-| **`524k`** *(Default)* | `~/llm.sh start 524k [--unbound]` | `524,288` / `1,048,576` (`1M`) | `4` streams (`R=16`) | `65,536` (`128` imgs) | `0.5 GiB` | `111G` / `8G` | **`~7.8 GiB`** (`~7.3G`) | Daily coding & agent use with maximum OS headroom |
+| **`524k`** *(Default)* | `~/llm.sh start 524k [--unbound]` | `524,288` / `1,048,576` (`1M`) | `4` streams (`R=16`) | `65,536` (`128` imgs) | `0.5 GiB` | `111G` / `7G` | **`~7.8 GiB`** (`~7.3G`) | Daily coding & agent use with maximum OS headroom |
 | **`1m`** *(Full Spec)* | `~/llm.sh start 1m [--unbound]` | **`1,046,528`** (`~1M`) / **`2,097,152`** (`2M`) | `4` streams (`R=16`) | **`65,536`** (`128` imgs) | `0.5 GiB` | `113G` / `6G` | **`~6.8 GiB`** (`~6.3G`) | 1–2 ultra-long sessions (up to full 1M context each) + heavy Vision |
 | **`wide`** *(3–4 Users)* | `~/llm.sh start wide [--unbound]` | `524,288` / **`2,097,152`** (`2M`) | `4` streams (`R=16`) | **`65,536`** (`128` imgs) | **`1.0 GiB`** | `113G` / `6G` | **`~7.3 GiB`** (`~6.3G`) | 3–4 concurrent users (`4 × 512K` contention-free KV pool + 2× GPU prefix cache) |
 

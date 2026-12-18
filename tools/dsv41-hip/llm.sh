@@ -214,13 +214,14 @@ cmd_status() {
       mode_label=$(basename "$active_conf")
       ok "실행 중 (설정: ${mode_label})"
       if [ -f "$active_conf" ]; then
-        local a_ctx a_pool a_img a_cache a_par
+        local a_ctx a_pool a_img a_cache a_par a_think
         a_ctx=$(awk -F= '/^CONTEXT=/{print $2}' "$active_conf")
         a_pool=$(awk -F= '/^POOL=/{print $2}' "$active_conf")
         a_img=$(awk -F= '/^MAX_IMAGE_TOKENS=/{print $2}' "$active_conf")
         a_cache=$(awk -F= '/^PROMPT_CACHE_GIB=/{print $2}' "$active_conf")
         a_par=$(awk -F= '/^PARALLEL=/{print $2}' "$active_conf")
-        echo "  프로필: CONTEXT=${a_ctx:-?} | POOL=${a_pool:-?} | PARALLEL=${a_par:-?} | MAX_IMAGE_TOKENS=${a_img:-4096} | PROMPT_CACHE=${a_cache:-0.5} GiB"
+        a_think=$(awk -F= '/^THINKING=/{print $2}' "$active_conf")
+        echo "  프로필: CONTEXT=${a_ctx:-?} | POOL=${a_pool:-?} | PARALLEL=${a_par:-?} | THINKING=${a_think:-1} | MAX_IMAGE_TOKENS=${a_img:-4096} | PROMPT_CACHE=${a_cache:-0.5} GiB"
       fi
     else
       ok "실행 중 (설정: ${mode_label})"
@@ -310,7 +311,7 @@ build_profile_conf() {
         -e 's|^MAX_IMAGE_TOKENS=.*|MAX_IMAGE_TOKENS=65536|' \
         -e 's|^PROMPT_CACHE_GIB=.*|PROMPT_CACHE_GIB=0.5|' \
         -e 's|^MEMORY_LIMIT_GB=.*|MEMORY_LIMIT_GB=111|' \
-        -e 's|^MEMORY_RESERVE_GIB=.*|MEMORY_RESERVE_GIB=8|' \
+        -e 's|^MEMORY_RESERVE_GIB=.*|MEMORY_RESERVE_GIB=7|' \
         -e 's|^PEAK_GIB=.*|PEAK_GIB=108|' \
         "$out_conf"
       ;;
@@ -576,10 +577,11 @@ cmd_test() {
   curl -sS -N --cacert "$CA_CERT" \
     -H "Authorization: Bearer ${api_key}" \
     -H "Content-Type: application/json" \
-    -d "{\"model\":\"${model_id}\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":64,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Say hello in Korean in one short sentence.\"}]}" \
+    -d "{\"model\":\"${model_id}\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":512,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Say hello in Korean in one short sentence.\"}]}" \
     "${HTTPS_BASE}/v1/chat/completions" | python3 -c '
 import sys, json
 txt = []
+rtxt = []
 usage = None
 for line in sys.stdin:
     line = line.strip()
@@ -590,7 +592,12 @@ for line in sys.stdin:
     if obj.get("usage"): usage = obj["usage"]
     for ch in obj.get("choices", []):
         d = ch.get("delta", {})
+        if d.get("reasoning_content"): rtxt.append(d["reasoning_content"])
         if d.get("content"): txt.append(d["content"])
+if rtxt:
+    print("  추론: ON (%d chars)" % len("".join(rtxt)))
+else:
+    print("  추론: OFF")
 print("  응답:", "".join(txt).strip())
 if usage: print("  토큰:", usage)
 '
