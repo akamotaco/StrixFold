@@ -154,10 +154,25 @@
   /* Charts */
   .chart-wrap { position: relative; height: 185px; width: 100%; }
   .chart-wrap.tall { height: 240px; }
-  canvas { width: 100%; height: 100%; display: block; }
+  canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
   .legend { display: flex; gap: 12px; font-size: 11.5px; color: var(--muted); flex-wrap: wrap; }
   .legend span { display: inline-flex; align-items: center; gap: 5px; }
   .sw { width: 10px; height: 3px; border-radius: 2px; display: inline-block; }
+  .chart-tip {
+    position: fixed; z-index: 90; pointer-events: none; display: none;
+    min-width: 175px; max-width: 290px;
+    padding: 9px 11px; border-radius: 9px;
+    background: rgba(11, 18, 30, 0.96);
+    border: 1px solid #334a70;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
+    font-family: var(--mono); font-size: 11.5px; color: var(--text);
+    line-height: 1.55;
+  }
+  .chart-tip-t { font-weight: 700; color: #e2e8f0; margin-bottom: 4px; border-bottom: 1px solid rgba(51,74,112,.6); padding-bottom: 3px; }
+  .chart-tip-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .chart-tip-k { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+  .chart-tip-v { font-weight: 700; color: var(--text); }
+  .chart-tip-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
 
   /* Tables */
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-family: var(--mono); }
@@ -340,6 +355,7 @@
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>n0 GPU%</span>
             <span><i class="sw" style="background:#a78bfa"></i>n1 GPU%</span>
+            <span><i class="sw" style="background:#facc15"></i>n0 °C</span>
             <span><i class="sw" style="background:#f97316"></i>n1 °C</span>
           </div>
         </div>
@@ -462,6 +478,7 @@
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>n0 GPU%</span>
             <span><i class="sw" style="background:#a78bfa"></i>n1 GPU%</span>
+            <span><i class="sw" style="background:#22c55e"></i>n0 W</span>
             <span><i class="sw" style="background:#f59e0b"></i>n1 W</span>
           </div>
         </div>
@@ -473,6 +490,7 @@
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>n0 °C</span>
             <span><i class="sw" style="background:#f97316"></i>n1 °C</span>
+            <span><i class="sw" style="background:#facc15"></i>n0 RPM/50</span>
             <span><i class="sw" style="background:#22c55e"></i>n1 RPM/50</span>
           </div>
         </div>
@@ -581,6 +599,7 @@
   </section>
 
 </div>
+<div id="chart-tip" class="chart-tip"></div>
 
 <script>
 const state = {
@@ -622,6 +641,7 @@ function switchTab(name, pushHash=true) {
   const valid = ['overview', 'inference', 'system', 'usage', 'logs'];
   if (!valid.includes(name)) name = 'overview';
   state.tab = name;
+  hideChartTip();
   document.querySelectorAll('.nav-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === `tab-${name}`));
   if (pushHash && location.hash !== `#${name}`) history.replaceState(null, '', `#${name}`);
@@ -706,10 +726,113 @@ function renderNodeCard(elId, label, nd, errMsg) {
   `;
 }
 
-/* ---------------- Line Charts ---------------- */
-function drawLineChart(canvasId, seriesList, yMaxOverride) {
+/* ---------------- Line Charts & Interactive Hover Tooltip ---------------- */
+const chartMeta = {};
+const hoverState = { canvasId: null, idx: null, clientX: 0, clientY: 0 };
+
+function fmtTipRows(title, rows) {
+  return `<div class="chart-tip-t">${esc(title)}</div>` + rows.map(r =>
+    `<div class="chart-tip-row"><span class="chart-tip-k">${r.c ? `<i class="chart-tip-dot" style="background:${r.c}"></i>` : ''}${esc(r.k)}</span><span class="chart-tip-v">${esc(r.v)}</span></div>`
+  ).join('');
+}
+
+function positionChartTip(clientX, clientY) {
+  const tip = $('chart-tip');
+  if (!tip || tip.style.display === 'none') return;
+  const tw = tip.offsetWidth || 200, th = tip.offsetHeight || 110;
+  let left = clientX + 14;
+  let top = clientY - th / 2;
+  if (left + tw + 10 > window.innerWidth) left = Math.max(8, clientX - tw - 14);
+  if (top < 8) top = 8;
+  if (top + th + 8 > window.innerHeight) top = Math.max(8, window.innerHeight - th - 8);
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(top)}px`;
+}
+
+function hideChartTip() {
+  const prevId = hoverState.canvasId;
+  hoverState.canvasId = null;
+  hoverState.idx = null;
+  const tip = $('chart-tip');
+  if (tip) tip.style.display = 'none';
+  if (prevId) redrawChartById(prevId);
+}
+
+function showChartTipFor(canvasId, idx, clientX, clientY) {
+  const meta = chartMeta[canvasId];
+  const tip = $('chart-tip');
+  if (!meta || !tip || idx == null) { hideChartTip(); return; }
+  let html = '';
+  if (meta.kind === 'line') {
+    const pt = state.history[idx];
+    if (!pt || !meta.tipFn) { hideChartTip(); return; }
+    const tsStr = new Date(pt.t * 1000).toTimeString().slice(0, 8);
+    html = fmtTipRows(tsStr, meta.tipFn(pt));
+  } else if (meta.kind === 'bar') {
+    const b = meta.buckets[idx];
+    if (!b) { hideChartTip(); return; }
+    html = fmtTipRows(b.period, [
+      { c: '#a78bfa', k: '요청 수', v: `${fmtInt(b.requests)}건` },
+      { c: '#22c55e', k: '출력 토큰', v: fmtInt(b.gen_tokens) },
+      { c: '#38bdf8', k: '입력 토큰', v: fmtInt(b.prompt_tokens) },
+      { c: '#cbd5e1', k: '평균/피크 tok/s', v: `${b.avg_decode_tps.toFixed(1)} / ${b.peak_decode_tps.toFixed(1)}` },
+      { c: '#c084fc', k: 'MTP 채택률', v: `${b.mtp_accept_pct.toFixed(1)}%` },
+      { c: '#f59e0b', k: '소비 전력', v: `${b.energy_kwh.toFixed(3)} kWh` },
+    ]);
+  }
+  tip.innerHTML = html;
+  tip.style.display = 'block';
+  positionChartTip(clientX, clientY);
+}
+
+function redrawChartById(canvasId) {
+  if (canvasId === 'ch-usage') {
+    if (state.tab === 'usage' && state.usageData) renderUsageChart();
+  } else {
+    renderVisibleCharts();
+  }
+}
+
+function bindChartHover(canvasId) {
+  const cv = $(canvasId);
+  if (!cv || cv.dataset.hoverBound) return;
+  cv.dataset.hoverBound = '1';
+  cv.addEventListener('mousemove', (e) => {
+    const meta = chartMeta[canvasId];
+    if (!meta || meta.n < 1) return;
+    const rect = cv.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    let idx = null;
+    if (meta.kind === 'line') {
+      if (meta.n < 2) return;
+      const ratio = (mx - meta.padL) / Math.max(1, meta.cw);
+      idx = Math.max(0, Math.min(meta.n - 1, Math.round(ratio * (meta.n - 1))));
+    } else if (meta.kind === 'bar') {
+      const i = Math.floor((mx - meta.padL) / Math.max(1, meta.slotW));
+      if (i < 0 || i >= meta.n) { hideChartTip(); return; }
+      idx = i;
+    }
+    const changed = (hoverState.canvasId !== canvasId || hoverState.idx !== idx);
+    hoverState.canvasId = canvasId;
+    hoverState.idx = idx;
+    hoverState.clientX = e.clientX;
+    hoverState.clientY = e.clientY;
+    if (changed) {
+      redrawChartById(canvasId);
+      showChartTipFor(canvasId, idx, e.clientX, e.clientY);
+    } else {
+      positionChartTip(e.clientX, e.clientY);
+    }
+  });
+  cv.addEventListener('mouseleave', () => {
+    if (hoverState.canvasId === canvasId) hideChartTip();
+  });
+}
+
+function drawLineChart(canvasId, seriesList, yMaxOverride, tipFn) {
   const cv = $(canvasId);
   if (!cv) return;
+  bindChartHover(canvasId);
   const rect = cv.getBoundingClientRect();
   if (rect.width < 20 || rect.height < 20) return;
   const dpr = window.devicePixelRatio || 1;
@@ -737,6 +860,7 @@ function drawLineChart(canvasId, seriesList, yMaxOverride) {
   }
 
   const n = seriesList[0]?.vals?.length || 0;
+  chartMeta[canvasId] = { kind: 'line', padL, padR, padT, padB, cw, ch, W, H, n, yMax, tipFn };
   if (n < 2) return;
 
   for (const s of seriesList) {
@@ -768,6 +892,31 @@ function drawLineChart(canvasId, seriesList, yMaxOverride) {
     }
   }
 
+  // Hover crosshair + highlight dots
+  if (hoverState.canvasId === canvasId && hoverState.idx != null && hoverState.idx < n) {
+    const hi = hoverState.idx;
+    const hx = padL + (cw * hi / (n - 1));
+    ctx.save();
+    ctx.strokeStyle = 'rgba(226,232,240,0.45)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(hx, padT); ctx.lineTo(hx, padT + ch); ctx.stroke();
+    ctx.setLineDash([]);
+    for (const s of seriesList) {
+      if (s.type === 'bar') continue;
+      const hy = padT + ch - (ch * Math.min(yMax, Math.max(0, s.vals[hi])) / yMax);
+      ctx.beginPath();
+      ctx.arc(hx, hy, 4, 0, Math.PI * 2);
+      ctx.fillStyle = s.color;
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = '#0b101b';
+      ctx.stroke();
+    }
+    ctx.restore();
+    showChartTipFor(canvasId, hi, hoverState.clientX, hoverState.clientY);
+  }
+
   if (state.history.length >= 2) {
     const t0 = new Date(state.history[0].t * 1000).toTimeString().slice(0, 8);
     const t1 = new Date(state.history[state.history.length - 1].t * 1000).toTimeString().slice(0, 8);
@@ -777,37 +926,64 @@ function drawLineChart(canvasId, seriesList, yMaxOverride) {
   }
 }
 
+const tipTps = (p) => [
+  { c: '#22c55e', k: 'Decode', v: `${(p.dec || 0).toFixed(1)} tok/s` },
+  { c: '#38bdf8', k: 'Prefill', v: `${(p.pre || 0).toFixed(1)} tok/s` },
+  { c: '#94a3b8', k: '활성 / 대기', v: `${p.run || 0} / ${p.wait || 0}` },
+];
+
 function renderVisibleCharts() {
   const h = state.history;
   if (state.tab === 'overview') {
     drawLineChart('ch-ov-tps', [
       { vals: h.map(p => p.dec || 0), color: '#22c55e', fill: 'rgba(34,197,94,0.12)' },
       { vals: h.map(p => (p.pre || 0) / 10.0), color: '#38bdf8' },
-    ]);
+    ], null, tipTps);
     drawLineChart('ch-ov-hw', [
       { vals: h.map(p => p.n0_gpu || 0), color: '#38bdf8' },
       { vals: h.map(p => p.n1_gpu || 0), color: '#a78bfa' },
+      { vals: h.map(p => p.n0_tmp || 0), color: '#facc15' },
       { vals: h.map(p => p.n1_tmp || 0), color: '#f97316' },
-    ], 110);
+    ], 100, (p) => [
+      { c: '#38bdf8', k: 'n0 GPU', v: `${p.n0_gpu ?? 0}%` },
+      { c: '#a78bfa', k: 'n1 GPU', v: `${p.n1_gpu ?? 0}%` },
+      { c: '#facc15', k: 'n0 온도', v: `${(p.n0_tmp || 0).toFixed(1)} °C` },
+      { c: '#f97316', k: 'n1 온도', v: `${(p.n1_tmp || 0).toFixed(1)} °C` },
+    ]);
   } else if (state.tab === 'inference') {
     drawLineChart('ch-inf-tps', [
       { vals: h.map(p => p.dec || 0), color: '#22c55e', fill: 'rgba(34,197,94,0.13)' },
       { vals: h.map(p => (p.pre || 0) / 10.0), color: '#38bdf8' },
-    ]);
+    ], null, tipTps);
   } else if (state.tab === 'system') {
     drawLineChart('ch-sys-gpu', [
       { vals: h.map(p => p.n0_gpu || 0), color: '#38bdf8' },
       { vals: h.map(p => p.n1_gpu || 0), color: '#a78bfa' },
+      { vals: h.map(p => p.n0_pwr || 0), color: '#22c55e' },
       { vals: h.map(p => p.n1_pwr || 0), color: '#f59e0b' },
-    ], 150);
+    ], 150, (p) => [
+      { c: '#38bdf8', k: 'n0 GPU', v: `${p.n0_gpu ?? 0}%` },
+      { c: '#a78bfa', k: 'n1 GPU', v: `${p.n1_gpu ?? 0}%` },
+      { c: '#22c55e', k: 'n0 전력', v: `${(p.n0_pwr || 0).toFixed(1)} W` },
+      { c: '#f59e0b', k: 'n1 전력', v: `${(p.n1_pwr || 0).toFixed(1)} W` },
+    ]);
     drawLineChart('ch-sys-tmp', [
       { vals: h.map(p => p.n0_tmp || 0), color: '#38bdf8' },
       { vals: h.map(p => p.n1_tmp || 0), color: '#f97316' },
+      { vals: h.map(p => (p.n0_rpm || 0) / 50.0), color: '#facc15' },
       { vals: h.map(p => (p.n1_rpm || 0) / 50.0), color: '#22c55e' },
-    ], 100);
+    ], 100, (p) => [
+      { c: '#38bdf8', k: 'n0 온도', v: `${(p.n0_tmp || 0).toFixed(1)} °C` },
+      { c: '#f97316', k: 'n1 온도', v: `${(p.n1_tmp || 0).toFixed(1)} °C` },
+      { c: '#facc15', k: 'n0 팬', v: `${fmtInt(p.n0_rpm || 0)} RPM` },
+      { c: '#22c55e', k: 'n1 팬', v: `${fmtInt(p.n1_rpm || 0)} RPM` },
+    ]);
     drawLineChart('ch-sys-rdma', [
       { vals: h.map(p => p.rdma_gbps || 0), color: '#22c55e', fill: 'rgba(34,197,94,0.12)' },
       { vals: h.map(p => (p.rdma_lost_d || 0) * 10), color: '#ef4444', type: 'bar' },
+    ], null, (p) => [
+      { c: '#22c55e', k: 'RDMA 합계', v: `${(p.rdma_gbps || 0).toFixed(2)} Gbps` },
+      { c: '#ef4444', k: '프레임 유실 Δ', v: `${p.rdma_lost_d || 0}` },
     ]);
   }
 }
@@ -825,6 +1001,7 @@ async function fetchUsage() {
 function renderUsageChart() {
   const cv = $('ch-usage');
   if (!cv || !state.usageData) return;
+  bindChartHover('ch-usage');
   const rect = cv.getBoundingClientRect();
   if (rect.width < 20 || rect.height < 20) return;
   const dpr = window.devicePixelRatio || 1;
@@ -839,6 +1016,7 @@ function renderUsageChart() {
 
   const buckets = state.usageData.buckets || [];
   if (!buckets.length) {
+    chartMeta['ch-usage'] = { kind: 'bar', n: 0, buckets: [] };
     ctx.fillStyle = '#8fa3bf';
     ctx.font = '13px sans-serif';
     ctx.fillText('아직 수집된 히스토리 데이터가 없습니다.', padL, H / 2);
@@ -867,17 +1045,29 @@ function renderUsageChart() {
   const slotW = cw / n;
   const bw = Math.max(8, Math.min(46, slotW * 0.62));
   const stepLbl = Math.max(1, Math.ceil(n / 10));
+  chartMeta['ch-usage'] = { kind: 'bar', padL, padR, padT, padB, cw, ch, W, H, n, slotW, buckets };
 
   for (let i = 0; i < n; i++) {
     const v = vals[i];
     const bh = Math.max(v > 0 ? 3 : 0, ch * (v / yMax));
     const x = padL + i * slotW + (slotW - bw) / 2;
     const y = padT + ch - bh;
+    const isHov = (hoverState.canvasId === 'ch-usage' && hoverState.idx === i);
+
+    if (isHov) {
+      ctx.fillStyle = 'rgba(148,163,184,0.10)';
+      ctx.fillRect(padL + i * slotW, padT, slotW, ch);
+    }
 
     ctx.fillStyle = barCol;
     ctx.beginPath();
     ctx.roundRect ? ctx.roundRect(x, y, bw, bh, [4, 4, 0, 0]) : ctx.rect(x, y, bw, bh);
     ctx.fill();
+    if (isHov) {
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
 
     // Value label on top if few bars
     if (n <= 14 && v > 0) {
