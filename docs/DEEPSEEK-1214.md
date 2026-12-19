@@ -190,17 +190,18 @@ Now launch/manage the cluster from `node1` with [`tools/dsv41-hip/llm.sh`](../to
 
 ---
 
-## 7. Measured Results (2 × Beelink GTR9 Pro, Phase 8 `kit 558e19f60906`, FITQ 3.0 bpw)
+## 7. Measured Results (2 × Beelink GTR9 Pro, Phase 9C `kit 1baff6f45b41`, FITQ 3.0 bpw)
 
-| Benchmark / Scenario | Option 1: Dual USB4 TCP | Option 2+: 80G USB4-over-RDMA (`amd_iommu=off`) |
+| Benchmark / Scenario | Option 1: Dual USB4 TCP *(120W)* | Option 2+: 80G USB4-over-RDMA (`amd_iommu=off`, 120W / **`140W` Boost**) |
 | --- | ---: | ---: |
-| Pure AR decode (`R=1`, `0K` / `128K` ctx) | `32.5–33.0 tok/s` | **`33.82 tok/s`** (`0K`) / **`32.32 tok/s`** (`128K`, `+0.61 ms` from `2K`) |
-| Code decode (`DRAFTS=1`, 400t, greedy) | **83.36 tok/s** | **85.41 tok/s** *(62.2 ms/rnd)* |
-| Prose / Korean decode (`DRAFTS=1`, greedy) | **44.28 / 48.72 tok/s** | **46.98 / 52.48 tok/s** |
-| 2-Stream / 4-Stream parallel (`agg wall`) | **65.04 / 86.54 tok/s** | **68.59 / 89.37 tok/s** *(118.9 sum)* |
-| Cold prompt prefill (`32K` real code, `120W` / `140W`) | **1,761 tok/s** | **1,794 tok/s** (`120W`) / **1,866 tok/s** (`140W` GTR9 boost) |
-| 0-bit DSpark parity (`DRAFTS=1` vs `DRAFTS=0`) | **100% bit-exact** | **100% bit-exact (`0` lost RDMA frames)** |
-| Host free RAM while live (`524K/1M + Vision + sf-disk + Unbound v2`) | **`node0` 8.3–9.0 GiB / `node1` 9.7 GiB** (`CmaFree = 0`) | **`node0` ~7.8 GiB / `node1` ~9.1 GiB** (`CmaFree = 0`) |
+| Pure AR decode (`R=1`, `0K` / `128K` ctx) | `32.5–33.0 tok/s` | **`35.11 tok/s`** (`0K`, `140W`: `35.19`) / **`33.54 tok/s`** (`128K`, `29.8 ms`, `+0.51 ms` from `2K`) |
+| Code decode (`DRAFTS=1`, 400t, greedy) | **83.36 tok/s** | **86.43 tok/s** (`140W`: **86.70 tok/s**) |
+| Prose / Korean decode (`DRAFTS=1`, greedy) | **44.28 / 48.72 tok/s** | **49.24 / 55.43 tok/s** (`140W`: **49.43 / 55.06 tok/s**) |
+| 2-Stream / 4-Stream parallel (`agg wall`) | **65.04 / 86.54 tok/s** | **71.87 / 91.74 tok/s** (`119.44 sum`; `140W`: **`93.21 agg / 119.46 sum`**) |
+| Sampled 4-Stream parallel (`T=0.6, top_k=56`) | — | **`89.55 agg tok/s`** (`head_topk64_local`, `517×` less RDMA traffic, 0-bit exact) |
+| Cold prompt prefill (`2K` / `30K` / `97K` / `150K`, `120W` → `140W`) | **1,747 / 1,761 / — / —** | **1,819 / 1,791 / 1,745 / 1,695** → **`1,888 / 1,860 / 1,815 / 1,785 tok/s`** (`+3.8% ~ +5.3%`) |
+| 0-bit DSpark parity (`DRAFTS=1` vs `DRAFTS=0`) | **100% bit-exact** | **100% bit-exact (`0` lost RDMA frames, `0` host fallback)** |
+| Host free RAM while live (`524K/1M + Vision + sf-disk + Unbound v2`) | **`node0` 8.3–9.0 GiB / `node1` 9.7 GiB** (`CmaFree = 0`) | **`node0` ~7.8–8.5 GiB / `node1` ~9.1–9.5 GiB** (`CmaFree = 0`, `-200 MiB/node` Phase 9A) |
 
 ---
 

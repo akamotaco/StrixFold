@@ -72,15 +72,34 @@ Always run [`probe_readonly.sh`](probe_readonly.sh) first on any new unit or aft
 
 > **Key takeaway (120W)**: Both nodes are 100% power-capped at `120.0 W` (`~2,407–2,444 MHz` vs `2,900 MHz` max) with large winter thermal headroom (`59 °C` / `73 °C`, fan only `1,962 RPM`).
 
-### Measured A/B: `120W Balanced` vs `140W Boost` (`RyzenAdj` + `pwm=170` ~67% Fan)
+### Measured A/B: `120W Balanced` (`off`) vs `140W Dynamic Boost` (`strixfold-thermald boost-140w`, Phase 9C `kit 1baff6f45b41`)
 
-Both nodes ran the exact same cold real-code corpus (`cached=0`, `dsv41-fitq-unbound`, 80G RDMA, Phase 8 `kit 558e19f60906`). `RyzenAdj` applied `STAPM=132W / PPT FAST=140W / PPT SLOW=140W / tctl=88°C`, sustaining **`137.9 W` average (`139.4 W` peak)** across the entire 53-second 97K prefill on both `GTRPRPI1001C` and `GTRPR09`, then cleanly restored `120W / 90°C / pwm=70 (en=2)` on exit.
+Both nodes ran the exact same cold real-code corpus (`cached=0`, `dsv41-fitq-unbound`, 80G RDMA `PREFILL_SPLIT=256`, **Phase 9C `9093d93b60af`**) using the production `strixfold-thermal.service` daemon (`~/llm.sh thermal boost-140w` → automatic `140W / tctl=88°C` + dynamic PWM fan curve under load, automatic silent `120W / BIOS_AUTO` restore on idle/exit). Zero thermal throttling across `291K` consecutive cold prefill tokens (`14K + 30K + 97K + 150K`) on both `GTRPRPI1001C` and `GTRPR09`.
+
+#### Cold Real-Code Prefill (`cached=0`)
 
 | Cold Prompt (`cached=0`) | `120W` (`pp` / `prefill_s`) | **`140W` (`pp` / `prefill_s`)** | Gain (`Δ pp` / `Δ s`) | Sustained Power (`node0` / `node1`) | GPU SCLK (`node0` / `node1`) | `Tmax` (`node0` / `node1`) | Fan (`node0` / `node1`) |
 |---|---:|---:|---:|---|---|---|---|
-| **14.3K** (`14,282t`) | `1,768.4` (`8.074 s`) | **`1,866.4`** (`7.652 s`) | **`+5.5%`** (`-0.42 s`) | `128.4→137.8 W` / `126.6→138.5 W` | `2,647 / 2,621 MHz` (`+6~12%`) | `50 / 69 °C` (`+5/+10 °C`) | `2,667 / 2,743 RPM` |
-| **29.8K** (`29,782t`) | `1,785.4` (`16.679 s`) | **`1,866.1`** (`15.959 s`) | **`+4.5%`** (`-0.72 s`) | `136.3→139.3 W` / `137.0→139.1 W` | `2,622 / 2,619 MHz` (`+7~9%`) | `56 / 72 °C` (`+6/+9 °C`) | `2,667 / 2,755 RPM` |
-| **97.3K** (`97,316t`) | `1,741.7` (`55.872 s`) | **`1,822.0`** (`53.413 s`) | **`+4.6%`** (`-2.46 s`) | **`137.9→139.4 W`** / **`137.9→139.2 W`** | `2,581 / 2,617 MHz` (`+7%`) | `63 / 79 °C` (`+4/+6 °C`) | `2,710 / 2,766 RPM` |
+| **`prefill_2k`** (`2,018t`) | `1,819.2` (`1.109 s`) | **`1,888.3`** (`1.069 s`) | **`+3.8%`** (`-41 ms`) | `~133 W` / `~133 W` | `~2,580 / 2,660 MHz` | — | active PWM |
+| **`14.3K`** (`14,277t`) | `1,777.1` (`8.034 s`) | **`1,855.4`** (`7.695 s`) | **`+4.4%`** (`-0.34 s`) | `133.5→139.3 W` / `134.3→139.2 W` | `2,533 / 2,567 MHz` | `65 / 80 °C` | `2,766 / 3,341 RPM` |
+| **`29.8K`** (`29,777t`) | `1,791.2` (`16.624 s`) | **`1,859.9`** (`16.010 s`) | **`+3.8%`** (`-0.61 s`) | `137.1→139.5 W` / `137.4→139.2 W` | `2,557 / 2,585 MHz` | `67 / 82 °C` | `2,824 / 3,391 RPM` |
+| **`97.3K`** (`97,311t`) | `1,745.1` (`55.764 s`) | **`1,815.2`** (`53.608 s`) | **`+4.0%`** (`-2.16 s`) | **`137.8→139.3 W`** / **`137.8→139.0 W`** | `2,547 / 2,592 MHz` | `68 / 83 °C` | `2,848 / 3,409 RPM` |
+| **`150.2K`** (`150,231t`) | `1,694.5` (`88.658 s`) | **`1,784.7`** (`84.177 s`) | **`+5.3%`** (`-4.48 s`) | **`138.4→139.8 W`** / **`137.8→139.3 W`** | `2,549 / 2,606 MHz` | `68 / 83 °C` | `2,884 / 3,426 RPM` |
+
+#### Decode & Multi-Stream Parallel (`bench_phase4.py` + `round-curve`, 10/10 0-bit exact SHA)
+
+| Decode Workload (`temperature=0`, Unbound v2 `524K`) | `120W Balanced` (`off`) | **`140W Boost` (`boost-140w`)** | Δ | 0-bit SHA Parity |
+|---|---:|---:|---:|---|
+| **`code_400`** (`DRAFTS=1`, 400t) | `86.43 tok/s` | **`86.70 tok/s`** | `+0.3%` | `e33caf596e65` ✅ |
+| **`prose_372`** (`DRAFTS=1`, 372t) | `49.19 tok/s` | **`49.43 tok/s`** | `+0.5%` | `7c96533b573a` ✅ |
+| **`par2_200`** (`2×200t`, agg) | `71.59 tok/s` | **`71.77 tok/s`** | `+0.3%` | 2/2 ✅ |
+| **`par4_200`** (`4×200t`, agg / sum) | `91.74 / 119.44 tok/s` | **`93.21 / 119.46 tok/s`** | **`+1.6%` agg** | 4/4 ✅ |
+| **`AR_N1`** (`R=1`, 64t, sum / agg) | `35.09 / 32.71 tok/s` | **`35.19 / 32.79 tok/s`** | `+0.3%` | `896ca8ae40aa` ✅ |
+| **`AR_N2`** (`R=2`, 2×64t, sum / agg) | `52.00 / 48.02 tok/s` | **`52.39 / 48.19 tok/s`** | `+0.8%` | 2/2 ✅ |
+| **`AR_N3`** (`R=3`, 3×64t, sum / agg) | `65.06 / 59.18 tok/s` | **`65.44 / 59.55 tok/s`** | `+0.6%` | 3/3 ✅ |
+| **`AR_N4`** (`R=4`, 4×64t, sum / agg) | `74.67 / 67.64 tok/s` | **`75.76 / 68.55 tok/s`** | **`+1.5%`** | 4/4 ✅ |
+
+*(Earlier Phase 8 `kit 558e19f60906` manual `RyzenAdj` + `pwm=170` A/B from cool idle measured `14.3K`: `1,768.4 → 1,866.4` `+5.5%`, `29.8K`: `1,785.4 → 1,866.1` `+4.5%`, `97.3K`: `1,741.7 → 1,822.0` `+4.6%`.)*
 
 #### Analysis & Practical Takeaways
 1. **Why `+16%` Watts yields `+4.5% ~ +5.5%` Prefill (`pp`)**:

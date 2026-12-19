@@ -29,7 +29,7 @@ cd tools/usb4-rdma
 sudo ./usb4_rdma_ctl.sh install node1
 ssh -t node0-lan "sudo $(pwd)/usb4_rdma_ctl.sh install node0"
 
-# 4. (Recommended for max performance: 115.3 Gbps bidir, 85.4 tok/s code, 1,801 tok/s prefill)
+# 4. (Recommended for max performance: 115.3 Gbps bidir, 86.4 tok/s code, 1,819 tok/s prefill @ 120W / 1,888 @ 140W)
 #    Add reversible GRUB drop-in /etc/default/grub.d/95-usb4-rdma-iommu.cfg (amd_iommu=off,
 #    originally recommended by gufo-org/donnerkeule docs/STRIX_HALO_BOARDS.md)
 sudo ./usb4_rdma_ctl.sh iommu-off
@@ -57,9 +57,10 @@ ssh -t node0-lan "sudo $(pwd)/usb4_rdma_ctl.sh rollback node0"
 
 | Config | `4 MiB` Unidir / Bidir | `64B / 120K / 320K` Lat | `code_400` | `par4_200` (sum / agg) | `prefill_2k` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **Option 1: Dual USB4 TCP** *(default)* | — | TCP `33 / 67 / 148 µs` | `83.36 tok/s` | `115.82 / 86.54` | `1,747 tok/s` |
-| **Option 2: 80G RDMA** *(default IOMMU)* | `74.49 / 103.55 Gbps` | `8.8 / 33.1 / 63.3 µs` | `84.71 tok/s` | `118.85 / 88.52` | `1,789 tok/s` |
-| **Option 2+: 80G RDMA + `amd_iommu=off`** | **`74.2 / 115.29 Gbps`** | **`8.3 / 32.5 / 63.0 µs`** | **`85.41 tok/s`** | **`118.72 / 88.83`** | **`1,801 tok/s`** |
+| **Option 1: Dual USB4 TCP** *(default, Phase 8)* | — | TCP `33 / 67 / 148 µs` | `83.36 tok/s` | `115.82 / 86.54` | `1,747 tok/s` |
+| **Option 2: 80G RDMA** *(default IOMMU, Phase 8)* | `74.49 / 103.55 Gbps` | `8.8 / 33.1 / 63.3 µs` | `84.71 tok/s` | `118.85 / 88.52` | `1,789 tok/s` |
+| **Option 2+: 80G RDMA + `amd_iommu=off`** *(Phase 9C, 120W)* | **`74.2 / 115.29 Gbps`** | **`8.3 / 32.5 / 63.0 µs`** | **`86.43 tok/s`** | **`119.44 / 91.74`** | **`1,819 tok/s`** |
+| **Option 2+: 80G RDMA + `amd_iommu=off` + `140W` GTR9 Boost** *(Phase 9C)* | **`74.2 / 115.29 Gbps`** | **`8.3 / 32.5 / 63.0 µs`** | **`86.70 tok/s`** | **`119.46 / 93.21`** | **`1,888 tok/s`** |
 
 ## Credits & Attribution
 
