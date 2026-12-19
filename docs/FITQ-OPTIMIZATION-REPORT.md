@@ -1583,3 +1583,59 @@ Tier 1(Phase 9A)·Tier 2(Phase 9B) 완료 이후, `docs/analysis/audit_compariso
 
 
 
+
+
+---
+
+## 40. Phase 9C (`9093d93b60af`) 120W `rocprofv3` 프로파일링 & `analysis_*` 감사 문서 종결
+
+> **측정 조건**: `2 × Beelink GTR9 Pro` (`gfx1151`), **120W 정숙 (`thermal=off`)**, `wide 524K --unbound`, `PREFILL_SPLIT=256`, `40G+40G` USB4-over-RDMA (`amd_iommu=off`), rank 1(`node1`) `rocprofv3 --kernel-trace` (`558,082` dispatches, `0K~128K` 13개 윈도우).
+> *(참고)* `L2_PREFETCH=1`의 `DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING=1` 다중 큐 HIP Graph가 ROCm `rocprofv3` `queue_interposition`과 데드락하므로, Phase 7 RDMA 프로파일링(`prof_phase7_rdma`)과 동일하게 트레이스 수집 시에만 `L2_PREFETCH=0`을 적용했습니다(실운용은 `L2_PREFETCH=1` 유지).
+
+### 40.1 Phase 7 RDMA → Phase 9C RDMA 커널 트레이스 비교 (`L2_PREFETCH=0`, 120W)
+
+| 워크로드 | Dispatches/rnd (P7 → P9C) | Active Span/rnd (P7 → P9C) | GPU Busy % | 핵심 변화 |
+|---|---:|---:|---:|---|
+| **`A_ar_R1`** (단일 AR, R=1) | `1,432.3 → 1,233.6` (**`-13.9%`**) | `36.55 → 35.84 ms` (**`-2.0%`**) | `88.7%` | `USB4_Collectives -0.35 ms`, `FP8_Linear -0.23 ms`, `Attn_Index -0.13 ms` |
+| **`C_4stream_R16`** (4스트림, R=16) | `1,758.1 → 1,526.9` (**`-13.2%`**) | `112.79 → 106.86 ms` (**`-5.3%`**) | `95.0%` | `USB4_Collectives` **`-3.51 ms/rnd`**, `MoE_Dec -0.65 ms`, `FP8 -0.46 ms`, idle `-0.81 ms` |
+| **`H_sampled_4stream`** (`T=0.6, top_k=56`) | `1,535.3 / rnd` | `111.12 ms` (`83.29 agg tok/s`) | `95.6%` | `glue.head_topk64_local` 중앙값 **`29.5 µs`** (그리디 `argmax_local` `13.5 µs` 대비 오버헤드 극미) |
+| **`D_prefill_2k`** (2K 콜드) | `4,148 → 3,812` (**`-8.1%`**) | `1,178.9 → 1,147.8 ms` (**`-2.6%`**) | `97.9%` | `Attn_Index_RoPE -12.6 ms`, `MoE -10.8 ms`, `Collectives -5.9 ms`, `Gate -4.0 ms` |
+| **`F_prefill_64k`** (64K 콜드) | `60,983 → 58,295` (**`-4.4%`**) | `37.37 → 37.31 s` (`-0.2%`) | `99.3%` | `aux_sparse_attn` **`-212.5 ms`** (`Scratch 12→0B`, `VGPR 240→224`), `rope_heads -119.9 ms`, `gate_logits -99.1 ms` *(단 `aux_hc_finish_d5120 +154.1 ms` 회귀에 일부 상쇄)* |
+| **`G_decode_64k_R1`** (64K 순수 R=1) | `1,353.5 → 1,205.9` (**`-10.9%`**) | `31.78 → 31.27 ms` (**`-1.6%`**) | `89.8%` | `USB4_Collectives -0.47 ms/rnd`, `Attn_Index -0.23 ms/rnd`, idle `-0.24 ms/rnd` |
+
+- **순수 `R=1` 디코드 컨텍스트 깊이별 GPU Busy (실제 `head_plain8` 라운드 정규화)**:
+  - `0K` (`A_ar_R1_pure`, 47 rnd): **`28.52 ms/rnd`** → `64K` (`G_decode_64k_R1`, 46 rnd): **`28.69 ms/rnd`** (`+0.17 ms`) → `128K` (`J_decode_128k_R1`, 45 rnd): **`29.08 ms/rnd`** (**`+0.56 ms/rnd`**; 실측 스윕 `+0.51 ms/tok`과 0.05 ms 이내 일치).
+  - 128K에서 `aux_index_dec_h32_d128` (`0.25 ms/rnd`), `aux_topk_i64` (`0.21 ms/rnd`), `aux_sparse_attn` (`0.59 ms/rnd`) 합계가 `1.05 ms/rnd`에 불과하며, `J_replay_128k_tail`의 `aux_index_rows_pooled_h32_d128` (P2) 4개 레이어 합계는 **`7.58 ms`** (`1.89 ms × 4`)로 완전히 소화됨.
+
+### 40.2 Post-Phase 9C 병목 구조 및 하드웨어 루프라인 평가
+
+- **디코드 (`A_ar_R1_pure` R=1 / `C_4stream_R16` R=16)**:
+  - `FITQ_t3_MoE_Dec`: `8.34 ms` (29.3% GPU, `~179 GB/s` — LPDDR5X `~212 GB/s` 실효 대역폭의 **~84%**) / R=16 `56.05 ms` (55.2%)
+  - `FITQ_t4_Attn`: `6.08 ms` (21.3%) / R=16 `8.64 ms` (8.5%)
+  - `FP8_Linear`: `4.03 ms` (14.1%) / R=16 `7.74 ms` (7.6%)
+  - `USB4_Collectives`: `2.89 ms` (10.1%, `coll_collect p50=25.6 µs`) / R=16 `11.64 ms` (11.5%, `p50=67.0 µs`)
+  - `FP8_Shared`: `2.31 ms` (8.1%, `~216 GB/s` — **대역폭 100% 포화**) / `Head_Sample`: `1.41 ms` (4.9%, `~236 GB/s` — **MALL+DRAM 포화**)
+  - **잔존 Triton 커널 (`5.1%` GPU, `1.48 ms/rnd`)**: **`_rowmm_parts` (`0.76 ms/rnd`, R=16 `1.43 ms/rnd`)**, `_hc_finish_s` (`0.31 ms/rnd`), `_topk_sel` (`0.16 ms/rnd`), `_kv_norm_rope` (`0.09 ms/rnd`).
+- **프리필 (`I_prefill_128k`, `76.42 s` GPU Busy = `99.3%`)**:
+  - `FITQ_t3_MoE_Pre`: **`33.31 s` (43.6%)** (`gateup_pre_t3 21.20 s` + `down_pre_t3 12.08 s`)
+  - `FITQ_t4_Attn`: **`10.41 s` (13.6%)**
+  - `Attn_Index_RoPE`: **`10.02 s` (13.1%)** (`aux_sparse_attn 5.00 s` + 비풀링 `O(L²)` `aux_index_rows_h32_d128 3.23 s` + Triton **`_gather_tiles 735 ms`** + `aux_topk_i64 655 ms`)
+  - `FP8_Linear`: `6.86 s` (9.0%) / `mHC_Mix`: `6.56 s` (8.6%, `aux_hc_mix_pf 4.19 s` + `aux_hc_finish_d5120 1.73 s` + Triton `_hc_partial 461 ms`)
+  - `USB4_Collectives`: `4.85 s` (6.3%) — `coll_collect` 5,673회 중 일반 구간은 `p50=373.8 µs`이나, **Engram `L1/L14` `engramHalves` 교환 지점에서 `>1 ms` 스파이크 439건(`총 1,575 ms`, 평균 `2.8~4.2 ms`, 최대 `9.7 ms`)** 발생 (Engram 룩업 `29.0%` NVMe 디스크 미스의 양 노드 완료 편차가 RDMA 대기로 노출).
+
+### 40.3 프로파일링으로 발굴한 신규 이슈 → Phase 9D 착수 대상
+1. **`tf_ds_aux_hc_finish_d5120` 죽은 분기(dead branch) `+21.4%` 회귀 발견**: Phase 9B(`1aeba394`)에서 `aux_hc.hip` 내부 언롤 로드마다 추가한 `cached ? *xp : __builtin_nontemporal_load(xp)` 삼항 분기가 LLVM의 `global_load_b128` 배칭을 깨뜨려 `262.5 µs → 318.6 µs` (`+154 ms @ 64K`, `+305 ms @ 128K`) 저하 유발(`tri_hc.zig`에서 `flags=1` 호출부 없음). → **Phase 9D-1 즉시 제거**.
+2. **잔존 핵심 Triton 커널 네이티브 HIP화**: 디코드 1위 Triton 커널 **`_rowmm_parts`** (`0.76 ms/rnd @ R=1`, `1.43 ms/rnd @ R=16`) 및 장문 프리필 1위 Triton 커널 **`_gather_tiles`** (`735 ms @ 128K`) → **Phase 9D-2 / 9D-3 전환**.
+
+### 40.4 외부 감사 보고서(`analysis_neon.md` · `analysis_pi.md` · `audit_comparison.md`) 최종 종결표
+
+기존 `/home/ubuntu/ai/docs/analysis/`에 보관하던 두 분석 문서 및 교차검증 문서는 아래 최종 처리 내역으로 본 리포트에 통합하고 삭제 정리했습니다.
+
+| 분류 | 항목 (출처) | 최종 상태 | 근거 / 비고 |
+|---|---|---|---|
+| **Tier 1 (Phase 9A)** | `prompt.zig` `_hc_partial` 폴백 제거(`neon` P4), `draft` `head` 40% 압축(`D4.1`), `aux.topk_indices` 병렬화(`P5.1`), `fitq_moe` `flat=0`(`D2.6`), `ROUND_MS` 재보정(`C1`), `engramAhead` 선행(`D3.1`), `M1a` HIP 아레나 회수(`~187 MiB`), `llm.sh status` SSH 1회화 + `models.json` 정리(`pi` 2.3/App.A), `reply_dsv41` 커서화(`pi` 1.5) | **완료** (`c5d2c7615`) | 0-bit SHA 10/10 일치 |
+| **Tier 2 (Phase 9B)** | `rdma_core` `have_recv` 조기 `done` + 소형 `coll` WG 축소(`D1.1/D1.2`), `head` 로컬 argmax/Top-64 gather + 단일 동기화(`D1.3/D3.2`), `fp8_gemv_multi_wmma_ks8`(`D2.1`), `wq_b+RoPE` & 프리필 `inv-RoPE+rot_q_1024`(`D2.2/P5.2`), `server/prompt.zig` 중복 `normalize` 제거(`pi` 1.1) | **완료** (`1aeba3949`) | `AR 35.1 tok/s`, `par4 91.7/119.4`, 0-bit 일치 |
+| **Tier 3 (Phase 9C)** | `fillWhole` `engramHalves` 안전장치(`P1`), `aux.index_rows_pooled` 2-load `__ballot`(`P2`, `1.89~5.82×`), `aux.sparse_attn` 12 B 스필 0화 & `vmcnt` 해소(`P3`, `VGPR 239→220`) | **완료** (`9093d93b6`) | `P1` A/B 결과 `PREFILL_SPLIT=256` 확정(`+33~42%`), 128K AR `29.8 ms` 달성 |
+| **Tier 4 (보류)** | Vision `vision.hip` BF16 WMMA + `int8row` ViT(`neon` V1 + M1b) | **보류** | 텍스트/에이전트 추론 비경로; 추후 비전 최적화 시 별도 착수 |
+| **Phase 9D (진행)** | `aux.rowmm_parts` 네이티브 HIP화(`neon` D2.4 대안) + `aux.gather_tiles` 네이티브 HIP화 + `aux_hc_finish` 회귀 수정 | **착수** | 본 프로파일링 결과를 반영해 0-bit 동치 우선 설계 |
+| **기각 (위험·오진)** | `chat.zig` `a.dupe` 제거(`pi` 1.2 → 429/RSS 위험), `link.zig` `recvSpin` 제거(`pi` 1.3 → 디코드 -3~6% 회귀), blocking 소켓 `poll` 생략(`pi` 1.4 → 영구 행), `tokenSha` 바이너리화(`pi` 2.1e → 패리티 포맷 파손), `BF16 All-Gather`(`neon` D1.4 → 비-0ULP 근사) | **기각 확정** | 코드 레벨 검증으로 적용 차단 완료 |
