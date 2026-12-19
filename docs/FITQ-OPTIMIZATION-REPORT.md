@@ -1510,6 +1510,53 @@ Phase 7 실측 텔레메트리(`speculative.proposer.rounds_by_rows` / `draft_ms
   - **Sampled 4스트림 병렬 (`T=0.6, top_k=56`)**: **`89.55 agg tok/s`** (`wall 8.933 s`, `stream0 tok_sha = 00928a0398bf` 행 불변성 100%, greedy `par4_200` `8.74 s`와 동급!).
   - **JSON Schema 그래머 제약 디코드 (`.full` 폴백)**: `{"name": "Alice", "age": 30}` (`68.46 tok/s`, 정상 동작 확인).
 
+---
+
+## 39. Phase 9C (Tier 3): 0-bit 무손실 프리필·어텐션 최적화 (`P1`–`P3`)
+
+Tier 1(Phase 9A)·Tier 2(Phase 9B) 완료 이후, `docs/analysis/audit_comparison.md`의 Tier 3 항목(`P1` `fillWhole` Engram RDMA화 및 `PREFILL_SPLIT=0 vs 256` 실측 A/B, `P2` `aux.index_rows_pooled` 후보 풀 마스크 융합 스킵, `P3` `aux.sparse_attn` 12 B 스택 스크래치 및 프리페치 `vmcnt(0)` 스톨 완전 제거)을 0-bit 무손실 기준으로 구현·검증·배포했습니다.
+
+### 39.1 구현 내역 (Deploy `9093d93b60af`, `kit 1baff6f45b41` · 96 HIP 커널 · `Scratch=0` · `flat_load/store=0`)
+1. **`P3` (`aux_attn.hip`, `registry.json`) — `aux.sparse_attn` 12 B 스크래치 & 프리페치 스톨 완전 제거**:
+   - **원인 규명 (LLVM IR + ISA 역어셈블)**: 기존 12 B 스크래치는 VGPR 스필이 아니라, `KeyLoad::w[16]`의 `kind==3`(마지막 쓰기 `kl.w[4]`)과 `else`(마지막 쓰기 `kl.w[15]`) 분기를 LLVM `SimplifyCFG`가 단일 `phi ptr addrspace(5)` 스토어로 병합해 SROA를 차단한 결과였음. 또한 루프 말미 `pk = idx_of(c + 3 * splits)`의 재대입이 `SIInsertWaitcnts` WAW 회피용 `s_waitcnt vmcnt(0)`를 `load()` 직후에 삽입해, 다음 청크 키 프리페치와 PV WMMA 중첩을 차단하고 있었음.
+   - **해결**: `KeyLoad`를 4×`tf_u32x4`(`v0..v3`, FP4 스케일 4바이트는 미사용 `v1`에 무패킹 저장, 양 분기 모두 `kl.v1`→`kl.kind` 순으로 종료)로 재구조화하고, `stage()`의 `wd[16]` 및 `al[8]` 임시 배열 제거, `pk = idx_of(c + 3 * splits)`를 `load_row()` **이전**으로 재배치.
+   - **ISA 및 커널 실측 결과**: **`VGPR 239 → 220` (`-19 VGPR`)**, **`Scratch 12 B → 0 B`**(`registry.json`에서 `"allow_scratch": true` 완전 삭제!), `scratch_` `7 → 0`, `flat_` `0`, `load_row()` → `lds_sync()` → PV WMMA 구간 **`s_waitcnt vmcnt(0)` 완전 제거**.
+   - **GPU 차분 검증 & 마이크로벤치 (11개 전체 플래그 조합 0-bit exact)**:
+     - 프리필 1-pass FP4: `R=1024` `2.13 → 1.99 ms` (**`+6.9%`**, `1.075×`), `R=2048` `4.26 → 3.93 ms` (**`+7.5%`**, `1.081×`).
+     - 디코드 split FP4: `R=1 (sp16)` `8.11 → 8.02 µs` (`+1.0%`), `R=4 (sp8)` `15.98 → 15.33 µs` (**`+4.1%`**), `R=8 (sp8)` `28.91 → 27.21 µs` (**`+5.9%`**).
+2. **`P2` (`aux_index.hip`, `abi.h`, `registry.json`, `tri_aux.zig`, `tri_index.zig`, `prompt.zig`, `hip_load.zig`) — 후보 풀 마스크 융합 스킵 (`aux.index_rows_pooled`)**:
+   - `tf_ds_aux_index_args`를 `72 → 88 B`로 확장(`pool`, `pool_ms`, `cb` 추가)하고, `template <bool POOLED>`로 커널을 분리하여 비풀링 레이어(`L2, 8, 14, 20`)의 `aux.index_rows` ISA/성능을 100% 그대로 보존(`VGPR=247, SGPR=32, Scratch=0`, 오버헤드 0.0%).
+   - 전용 커널 `aux.index_rows_pooled` (`VGPR=245, SGPR=33, LDS=35,840 B, Scratch=0, flat=0`): 8행×8블록(64키 타일)의 후보 풀 마스크를 **단 2회 coalesced `global_load_u8` + 2회 `__ballot`**으로 웨이브 균일 SGPR 비트마스크로 로드하고(`cb` 2의 거듭제곱 쉬프트, 헤드 가중치 `w_s[8][32]` LDS 스테이징으로 `-16 VGPR` 확보), 마스킹된 64키 타일의 FP4 로드·디코드·배리어와 16키 서브타일의 16× WMMA를 스칼라 분기로 건너뛰며 별도의 `e.ops.applyPool()` 런치를 제거.
+   - **GPU 차분 검증 & 마이크로벤치 (6개 엣지·실전 케이스 0-bit exact)**:
+     - LLM 클러스터 희소성(`rows=1024, cb=8, top-2048 blocks`): `32K` `7.89 → 4.17 ms` (**`1.89×`**), `97K` `23.47 → 5.69 ms` (**`4.13×`**), `196K` `46.50 → 7.99 ms` (**`5.82×`**); 실제 `rb` 분할(`rows=172, 97K` `3.59×`, `rows=111, 150K` `3.93×`).
+     - 최악 균일 랜덤 희소성(`32K`에서 64키 타일 99.9% 활성): `32K` **`1.12×`**, `97K` **`2.18×`**, `196K` **`3.28×`**.
+   - *(구조적 참고: DeepSeek-V4.1의 `cut=20` `replayCut` 특성상 중간 청크는 `L0..L19`만 실행하고 `L20..L39`(`L24/28/32/36`)는 마지막 `replay` 꼬리 청크에서만 1회 실행되므로, `97K` 전체 엔드투엔드 절감폭은 약 `-0.11 s`이며 초장문(`150K~524K`) 꼬리 지연 단축 및 불필요한 `applyPool` 제거에 기여.)*
+3. **`P1` (`model.zig`, `prompt.zig`) — `fillWhole` 대용량 청크용 `engramHalves` + `engramPeerLoad` 활성화 및 `PREFILL_SPLIT=0 vs 256` 실측 A/B**:
+   - `model.zig`: `m.split_min == 0`에서도 `engramPeerLoad` 활성화.
+   - `prompt.zig:engramApply()`: 초기 테스트에서 단문(`n < 256`)에 `engramHalves`를 적용할 때 `fp8.hip:664`의 `kt = (bid * 5) % k_tiles` K-타일 시작 오프셋이 절반 슬라이싱(`N=25600→12800`)에 의해 변동되어 1-ULP SHA 드리프트(`prose_372`, `korean_200`, `AR_N3`, `AR_N4`)를 유발함을 포착. 단문은 원래 1회 gather(`<= 25 MiB`)로 40 MiB RDMA 슬롯에 들어가므로, `engramHalves(e) and n * ew.n * 4 > 32 MiB` (`n > 327`, 대용량 `fillWhole` 전용) 조건을 추가해 단문 10/10 0-bit SHA 완전 일치와 대용량 `fillWhole`의 `engram` 트래픽 **4× 절감(`200 MiB → 12 MiB RDMA + 50 MiB`)**을 동시에 확보.
+
+### 39.2 Phase 9C (`9093d93b60af`, `kit 1baff6f45b41`) 2노드 80G RDMA 실측 및 `PREFILL_SPLIT=256 vs 0` A/B 영수증
+- **무결성 검증**: `test-dsv41-hip-host` / `test-server` / `dsv41-cpu` / `native-hip` PASS, `isa-lint` 96커널 `0` 오류, `run_gpu_tests.sh` (`smoke/abi/glue` 3/3) PASS, `Leg A (PREFILL_SPLIT=256)` 133,046회 gather **`host = 0`**, **10/10 전 벤치마크 Phase 9B 대비 0-bit SHA 완전 일치**.
+- **Leg A (`PREFILL_SPLIT=256`, 기본) 디코드·2K 프리필 영수증 (`Unbound wide 524K`, 120W `Balanced`)**:
+  - `ar_R1_code`: `34.75 tok/s` (`aad274f2108c` ✅), `code_400`: **`86.43 tok/s`** (`e33caf596e65` ✅), `prose_372`: `49.19 tok/s` (`7c96533b573a` ✅), `korean_200`: `55.31 tok/s` (`25a33ac32b27` ✅).
+  - `par2_200`: `71.59 agg / 98.47 sum` (`fa78..`, `9ace..` ✅), **`par4_200`**: **`91.74 agg / 119.44 sum tok/s`** (4스트림 전부 ✅, Phase 9B `91.53 / 117.61` 대비 신기록!), **`prefill_2k`**: **`1.1093 s` (`1,819.2 tok/s`)** (`0d56469044a0` ✅, Phase 9B `1.1163 s` 대비 `-7 ms` 신기록!).
+  - `AR_N1..N4`: `35.09 / 52.00 / 65.06 / 74.67 sum` (4개 SHA 전부 ✅: `896ca8ae40aa`, `32ac2115c2e4`, `b75e0b07ff28`, `2aa5644ed965`).
+- **80G RDMA `PREFILL_SPLIT=256` (`fillSplit`) vs `PREFILL_SPLIT=0` (`fillWhole` + `P1`) 정면 A/B 실측 (`9093d93b60af`, 동일 120W · 동일 콜드 프롬프트 `cached=0`)**:
+
+| 항목 (`cached=0`, 120W) | **Leg A: `PREFILL_SPLIT=256`** *(기본 유지)* | Leg B: `PREFILL_SPLIT=0` (`fillWhole` + `P1`) | 비고 (Leg A 우위) |
+|---|---:|---:|---|
+| **`arena_reserved` / node** | `4,928 MiB` (`5,167 MB`) | **`4,488 MiB`** (`4,706 MB`, **`-440 MiB/node`**) | `ch2` 제거 메모리 절감 |
+| **`host` (`tcp_host`) 프레임** | **`0`** (`133,046`회 전부 RDMA) | `26` 프레임/2048청크 (`L1/L14` 50 MiB Phase-1 > 40 MiB 슬롯) | `P1`으로 `100 → 26` (`-75%`) 절감 |
+| **평균 GPU 전력 (`97K` 기준)** | **`118.8 W / 118.6 W`** (연산 포화) | `112.1 W / 107.9 W` (`-10 W` 통신 대기 유휴) | 중첩 유무의 물리적 증거 |
+| **`prefill_2k` (`2,018t`)** | **`1.109 s` (`1,819.2 tok/s`)** | `1.570 s` (`1,285.4 tok/s`, SHA 일치) | **`SPLIT=256` `+41.5%`** |
+| **`14K` (`14,277t`)** | **`8.034 s` (`1,777.1 tok/s`)** | `10.856 s` (`1,315.2 tok/s`, SHA 일치) | **`SPLIT=256` `+35.1%`** |
+| **`30K` (`29,777t`)** | **`16.624 s` (`1,791.2 tok/s`)** | `22.316 s` (`1,334.3 tok/s`, SHA 일치) | **`SPLIT=256` `+34.2%`** |
+| **`97K` (`97,311t`)** | **`55.764 s` (`1,745.1 tok/s`)** | `74.296 s` (`1,309.8 tok/s`) | **`SPLIT=256` `+33.2%`** (`BASE_120W 55.872 s` 대비 `-0.11 s`) |
+| **`150K` (`150,231t`)** | **`88.658 s` (`1,694.5 tok/s`)** | `117.496 s` (`1,278.6 tok/s`, SHA 일치) | **`SPLIT=256` `+32.5%`** |
+
+- **결론**: `analysis_neon.md`의 가설과 달리, 80G USB4-over-RDMA에서도 `fillSplit` (`PREFILL_SPLIT=256`, `2 × 1,024`행 이중 청크 중첩)이 `fillWhole` (`PREFILL_SPLIT=0`, 비중첩 `2,048`행)을 **전 길이에서 `+33% ~ +42%` 압도**합니다. 따라서 기본 프로파일은 **`PREFILL_SPLIT=256`을 확정 유지**하고, `P1`은 극한 메모리 절약(`-440 MiB/node`)을 위해 `PREFILL_SPLIT=0`을 수동 선택할 때 `tcp_host` 트래픽을 75% 절감하는 안전장치로 보존합니다.
+
+
 
 
 
