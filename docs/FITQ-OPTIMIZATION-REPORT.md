@@ -1637,5 +1637,41 @@ Tier 1(Phase 9A)·Tier 2(Phase 9B) 완료 이후, `docs/analysis/audit_compariso
 | **Tier 2 (Phase 9B)** | `rdma_core` `have_recv` 조기 `done` + 소형 `coll` WG 축소(`D1.1/D1.2`), `head` 로컬 argmax/Top-64 gather + 단일 동기화(`D1.3/D3.2`), `fp8_gemv_multi_wmma_ks8`(`D2.1`), `wq_b+RoPE` & 프리필 `inv-RoPE+rot_q_1024`(`D2.2/P5.2`), `server/prompt.zig` 중복 `normalize` 제거(`pi` 1.1) | **완료** (`1aeba3949`) | `AR 35.1 tok/s`, `par4 91.7/119.4`, 0-bit 일치 |
 | **Tier 3 (Phase 9C)** | `fillWhole` `engramHalves` 안전장치(`P1`), `aux.index_rows_pooled` 2-load `__ballot`(`P2`, `1.89~5.82×`), `aux.sparse_attn` 12 B 스필 0화 & `vmcnt` 해소(`P3`, `VGPR 239→220`) | **완료** (`9093d93b6`) | `P1` A/B 결과 `PREFILL_SPLIT=256` 확정(`+33~42%`), 128K AR `29.8 ms` 달성 |
 | **Tier 4 (보류)** | Vision `vision.hip` BF16 WMMA + `int8row` ViT(`neon` V1 + M1b) | **보류** | 텍스트/에이전트 추론 비경로; 추후 비전 최적화 시 별도 착수 |
-| **Phase 9D (진행)** | `aux.rowmm_parts` 네이티브 HIP화(`neon` D2.4 대안) + `aux.gather_tiles` 네이티브 HIP화 + `aux_hc_finish` 회귀 수정 | **착수** | 본 프로파일링 결과를 반영해 0-bit 동치 우선 설계 |
+| **Phase 9D (완료)** | `aux.rowmm_parts` 네이티브 HIP화(`neon` D2.4 대안) + `aux.gather_tiles` 네이티브 HIP화 + `aux_hc_finish` 회귀 수정 | **완료** (`b5abc3a1f`, `752925e20`) | 0-bit (`0 ULP`) 12/12 일치, GPU 테스트 3/3 PASS (§41 참조) |
 | **기각 (위험·오진)** | `chat.zig` `a.dupe` 제거(`pi` 1.2 → 429/RSS 위험), `link.zig` `recvSpin` 제거(`pi` 1.3 → 디코드 -3~6% 회귀), blocking 소켓 `poll` 생략(`pi` 1.4 → 영구 행), `tokenSha` 바이너리화(`pi` 2.1e → 패리티 포맷 파손), `BF16 All-Gather`(`neon` D1.4 → 비-0ULP 근사) | **기각 확정** | 코드 레벨 검증으로 적용 차단 완료 |
+
+---
+
+## 41. Phase 9D (`b5abc3a1f` · `752925e20`, `kit 615eadfdd3ce`): `aux_hc_finish` 회귀 복구 + `aux.gather_tiles` & `aux.rowmm_parts` 네이티브 HIP화
+
+> **배경**: §40 프로파일링에서 발굴한 3개 핵심 타깃(프리필 `aux_hc_finish_d5120` 죽은 분기 회귀, 장문 프리필 1위 Triton 커널 `_gather_tiles`, 디코드 1위 Triton 커널 `_rowmm_parts`)을 모두 **0-bit(`0 ULP`) 완전 동치** 네이티브 HIP 커널로 구현·교체하고, Phase 9B에서 누락되었던 `glue_test.zig` 커버리지(`glue.head_argmax_local`, `glue.head_topk64_local`)까지 보완해 전체 GPU 테스트 3/3 `exit 0`를 복구했습니다.
+
+### 41.1 구현 및 커널 단위 검증 (`gfx1151`, `Scratch=0`, `flat=0`)
+
+| 항목 | 대상 파일 | 설계 핵심 & 하드웨어 검증 (`gfx1151`) | 단독 커널 실측 |
+|---|---|---|---|
+| **9D-1: `aux_hc_finish` 회귀 수정** | `zig/kernels/hip/dsv41/aux_hc.hip` | `tf_ds_aux_hc_finish_d5120` 내부의 사용처 없는 `cached ? *xp : __builtin_nontemporal_load(xp)` 삼항 분기 제거 → 직선형 `__builtin_nontemporal_load` × 4 + `__builtin_nontemporal_store` 배칭 복원 (`VGPR 40→37, SGPR 26, LDS 148 B, Scratch 0, flat 0`) | `rows=1024`: `265.1 → 241.6 µs` (**`-8.9%`**)<br>`rows=2048`: `510.9 → 463.0 µs` (**`-9.4%`**), 0-bit 동치 |
+| **9D-2: `aux.gather_tiles` 네이티브 HIP화** | `abi.h`, `aux_index.hip`, `tri_index.zig`, `tri_aux.zig`, `hip_load.zig`, `registry.json` | `BN=64`, `block=256`(8 wave32 = 8타일/WG), `readfirstlane(tid>>5)` 웨이브 균일 인덱싱, `global_load_b128` + 무조건 `__builtin_nontemporal_store`(`glc slc dlc`). LLVM `SimplifyCFG`의 조건부 스토어 병합(nontemporal 플래그 소실)을 피하기 위해 커널 내 스토어를 무조건 NT로 고정하고 `tri_index.gatherTiles()`에서 `rows > 16`(프리필 청크, `OUT > 4 MiB`)만 라우팅해 디코드 MALL 보존 (`VGPR 9, SGPR 22, LDS 0, Scratch 0, flat 0`) | `rows=256`: `791.0 → 534.5 µs` (**`1.48×`**)<br>`rows=504`: `1,774.2 → 1,052.6 µs` (**`1.69×`**, `~251 GB/s`), 홀수 `n`/`ks`·`tpos=-1` 포함 **0-bit 동치** |
+| **9D-3: `aux.rowmm_parts` 네이티브 HIP화** | `abi.h`, `aux_gate.hip`, `tri_norm.zig`, `tri_aux.zig`, `hip_load.zig`, `registry.json` | `EWG=32` (`e32` block 64 / 2w×16epw for `N>128`, `e32_w4` block 128 / 4w×8epw for `N≤128`). **캐시드 `b128` 로드**로 `L2_PREFETCH=1` 및 DSpark 3L(`3.93 MiB`) MALL 히트 보존, 4-expert 더블버퍼 프리페치, `rows==1` zero-LDS 경로, `rows=2..16` 무충돌 8 KiB LDS `s_x[16][4][32]` + 2-row 언롤, **Triton `_rowmm_parts`와 완전히 동일한 인-레인 FMA + RDNA3 zero-LDS DPP(`row_shr:8,4,2,1` + `permlanex16`) 축약 트리** 구현 *(WMMA 대안은 `35.5 µs`·`1.9e-6` 오차로 기각)* (`VGPR 80, SGPR 40/44, LDS 8 KiB, Scratch 0, flat 0`) | **`N=384` Cold 60 MiB DRAM**: `R=1 19.77→20.02`, `R=6 24.56→23.26 (1.06×)`, **`R=16 42.52→27.96 µs (1.52×)`**<br>**`N=384` Warm MALL (`L2_PREFETCH=1`)**: `R=1 10.82→10.18 (1.06×)`, `R=6 15.43→13.39 (1.15×)`, **`R=16 30.42→21.72 µs (1.40×)`**<br>**`N=128` DSpark MALL**: `R=5 6.75→6.37 (1.06×)`, `R=16 10.63→9.59 µs (1.11×)`<br>전 구간 **`0 ULP` 0-bit 동치 + 100% 행-불변** |
+| **GPU 테스트 완결** | `zig/tests/dsv41_hip/glue_test.zig` (`752925e20`) | Phase 9B에서 추가된 `glue.head_argmax_local`, `glue.head_topk64_local` GPU 단위 테스트 추가 → `glue_never_launched: 2 → 0` 해소 | `test-dsv41-hip-host`, `test-server`, `lint`(0건), `isa-lint`(99 native functions, 0 error), `run_gpu_tests.sh` **3/3 exit 0** (`receipt 20261219T045732Z`) |
+
+### 41.2 실운용 2노드 120W 0-Bit SHA 패리티 & 벤치마크 결과 (`wide --unbound`, 80G RDMA, `thermal=off`)
+
+- **0-Bit SHA 패리티**: 결정론 12/12 전 케이스 **100% 비트 일치** (`ar_R1_code` `aad274f2108c`, `code_400` `e33caf596e65`, `prose_372` `7c96533b573a`, `korean_200` `25a33ac32b27`, `par2_200`, `par4_200`, `prefill_2k` `0d56469044a0`, `AR_N1..N4`, `SHORT_AR==SHORT_MTP` `4e2ce5642d00`).
+- **클러스터 건전성**: 전체 `265,815` 콜렉티브 **`host = 0`**, `rank0`/`rank1` 경고·에러 0건, 네이티브 커널 **99개** (`dsv41` 키트 `615eadfdd3ce`, 총 301 커널).
+
+| 워크로드 (120W Balanced, `L2_PREFETCH=1`, `PREFILL_SPLIT=256`) | Phase 9C (`9093d93b6`) | Phase 9D (`752925e20`) | 변화 |
+|---|---:|---:|---|
+| **`par4_200`** (4스트림, R=16, agg / sum) | `91.74 / 119.44 tok/s` (`8.720 s`) | **`92.61 / 120.27 tok/s`** (`8.638–8.646 s`) | **`-82 ms`**, **120W 최초 `120+ sum tok/s` 돌파** (3/3 연속 우위) |
+| **`AR_N4`** (4스트림 AR, agg / sum) | `67.64 / 74.67 tok/s` (`3.785 s`) | **`68.12 / 75.28 tok/s`** (`3.758 s`) | **`+0.61 sum` / `-27 ms`** |
+| **`ar_R1_code`** / **`SHORT_AR`** (단일 AR, R=1) | `34.75` / `34.51 tok/s` | **`35.15` / `34.84 tok/s`** (`28.70 ms`) | **`+0.33~0.40 tok/s`** |
+| **`SHORT_MTP`** (0K 콜드, 128t) | `58.83 tok/s` | **`59.36 tok/s`** (`57.1%` acc) | **`+0.53 tok/s`** (`AR==MTP` 0-bit) |
+| **`code_400`** / **`prose_372`** / **`par2_200`** | `86.43` / `49.19` / `71.58` | `85.78–85.96` / `49.24` / `71.89` | 동등 (`±0.6%` 120W STAPM/RDMA 스핀 편차 내) |
+| **`COLD_PP_AR_2048`** (2K 콜드) | `1,538.8 tok/s` (`1.323 s`) | **`1,561.7 tok/s`** (`1.303 s`) | **`+1.5%` (`-20 ms`)** |
+| **`14.3K` / `97.3K` 콜드 프리필** (냉각 스타트) | `1,777.1` / `1,745.1 tok/s` | **`1,782.1` / `1,748.9 tok/s`** | `14.3K -21 ms`, **`97.3K -122 ms`** |
+| **`COLD_PP_AR_131072`** (128K 콜드 프리필) | `1,705.8 tok/s` (`76.834 s`) | **`1,714.7 tok/s`** (`76.433 s`) | **`-401.4 ms` (`+0.52%`)**, `aux_hc_finish` + `aux.gather_tiles` 동시 효과 입증 |
+| **`DEPTH_MTP_131072`** (128K 웜 후속) | TTFT `1.521 s` (`89.3k`), `tg128 57.04` | **TTFT `1.512 s` (`90.1k`), `tg128 58.00`** | 128K 웜 TTFT·디코드 동반 개선 |
+| **`150.2K` 콜드 프리필** | `1,694.5 tok/s` (`88.658 s`) | **`1,696.3 tok/s`** (`88.564 s`, 재측정 `1,693.1`) | `±0.17 s` Engram NVMe 디스크 편차 내 소폭 우위 |
+
+> **요약**: Phase 9D로 디코드(`_rowmm_parts`)와 장문 프리필(`_gather_tiles`)의 양대 잔존 Triton 핫 커널이 모두 0-bit 네이티브 HIP으로 전환되었고, `aux_hc_finish_d5120` 회귀도 완전 복구되었습니다. 현재 120W 운영 기준으로 `par4_200` **`120.27 sum / 92.61 agg tok/s`**, 단일 AR **`35.15 tok/s`**, 128K 콜드 프리필 **`1,714.7 tok/s` (`76.43 s`)** 및 128K AR **`29.8 ms/tok`**를 기록합니다.
+

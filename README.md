@@ -22,35 +22,35 @@ cd ~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw && sha256sum -c model.fitq.s
 
 ## Verified Performance & Production Spec
 
-Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X each, SMU H2H, ROCm 10.1 / HIP 7.16, Linux 7.0 with `kho=off`, Zig 0.17.0, **Phase 9C `kit 1baff6f45b41`**, production 524K config):
+Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X each, SMU H2H, ROCm 10.1 / HIP 7.16, Linux 7.0 with `kho=off`, Zig 0.17.0, **Phase 9D `kit 615eadfdd3ce`**, production 524K config):
 
 | Metric | **Option 1: Dual USB4 TCP** *(2× USB4 only, 120W)* | **Option 2: 80G USB4-over-RDMA** *(120W Balanced / **`140W` GTR9 Boost**)* | Notes |
 | --- | ---: | ---: | --- |
-| **Code Decode (`DRAFTS=1`, 400t)** | **83.36 tok/s** | **86.43** / **86.70 tok/s** | `5.2–5.3 tok/round`, 100% deterministic & 0-bit row-invariant |
-| **Prose Decode (`DRAFTS=1`, 372t)** | **44.11–44.28 tok/s** | **49.24** / **49.43 tok/s** | Phase 9B/9C RDMA early-done + FP8 multi + RoPE/head fusions + 0-scratch `sparse_attn` |
-| **Korean Decode (`DRAFTS=1`, 200t)** | **48.72 tok/s** | **55.43** / **55.06 tok/s** | Pure `AR R=1`: **`35.11` (`120W`) / `35.19` (`140W`) tok/s** (`28.4 ms/tok`) |
-| **2-Stream Parallel (`2×200t`, sum / agg)** | **94.19 / 65.04 tok/s** | **98.47 / 71.87** (`140W`: `71.77` agg) | `AR_N2`: **`52.00 / 48.02`** (`140W`: **`52.39 / 48.19 tok/s`**) |
-| **4-Stream Parallel (`4×200t`, sum / agg)** | **115.82 / 86.54 tok/s** | **119.44 / 91.74** (`140W`: **`119.46 / 93.21`**) | `AR_N4`: **`75.43 / 68.28`** (`140W`: **`75.76 / 68.55`**) · Sampled (`T=0.6, k=56`): **`89.55 agg`** |
-| **Prompt Prefill (`2K` / `30K` / `97K` / `150K`)** | **1,747 / 1,761 / — / —** | **1,819 / 1,791 / 1,745 / 1,695** (`140W`: **1,888 / 1,860 / 1,815 / 1,785 tok/s**) | `140W` GTR9 boost: **`+3.8% ~ +5.3%`** (`150K` `-4.48 s`), `0` host fallback (`PREFILL_SPLIT=256`) |
+| **Code Decode (`DRAFTS=1`, 400t)** | **83.36 tok/s** | **85.96 – 86.43** / **86.70 tok/s** | `5.2–5.3 tok/round`, 100% deterministic & 0-bit row-invariant |
+| **Prose Decode (`DRAFTS=1`, 372t)** | **44.11–44.28 tok/s** | **49.24** / **49.43 tok/s** | Phase 9B–9D RDMA early-done + FP8 multi + RoPE/head fusions + native `rowmm_parts` |
+| **Korean Decode (`DRAFTS=1`, 200t)** | **48.72 tok/s** | **54.85 – 55.43** / **55.06 tok/s** | Pure `AR R=1`: **`35.15` (`120W`) / `35.19` (`140W`) tok/s** (`28.4 ms/tok`) |
+| **2-Stream Parallel (`2×200t`, sum / agg)** | **94.19 / 65.04 tok/s** | **96.93 – 98.47 / 71.89** (`140W`: `71.77` agg) | `AR_N2`: **`52.00 / 48.02`** (`140W`: **`52.39 / 48.19 tok/s`**) |
+| **4-Stream Parallel (`4×200t`, sum / agg)** | **115.82 / 86.54 tok/s** | **120.27 / 92.61** (`140W`: **`119.46 / 93.21`**) | `AR_N4`: **`75.28 / 68.12`** (`140W`: **`75.76 / 68.55`**) · Sampled (`T=0.6, k=56`): **`89.55 agg`** |
+| **Prompt Prefill (`2K` / `30K` / `97K` / `150K`)** | **1,747 / 1,761 / — / —** | **1,819 / 1,787 / 1,749 / 1,696** (`140W`: **1,888 / 1,860 / 1,815 / 1,785 tok/s**) | `140W` GTR9 boost: **`+3.8% ~ +5.3%`** (`150K` `-4.48 s`), `0` host fallback (`PREFILL_SPLIT=256`) |
 | **Context / KV Pool / Concurrency** | **524,288 / 1,048,576 pool / 4 streams** | *(same)* | `sf-disk` 64 GiB persistent prefix cache on both nodes (`PREFILL_SPLIT=256`) |
 | **Multimodal Vision** | **Enabled (`MODALITIES=text_image`)** | *(same)* | `MAX_IMAGES=128`, `MAX_IMAGE_TOKENS=65536` (~64–128 imgs/session), ViT on `node0` (`+1.22 GiB`) |
 | **Unbound v2 Weight Override** | **0.0% speed loss / +0 MiB VRAM** | *(same)* | `4.25 GiB`/node sidecar (`114` whole tensors + `1,856` sparse expert slices) |
 | **Per-node GPU Weight & RAM Footprint** | **`108.28 GiB` (`node1`) / `109.51 GiB` (`node0` w/ ViT)** | *(+`~0.6 GiB` RDMA slab)* | **`-200 MiB/node`** GTT arena saved (Phase 9A); **`8.3–9.7 GiB`** non-CMA RAM free |
 
-### Standardized Context Scaling (`pp` / `tg128`, Cold Real-Code Corpus, Phase 9C 80G RDMA + `amd_iommu=off`, 120W Balanced)
+### Standardized Context Scaling (`pp` / `tg128`, Cold Real-Code Corpus, Phase 9D 80G RDMA + `amd_iommu=off`, 120W Balanced)
 
-Measured with `temperature=0`, non-repeating real Zig/HIP source files, unique nonce per prompt (**`cached_tokens = 0`** verified on every `pp` row), `B=1`, pure Autoregressive (`draft=false`) and native lossless **DSpark MTP** (`draft=true`) on **Phase 9C (`9093d93b6`, `kit 1baff6f45b41`)**:
+Measured with `temperature=0`, non-repeating real Zig/HIP source files, unique nonce per prompt (**`cached_tokens = 0`** verified on every `pp` row), `B=1`, pure Autoregressive (`draft=false`) and native lossless **DSpark MTP** (`draft=true`) on **Phase 9D (`752925e20`, `kit 615eadfdd3ce`)**:
 
 | Context Depth (`N`) | Cold Prefill `pp` (`tok/s`) | Cold `TTFT` | Pure AR `tg128` (`draft=off`) | `TPOT` (AR) | Native DSpark MTP `tg128` (`draft=on`) | Notes |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **`0K`** *(29t)* | — | **`0.144 s`** | **`34.51 – 35.11 tok/s`** | **`28.5 – 29.0 ms`** | **`58.83 – 86.43 tok/s`** | `58.8` (`57%` acc, `tg128`) · `86.4` (`87%` acc, `code_400`, `AR==MTP` 0-bit) |
-| **`512`** *(485t)* | **`818.7 tok/s`** | **`0.59 s`** | **`34.63 tok/s`** | **`28.9 ms`** | — | Cold Engram lookup startup (`+19.8%` vs Phase 8) |
-| **`2K`** *(2,036t)* | **`1,538.8 tok/s`** | **`1.32 s`** | **`34.11 tok/s`** | **`29.3 ms`** | — | Real code (**`1,819 tok/s`** on `prefill_2k` @ 120W / **`1,888 tok/s`** @ 140W) |
-| **`8K`** *(8,177t)* | **`1,748.7 tok/s`** | **`4.68 s`** | **`34.03 tok/s`** | **`29.4 ms`** | **`50.85 tok/s`** (`54.1%` acc) | Warm-prefix follow-up TTFT: **`1.33 s`** (`6.2k tok/s` eff.) |
-| **`16K`** *(16,362t)* | **`1,783.9 tok/s`** | **`9.18 s`** | **`34.21 tok/s`** | **`29.2 ms`** | **`47.43 tok/s`** (`52.1%` acc) | Warm-prefix follow-up TTFT: **`1.32 s`** (`12.5k tok/s` eff.) |
-| **`32K`** *(32,752t)* | **`1,786.6 tok/s`** | **`18.35 s`** | **`34.05 tok/s`** | **`29.4 ms`** | **`61.33 tok/s`** (`73.9%` acc) | Peak real-code cold prefill (`120W`: **`1,791/s`**, `140W`: **`1,860/s`**); warm TTFT `1.36 s` |
-| **`64K`** *(65,499t)* | **`1,770.4 tok/s`** | **`37.02 s`** | **`33.80 tok/s`** | **`29.6 ms`** | **`51.92 tok/s`** (`60.0%` acc) | Warm-prefix follow-up TTFT **`1.40 s`** (`47.9k tok/s` eff.) |
-| **`128K`** *(131,062t)* | **`1,705.8 tok/s`** | **`76.89 s`** | **`33.54 tok/s`** | **`29.8 ms`** | **`57.04 tok/s`** (`67.2%` acc) | **Sub-30ms AR even at 128K!** Only **`+0.51 ms`** TPOT from `2K → 128K` (`4.0 µs/1K`); cached TTFT **`1.52 s`** (`89.3k tok/s` eff.) |
+| **`0K`** *(29t)* | — | **`0.144 s`** | **`34.84 – 35.15 tok/s`** | **`28.4 – 28.7 ms`** | **`59.36 – 85.96 tok/s`** | `59.4` (`57%` acc, `tg128`) · `86.0` (`87%` acc, `code_400`, `AR==MTP` 0-bit) |
+| **`512`** *(483t)* | **`821.4 tok/s`** | **`0.59 s`** | **`34.58 tok/s`** | **`28.9 ms`** | — | Cold Engram lookup startup (`+20.2%` vs Phase 8) |
+| **`2K`** *(2,035t)* | **`1,561.7 tok/s`** | **`1.30 s`** | **`33.80 tok/s`** | **`29.6 ms`** | — | Real code (**`1,819 tok/s`** on `prefill_2k` @ 120W / **`1,888 tok/s`** @ 140W) |
+| **`8K`** *(8,175t)* | **`1,718.2 tok/s`** | **`4.76 s`** | **`34.24 tok/s`** | **`29.2 ms`** | **`59.77 tok/s`** (`67.2%` acc) | Warm-prefix follow-up TTFT: **`1.34 s`** (`6.1k tok/s` eff.) |
+| **`16K`** *(16,362t)* | **`1,779.2 tok/s`** | **`9.20 s`** | **`34.19 tok/s`** | **`29.3 ms`** | **`57.21 tok/s`** (`66.7%` acc) | Warm-prefix follow-up TTFT: **`1.31 s`** (`12.6k tok/s` eff.) |
+| **`32K`** *(32,752t)* | **`1,775.7 tok/s`** | **`18.46 s`** | **`33.96 tok/s`** | **`29.5 ms`** | **`56.37 tok/s`** (`66.9%` acc) | Peak real-code cold prefill (`120W`: **`1,787/s`**, `140W`: **`1,860/s`**); warm TTFT `1.37 s` |
+| **`64K`** *(65,499t)* | **`1,763.7 tok/s`** | **`37.17 s`** | **`33.49 tok/s`** | **`29.9 ms`** | **`52.95 tok/s`** (`60.3%` acc) | Warm-prefix follow-up TTFT **`1.41 s`** (`47.7k tok/s` eff.) |
+| **`128K`** *(131,060t)* | **`1,714.7 tok/s`** | **`76.49 s`** | **`33.53 tok/s`** | **`29.8 ms`** | **`58.00 tok/s`** (`67.4%` acc) | **Sub-30ms AR & `-401 ms` cold prefill (`aux_hc_finish` + `aux.gather_tiles`)!** Warm TTFT **`1.51 s`** (`90.1k tok/s` eff.) |
 
 ---
 
