@@ -181,6 +181,65 @@ class TestUsageStore(unittest.TestCase):
             self.assertEqual(sum(b["requests"] for b in hourly["buckets"]), 23)
             s.close()
 
+    def test_recent_requests_seed_timestamp_and_prune(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "usage.db"
+            t0 = dt.datetime(2026, 12, 19, 9, 30, 15).timestamp()
+
+            s1 = UsageStore(db)
+            # 1. Initial seed marks pre-existing log entries as completed_at=None ("이전 기록")
+            n = s1.record_requests(
+                [
+                    {"req_id": "chatcmpl-old1", "id": "old1", "prompt": 100, "cached": 0, "tokens": 20, "finish": "stop", "rounds": 4, "accepted": 15, "drafted": 20, "acc_pct": 75.0, "thinking": True},
+                    {"req_id": "chatcmpl-old2", "id": "old2", "prompt": 200, "cached": 50, "tokens": 40, "finish": "stop", "rounds": 8, "accepted": 30, "drafted": 40, "acc_pct": 75.0, "thinking": False},
+                ],
+                ts=t0,
+                is_initial_seed=True,
+                max_keep=15,
+            )
+            self.assertEqual(n, 2)
+            # Re-sending identical items is a zero-write no-op
+            self.assertEqual(
+                s1.record_requests([{"req_id": "chatcmpl-old2", "id": "old2"}], ts=t0 + 5, is_initial_seed=False),
+                0,
+            )
+
+            # 2. Live completion gets exact detection timestamp
+            n2 = s1.record_requests(
+                [
+                    {"req_id": "chatcmpl-old2", "id": "old2"},
+                    {"req_id": "chatcmpl-live1", "id": "live1", "prompt": 500, "cached": 256, "tokens": 80, "finish": "stop", "rounds": 12, "accepted": 60, "drafted": 75, "acc_pct": 80.0, "thinking": True},
+                ],
+                ts=t0 + 10.0,
+                is_initial_seed=False,
+                max_keep=15,
+            )
+            self.assertEqual(n2, 1)
+            rows = s1.query_recent_requests(limit=50)
+            self.assertEqual([r["req_id"] for r in rows], ["chatcmpl-live1", "chatcmpl-old2", "chatcmpl-old1"])
+            self.assertEqual(rows[0]["completed_str"], "12-19 09:30:25")
+            self.assertIsNone(rows[1]["completed_at"])
+            self.assertEqual(rows[1]["completed_str"], "이전 기록")
+            s1.close()
+
+            # 3. Re-opening DB (dashboard restart) preserves existing timestamp even on initial_seed=True
+            s2 = UsageStore(db)
+            self.assertEqual(
+                s2.record_requests([{"req_id": "chatcmpl-live1", "id": "live1"}], ts=t0 + 100.0, is_initial_seed=True, max_keep=15),
+                0,
+            )
+            rows2 = s2.query_recent_requests(limit=50)
+            self.assertEqual(rows2[0]["completed_str"], "12-19 09:30:25")
+
+            # 4. Rolling prune strictly caps stored rows at max_keep
+            batch = [{"req_id": f"chatcmpl-b{i}", "id": f"b{i}", "prompt": 10, "tokens": 5} for i in range(25)]
+            s2.record_requests(batch, ts=t0 + 200.0, is_initial_seed=False, max_keep=15)
+            rows3 = s2.query_recent_requests(limit=100)
+            self.assertEqual(len(rows3), 15)
+            self.assertEqual(rows3[0]["req_id"], "chatcmpl-b24")
+            self.assertEqual(rows3[-1]["req_id"], "chatcmpl-b10")
+            s2.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

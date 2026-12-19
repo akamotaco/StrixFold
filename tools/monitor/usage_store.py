@@ -72,7 +72,31 @@ class UsageStore:
                 );
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS recent_requests (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    req_id TEXT NOT NULL UNIQUE,
+                    short_id TEXT NOT NULL,
+                    completed_at REAL,
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    thinking INTEGER NOT NULL DEFAULT 0,
+                    effort TEXT NOT NULL DEFAULT '',
+                    gen_tokens INTEGER NOT NULL DEFAULT 0,
+                    finish TEXT NOT NULL DEFAULT '',
+                    rounds INTEGER NOT NULL DEFAULT 0,
+                    accepted INTEGER NOT NULL DEFAULT 0,
+                    drafted INTEGER NOT NULL DEFAULT 0,
+                    acc_pct REAL NOT NULL DEFAULT 0.0
+                );
+                """
+            )
             self._conn.commit()
+            self._seen_req_ids: set[str] = {
+                str(r[0]) for r in cur.execute("SELECT req_id FROM recent_requests").fetchall()
+            }
+            self._recent_cache: list[dict[str, Any]] | None = None
 
     def close(self) -> None:
         with self._lock:
@@ -191,6 +215,122 @@ class UsageStore:
                 ),
             )
             self._conn.commit()
+
+    def record_requests(
+        self,
+        items_chrono: list[dict[str, Any]],
+        *,
+        ts: float,
+        is_initial_seed: bool = False,
+        max_keep: int = 1000,
+    ) -> int:
+        """Persist newly seen completed requests with detection timestamp.
+
+        Zero DB writes when all incoming req_ids are already in memory.
+        """
+        if not items_chrono:
+            return 0
+        new_items: list[dict[str, Any]] = []
+        with self._lock:
+            for it in items_chrono:
+                rid = str(it.get("req_id") or it.get("id") or "").strip()
+                if not rid or rid in self._seen_req_ids:
+                    continue
+                new_items.append(it)
+            if not new_items:
+                return 0
+
+            cur = self._conn.cursor()
+            inserted = 0
+            comp_ts = None if is_initial_seed else float(ts)
+            for it in new_items:
+                rid = str(it.get("req_id") or it.get("id") or "").strip()
+                short_id = str(it.get("id") or rid[-10:])
+                cur.execute(
+                    """
+                    INSERT OR IGNORE INTO recent_requests
+                        (req_id, short_id, completed_at, prompt_tokens, cached_tokens,
+                         thinking, effort, gen_tokens, finish, rounds, accepted, drafted, acc_pct)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rid,
+                        short_id,
+                        comp_ts,
+                        int(it.get("prompt", 0)),
+                        int(it.get("cached", 0)),
+                        1 if it.get("thinking") else 0,
+                        str(it.get("effort", "")),
+                        int(it.get("tokens", 0)),
+                        str(it.get("finish", "")),
+                        int(it.get("rounds", 0)),
+                        int(it.get("accepted", 0)),
+                        int(it.get("drafted", 0)),
+                        float(it.get("acc_pct", 0.0)),
+                    ),
+                )
+                self._seen_req_ids.add(rid)
+                if cur.rowcount > 0:
+                    inserted += 1
+
+            # Rolling prune to bound disk & memory strictly
+            keep = max(10, int(max_keep))
+            cur.execute(
+                """
+                DELETE FROM recent_requests
+                WHERE seq NOT IN (
+                    SELECT seq FROM recent_requests ORDER BY seq DESC LIMIT ?
+                )
+                """,
+                (keep,),
+            )
+            if cur.rowcount > 0:
+                self._seen_req_ids = {
+                    str(r[0]) for r in cur.execute("SELECT req_id FROM recent_requests").fetchall()
+                }
+            self._conn.commit()
+            self._recent_cache = None
+            return inserted
+
+    def query_recent_requests(self, limit: int = 50) -> list[dict[str, Any]]:
+        lim = max(1, min(1000, int(limit)))
+        with self._lock:
+            if lim == 50 and self._recent_cache is not None:
+                return list(self._recent_cache)
+            rows = self._conn.execute(
+                """
+                SELECT seq, req_id, short_id, completed_at, prompt_tokens, cached_tokens,
+                       thinking, effort, gen_tokens, finish, rounds, accepted, drafted, acc_pct
+                FROM recent_requests
+                ORDER BY seq DESC
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                cat = r["completed_at"]
+                cat_str = dt.datetime.fromtimestamp(float(cat)).strftime("%m-%d %H:%M:%S") if cat is not None else "이전 기록"
+                out.append({
+                    "seq": int(r["seq"]),
+                    "req_id": str(r["req_id"]),
+                    "id": str(r["short_id"]),
+                    "completed_at": round(float(cat), 2) if cat is not None else None,
+                    "completed_str": cat_str,
+                    "prompt": int(r["prompt_tokens"]),
+                    "cached": int(r["cached_tokens"]),
+                    "thinking": bool(r["thinking"]),
+                    "effort": str(r["effort"]),
+                    "tokens": int(r["gen_tokens"]),
+                    "finish": str(r["finish"]),
+                    "rounds": int(r["rounds"]),
+                    "accepted": int(r["accepted"]),
+                    "drafted": int(r["drafted"]),
+                    "acc_pct": round(float(r["acc_pct"]), 1),
+                })
+            if lim == 50:
+                self._recent_cache = out
+            return list(out)
 
     def _format_rows(self, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []

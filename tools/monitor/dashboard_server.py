@@ -706,6 +706,7 @@ def parse_rank_logs(rank0_lines: list[str], rank1_lines: list[str]) -> dict[str,
         if md:
             acc, dra = int(md.group(10)), int(md.group(11))
             recent_done.append({
+                "req_id": md.group(1),
                 "id": md.group(1)[-10:],
                 "prompt": int(md.group(2)),
                 "cached": int(md.group(3)),
@@ -742,6 +743,7 @@ def parse_rank_logs(rank0_lines: list[str], rank1_lines: list[str]) -> dict[str,
         "collectives": coll,
         "prompt_cache": pcache,
         "recent_done": recent_done[-20:][::-1],
+        "recent_done_chrono": recent_done,
         "sfdisk_last": sfdisk_last,
         "log_issues": log_issues[-40:][::-1],
     }
@@ -767,6 +769,7 @@ class ClusterCollector:
 
         self._tick = 0
         self._last_tick_ts = 0.0
+        self._seeded_requests = False
         self._prev_cpu: dict[str, list[int]] = {}
         self._prev_rdma: dict[str, tuple[float, dict[str, tuple[int, int, int]]]] = {}
         self._prev_counters: tuple[float, int, int, int, int] | None = None
@@ -1089,6 +1092,14 @@ class ClusterCollector:
                     recent_mtp_pct = round(100.0 * da / dd, 1)
             self._prev_counters = cur_c
 
+        if node0_data is not None:
+            self.usage.record_requests(
+                logs_info["recent_done_chrono"],
+                ts=now,
+                is_initial_seed=not self._seeded_requests,
+            )
+            self._seeded_requests = True
+
         llm_summary: dict[str, Any] = {
             "online": llm_health is not None and llm_health.get("status") == "ok",
             "status": (llm_health or {}).get("status", "offline"),
@@ -1107,7 +1118,7 @@ class ClusterCollector:
             "collectives": logs_info["collectives"],
             "prompt_cache": logs_info["prompt_cache"],
             "sfdisk_last": logs_info["sfdisk_last"],
-            "recent_done": logs_info["recent_done"],
+            "recent_done": self.usage.query_recent_requests(limit=50),
         }
 
         alerts = self._build_alerts(now, node1_data, node0_data, n0_err, llm_summary, logs_info)
@@ -1319,6 +1330,15 @@ def make_handler(collector: ClusterCollector):
                     lim = int(lim_s) if lim_s.isdigit() else None
                     data = collector.usage.query_usage(gran, limit=lim)
                     body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                    self._send_bytes(200, "application/json; charset=utf-8", body)
+                    return
+
+                if path == "/api/requests":
+                    qs = parse_qs(parts.query)
+                    lim_s = (qs.get("limit") or ["100"])[0]
+                    lim = int(lim_s) if lim_s.isdigit() else 100
+                    rows = collector.usage.query_recent_requests(limit=lim)
+                    body = json.dumps({"count": len(rows), "requests": rows}, ensure_ascii=False).encode("utf-8")
                     self._send_bytes(200, "application/json; charset=utf-8", body)
                     return
 

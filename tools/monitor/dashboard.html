@@ -166,6 +166,7 @@
   tr:last-child td { border-bottom: none; }
   .num { text-align: right; }
   .scroll-tbl { max-height: 380px; overflow: auto; }
+  .scroll-tbl thead th { position: sticky; top: 0; background: var(--card); z-index: 1; }
 
   /* USB4 visual matrix */
   .usb4-box {
@@ -394,12 +395,12 @@
 
     <div class="card">
       <div class="card-title">
-        <span>최근 완료 요청 (rank0.log)</span>
+        <span>최근 완료 요청 (SQLite 영구 보관 · 최대 1,000건)</span>
         <span id="done-cnt" class="pill muted">0건</span>
       </div>
       <div class="scroll-tbl">
         <table>
-          <thead><tr><th>ID</th><th class="num">Prompt</th><th class="num">Cached</th><th class="num">Output tok</th><th class="num">Rounds</th><th class="num">MTP %</th><th>Thinking</th><th>Finish</th></tr></thead>
+          <thead><tr><th>완료 시각</th><th>ID</th><th class="num">Prompt</th><th class="num">Cached</th><th class="num">Output tok</th><th class="num">Rounds</th><th class="num">MTP %</th><th>Thinking</th><th>Finish</th></tr></thead>
           <tbody id="done-tbody"></tbody>
         </table>
       </div>
@@ -1056,17 +1057,27 @@ function renderSnapshot(snap) {
   `;
 
   const done = llm.recent_done || [];
-  $('done-cnt').textContent = `최근 ${done.length}건`;
-  $('done-tbody').innerHTML = done.length ? done.map(d => `<tr>
-    <td>${esc(d.id)}</td>
-    <td class="num">${fmtInt(d.prompt)}</td>
-    <td class="num">${fmtInt(d.cached)}</td>
-    <td class="num c-green">${fmtInt(d.tokens)}</td>
-    <td class="num">${fmtInt(d.rounds)}</td>
-    <td class="num c-purple">${d.acc_pct}%</td>
-    <td>${d.thinking ? 'ON' : 'OFF'}</td>
-    <td>${esc(d.finish)}</td>
-  </tr>`).join('') : '<tr><td colspan="8" style="color:var(--muted)">완료된 요청 로그 없음</td></tr>';
+  $('done-cnt').textContent = `최근 ${done.length}건 (최대 50건 표시)`;
+  const doneSig = done.length ? `${done.length}:${done[0].seq || done[0].id}:${done[done.length - 1].seq || done[done.length - 1].id}` : '0';
+  if (doneSig !== window._lastDoneSig) {
+    window._lastDoneSig = doneSig;
+    $('done-tbody').innerHTML = done.length ? done.map(d => {
+      const tsCell = d.completed_at != null
+        ? `<span>${esc(d.completed_str || '-')}</span>`
+        : `<span style="color:var(--muted)">${esc(d.completed_str || '이전 기록')}</span>`;
+      return `<tr>
+        <td>${tsCell}</td>
+        <td title="${esc(d.req_id || d.id)}">${esc(d.id)}</td>
+        <td class="num">${fmtInt(d.prompt)}</td>
+        <td class="num">${fmtInt(d.cached)}</td>
+        <td class="num c-green">${fmtInt(d.tokens)}</td>
+        <td class="num">${fmtInt(d.rounds)}</td>
+        <td class="num c-purple">${d.acc_pct}%</td>
+        <td>${d.thinking ? 'ON' : 'OFF'}</td>
+        <td>${esc(d.finish)}</td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="9" style="color:var(--muted)">완료된 요청 기록 없음</td></tr>';
+  }
 
   // ---- TAB 3: SYSTEM & NETWORK ----
   renderNodeCard('card-node0', 'node0 (rank 0 · API)', n0, snap.node0_err);
