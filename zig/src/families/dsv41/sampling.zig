@@ -156,6 +156,136 @@ pub fn chooseAmong(values: []const f32, ids: []const i64, position: u64, s: Samp
     return ids[best];
 }
 
+/// Phase 9B (D1.3/D3.2): Merge per-rank local argmax entries (`[world, R, 4]` u32: `{val_bits, global_id, 0, 0}`)
+/// into global argmax token id for row `row`. Matches `argmax` / `tf_ds_glue_argmax_rows` bit-for-bit.
+pub fn mergeArgmaxMeta(meta: []const u32, world: usize, R: usize, row: usize) u32 {
+    const v0: f32 = @bitCast(meta[row * 4]);
+    if (std.math.isNan(v0)) return 0;
+    var best_v: f32 = -std.math.inf(f32);
+    var best_id: u32 = std.math.maxInt(u32);
+    for (0..world) |k| {
+        const off = (k * R + row) * 4;
+        const id = meta[off + 1];
+        if (id == std.math.maxInt(u32)) continue;
+        const v: f32 = @bitCast(meta[off]);
+        if (std.math.isNan(v)) continue;
+        if (best_id == std.math.maxInt(u32) or v > best_v or (v == best_v and id < best_id)) {
+            best_v = v;
+            best_id = id;
+        }
+    }
+    return if (best_id == std.math.maxInt(u32)) 0 else best_id;
+}
+
+/// Phase 9B (D1.3/D3.2): Draw (greedy or sampled) one row from per-rank pre-sorted Top-64 metadata
+/// (`[world, R, 128]` u32: 64 pairs of `(val_bits: u32, global_id: u32)` per rank/row).
+/// Bit-for-bit identical to `sampleRow` / `argmax` over the full vocabulary for all `0 < top_k <= max_candidates - margin`.
+pub fn sampleFromTopk64Meta(meta: []const u32, world: usize, R: usize, row: usize, position: u64, s: ?Sampling) !u32 {
+    if (s == null or s.?.temperature <= 0) {
+        var best_v: f32 = -std.math.inf(f32);
+        var best_id: u32 = std.math.maxInt(u32);
+        for (0..world) |k| {
+            const off = (k * R + row) * 128;
+            const id = meta[off + 1];
+            if (id == std.math.maxInt(u32)) continue;
+            const v: f32 = @bitCast(meta[off]);
+            if (std.math.isNan(v)) continue;
+            if (best_id == std.math.maxInt(u32) or v > best_v or (v == best_v and id < best_id)) {
+                best_v = v;
+                best_id = id;
+            }
+        }
+        return if (best_id == std.math.maxInt(u32)) 0 else best_id;
+    }
+    const sm = s.?;
+    if (sm.top_k == 0) return error.NeedsTopK;
+    if (sm.top_k + margin > max_candidates) return error.TooManyCandidates;
+    var curs: [8]usize = @splat(0);
+    std.debug.assert(world >= 1 and world <= curs.len);
+    var values: [max_candidates]f32 = undefined;
+    var ids: [max_candidates]i64 = undefined;
+    var width: usize = 0;
+    while (width < sm.top_k) {
+        var pick_rank: ?usize = null;
+        var pick_v: f32 = undefined;
+        var pick_id: i64 = undefined;
+        for (0..world) |k| {
+            if (curs[k] >= max_candidates) continue;
+            const off = (k * R + row) * 128 + curs[k] * 2;
+            const raw_id = meta[off + 1];
+            if (raw_id == std.math.maxInt(u32)) continue;
+            const v: f32 = @bitCast(meta[off]);
+            const id: i64 = @intCast(raw_id);
+            const is_better = if (pick_rank == null)
+                true
+            else if (std.math.isNan(pick_v))
+                !std.math.isNan(v) or (std.math.isNan(v) and id < pick_id)
+            else
+                before(v, id, pick_v, pick_id);
+            if (is_better) {
+                pick_rank = k;
+                pick_v = v;
+                pick_id = id;
+            }
+        }
+        const pr = pick_rank orelse break;
+        values[width] = pick_v;
+        ids[width] = pick_id;
+        width += 1;
+        curs[pr] += 1;
+    }
+    if (width == 0) return 0;
+    const k = @max(1, @min(sm.top_k, width));
+    return @intCast(chooseAmong(values[0..k], ids[0..k], position, sm));
+}
+
+test "mergeArgmaxMeta and sampleFromTopk64Meta match full-vocab argmax and sampleRow bit-for-bit" {
+    // Two ranks of 100 logits each (vocab = 200) with ties, negative values, -0.0f/+0.0f
+    var full: [200]f32 = undefined;
+    for (0..200) |i| {
+        const x: f32 = @floatFromInt(@as(i32, @intCast(i % 29)) - 14);
+        full[i] = x * 0.25;
+    }
+    full[42] = 7.5;
+    full[142] = 7.5; // cross-rank exact tie -> lower global id 42 wins
+    full[17] = 7.25;
+    full[188] = 7.25;
+
+    // Build rank 0 (0..99) and rank 1 (100..199) argmax metadata
+    var am_meta: [2 * 4]u32 = @splat(0);
+    for (0..2) |r| {
+        const slice = full[r * 100 ..][0..100];
+        const loc = argmax(slice);
+        am_meta[r * 4 + 0] = @bitCast(slice[loc]);
+        am_meta[r * 4 + 1] = @intCast(r * 100 + loc);
+    }
+    try std.testing.expectEqual(@as(u32, @intCast(argmax(&full))), mergeArgmaxMeta(&am_meta, 2, 1, 0));
+
+    // Build rank 0 and rank 1 Top-64 metadata
+    var tk_meta: [2 * 128]u32 = @splat(std.math.maxInt(u32));
+    for (0..2) |r| {
+        var vs: [max_candidates]f32 = undefined;
+        var is: [max_candidates]i64 = undefined;
+        const w = topCandidates(full[r * 100 ..][0..100], max_candidates, &vs, &is);
+        for (0..w) |j| {
+            tk_meta[r * 128 + j * 2 + 0] = @bitCast(vs[j]);
+            tk_meta[r * 128 + j * 2 + 1] = @intCast(r * 100 + @as(usize, @intCast(is[j])));
+        }
+    }
+    try std.testing.expectEqual(@as(u32, @intCast(argmax(&full))), try sampleFromTopk64Meta(&tk_meta, 2, 1, 0, 123, null));
+    for ([_]Sampling{
+        .{ .seed = 101, .temperature = 0.6, .top_k = 20, .top_p = 0.95, .min_p = 0.0 },
+        .{ .seed = 404, .temperature = 1.0, .top_k = 56, .top_p = 0.9, .min_p = 0.05 },
+        .{ .seed = 777, .temperature = 0.8, .top_k = 1, .top_p = 1.0, .min_p = 0.0 },
+    }) |sm| {
+        for ([_]u64{ 0, 17, 2229 }) |pos| {
+            const want: u32 = @intCast(try sampleRow(&full, pos, sm));
+            const got = try sampleFromTopk64Meta(&tk_meta, 2, 1, 0, pos, sm);
+            try std.testing.expectEqual(want, got);
+        }
+    }
+}
+
 test "splitmix64 draws as exact_sampling.uniform makes them" {
     // (seed, position, id) -> the bits of exact_sampling.uniform's double
     try std.testing.expectEqual(@as(u64, 0x3fe8cd8867d6a69c), @as(u64, @bitCast(uniform(101, 2229, 2581))));

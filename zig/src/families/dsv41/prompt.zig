@@ -521,6 +521,11 @@ pub fn fill(e: *const Engine, dst: u64, value: u8, bytes: usize) !void {
 /// Dispatches a list of linear projections (FITQ t4/plain8, FP8, or BF16 dense) on m (1..128) rows.
 pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const DType) !void {
     if (m == 0 or m > 128 or ls.len > 8) return error.NotADecodeWindow;
+    if (m <= 16 and dense.canGemvMulti(e.dk, ls, xs, ldxs, ldos, m)) {
+        var bf16: [4]bool = undefined;
+        for (types, 0..) |dt, i| bf16[i] = dt == .bf16;
+        return dense.gemvMulti(e.dk.?, e.s, ls, xs, ldxs, outs, ldos, bf16[0..ls.len], m);
+    }
     for (ls, 0..) |l, i| {
         if (l.fitq != null) {
             const fql = e.fql orelse return error.NoFitqLinearKernels;
@@ -823,7 +828,11 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         .window = c.window,
         .one_split = one_split,
     });
-    try tri_norm.ropeHeads(e.t, ch.o, rope.cos, rope.sin, ch.pos, rd, true, n, hl, hd);
+    const groups = lay.groups;
+    const fused_woa_rope = lay.wo_a[0].fitq != null and groups <= 4 and fitq_linear.canFuseWoaInvRope(e.fql, lay.wo_a[0..groups], hd, rd);
+    if (!fused_woa_rope) {
+        try tri_norm.ropeHeads(e.t, ch.o, rope.cos, rope.sin, ch.pos, rd, true, n, hl, hd);
+    }
     // ring[pos[-keep:] % R] = kv[-keep:] (ring mode wrote them before the attention)
     const keep: usize = if (ring_mode) 0 else @min(n, ring_rows);
     if (keep > 0) {
@@ -833,11 +842,14 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         try e.ops.scatterRows(e.s, kv + (n - keep) * hd * 2, hd * 2, ch.ring_idx, ring, hd * 2, hd * 2, keep);
     }
     // wo_a: each group's column block of o read in place, written into its column block of u; then wo_b to fp32
-    const groups = lay.groups;
     const gk = hl * hd / groups;
     const uw = groups * lay.wo_a[0].n;
     var col: usize = 0;
-    if (lay.wo_a[0].fitq != null and groups <= 4) {
+    if (fused_woa_rope) {
+        const fql = e.fql orelse return error.NoFitqLinearKernels;
+        const fsc = ch.fql orelse return error.NoFitqLinearScratch;
+        try fitq_linear.woaInvRope(fql, e.s, lay.wo_a[0..groups], fsc, ch.o, hl * hd, rope.cos, rope.sin, ch.pos, rd, ch.u, uw, n);
+    } else if (lay.wo_a[0].fitq != null and groups <= 4) {
         const fql = e.fql orelse return error.NoFitqLinearKernels;
         const fsc = ch.fql orelse return error.NoFitqLinearScratch;
         try fitq_linear.woa(fql, e.s, lay.wo_a[0..groups], fsc, ch.o, hl * hd, ch.u, uw, n);

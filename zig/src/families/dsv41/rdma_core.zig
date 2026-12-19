@@ -69,8 +69,14 @@ pub const Core = struct {
                 k.logExchange(q, site, bytes, t0, "ibv_post_send failed");
                 return k.fail(5);
             };
-            const outcome = k.completions(q, site, bytes, len, t0, &wc);
-            if (outcome != 0) return outcome;
+            // Phase 9B (D1.1): Wait for peer's RX first (while Opportunistically polling send CQ),
+            // verify trailer and publish `done = q` IMMEDIATELY so GPU coll_collect wakes up without
+            // waiting for our own TX ACK tail; then still drain `have_send(q)` before advancing `q`
+            // so TX[slot] is guaranteed sent before slot wraparound (nslot >= 2, 0 data-race risk).
+            var have_send = false;
+            const rx_outcome = k.waitRecv(q, site, bytes, len, t0, &wc, &have_send);
+            if (rx_outcome != 0) return rx_outcome;
+            if (k.stop.load(.acquire) != 0) return 0;
             const got: *const nic.Trailer = @ptrCast(@alignCast(k.rx[base + at ..].ptr));
             if (got.magic != nic.trailer_magic or !std.mem.eql(u8, &got.epoch, &k.epoch) or got.q != q or got.bytes != bytes or got.site != site or got.rank != 1 - k.rank) {
                 std.log.warn("collectives: rank {d} proxy trailer mismatch at gather {d}: this rank's site {d}/{d} bytes {d}, the peer's (rank {d}) gather {d} site {d}/{d} bytes {d}{s}", .{
@@ -82,19 +88,22 @@ pub const Core = struct {
             if (k.warn_ns > 0 and wire.monotonicNs() -| t0 > k.warn_ns) k.logExchange(q, site, bytes, t0, "done (this rank's coll.collect waited for it)");
             @atomicStore(u64, &k.shared.slot[slot].done, q, .release);
             _ = k.exchanged.fetchAdd(1, .monotonic);
+            if (!have_send) {
+                const tx_outcome = k.waitSend(q, site, bytes, t0, &wc);
+                if (tx_outcome != 0) return tx_outcome;
+                if (k.stop.load(.acquire) != 0) return 0;
+            }
             q += 1;
         }
         return 0;
     }
 
-    /// Both completions of gather q: the local send (TX[s] may be re-staged) and the peer's write (RX[s] is complete).
-    fn completions(k: *Core, q: u64, site: u32, bytes: u64, len: usize, t0: u64, wc: *[1]vabi.Wc) u32 {
-        var have_send = false;
-        var have_recv = false;
+    /// Wait for the peer's RX completion of gather q (polling send CQ opportunistically along the way).
+    fn waitRecv(k: *Core, q: u64, site: u32, bytes: u64, len: usize, t0: u64, wc: *[1]vabi.Wc, have_send: *bool) u32 {
         var last = t0;
         var spins: u32 = 0;
-        while (!(have_send and have_recv)) {
-            if (!have_send) {
+        while (true) {
+            if (!have_send.*) {
                 const n = k.nic.poll(k.nic.cq_send, wc);
                 if (n < 0) return k.fail(5);
                 for (wc[0..@intCast(n)]) |w| {
@@ -103,11 +112,11 @@ pub const Core = struct {
                         return k.fail(nic.statusCode(w.status));
                     }
                     k.sends += 1;
-                    if (w.wr_id == q) have_send = true;
+                    if (w.wr_id == q) have_send.* = true;
                 }
                 if (n > 0) last = wire.monotonicNs();
             }
-            if (!have_recv) {
+            {
                 const n = k.nic.poll(k.nic.cq_recv, wc);
                 if (n < 0) return k.fail(5);
                 for (wc[0..@intCast(n)]) |w| {
@@ -127,11 +136,9 @@ pub const Core = struct {
                         });
                         return k.fail(3);
                     }
-                    have_recv = true;
+                    return 0;
                 }
-                if (n > 0) last = wire.monotonicNs();
             }
-            if (have_send and have_recv) break;
             if (k.stop.load(.acquire) != 0) return 0;
             if (@atomicLoad(u32, &k.shared.abort, .acquire) != 0) {
                 tcp_proxy.deviceGaveUp(k.shared, k.rank, q, k.nslot, "waiting for the completions of gather");
@@ -141,7 +148,7 @@ pub const Core = struct {
             if (spins % 256 == 0) {
                 const now = wire.monotonicNs();
                 if (now -| last > k.progress_ns) {
-                    k.logExchange(q, site, bytes, t0, if (have_send) "no write from the peer within the progress deadline (Timeout)" else "no send completion within the progress deadline (Timeout)");
+                    k.logExchange(q, site, bytes, t0, "no write from the peer within the progress deadline (Timeout)");
                     return k.fail(2);
                 }
                 if (k.peer_fd >= 0 and spins % 4096 == 0 and peerGone(k.peer_fd)) {
@@ -151,7 +158,43 @@ pub const Core = struct {
             }
             std.atomic.spinLoopHint();
         }
-        return 0;
+    }
+
+    /// Drain the local TX completion of gather q after `done = q` has already been published to the GPU.
+    fn waitSend(k: *Core, q: u64, site: u32, bytes: u64, t0: u64, wc: *[1]vabi.Wc) u32 {
+        var last = wire.monotonicNs();
+        var spins: u32 = 0;
+        while (true) {
+            const n = k.nic.poll(k.nic.cq_send, wc);
+            if (n < 0) return k.fail(5);
+            for (wc[0..@intCast(n)]) |w| {
+                if (w.status != vabi.wc_success) {
+                    k.logExchange(q, site, bytes, t0, k.nic.statusText(w.status));
+                    return k.fail(nic.statusCode(w.status));
+                }
+                k.sends += 1;
+                if (w.wr_id == q) return 0;
+            }
+            if (n > 0) last = wire.monotonicNs();
+            if (k.stop.load(.acquire) != 0) return 0;
+            if (@atomicLoad(u32, &k.shared.abort, .acquire) != 0) {
+                tcp_proxy.deviceGaveUp(k.shared, k.rank, q, k.nslot, "waiting for the send completion of gather");
+                return k.fail(2);
+            }
+            spins +%= 1;
+            if (spins % 256 == 0) {
+                const now = wire.monotonicNs();
+                if (now -| last > k.progress_ns) {
+                    k.logExchange(q, site, bytes, t0, "no send completion within the progress deadline (Timeout)");
+                    return k.fail(2);
+                }
+                if (k.peer_fd >= 0 and spins % 4096 == 0 and peerGone(k.peer_fd)) {
+                    k.logExchange(q, site, bytes, t0, "the peer closed its control socket (PeerLost)");
+                    return k.fail(1);
+                }
+            }
+            std.atomic.spinLoopHint();
+        }
     }
 
     fn fail(k: *Core, code: u32) u32 {

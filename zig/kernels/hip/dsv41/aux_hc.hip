@@ -352,16 +352,21 @@ extern "C" __global__ __launch_bounds__(320) void tf_ds_aux_hc_finish_d5120(tf_d
     __shared__ float s_wsum[10];
     __shared__ float s_mix[25];
 
+    const bool cached = (a.flags & 1u) != 0u;
     const float p0 = pre_in[0], p1 = pre_in[1], p2 = pre_in[2], p3 = pre_in[3];
     float c[16];
     float ss_c = 0.0f;
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
         const int col = k * 2560 + tid * 8;
-        const tf_u32x4 x0p = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 0 * D + col));
-        const tf_u32x4 x1p = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 1 * D + col));
-        const tf_u32x4 x2p = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 2 * D + col));
-        const tf_u32x4 x3p = __builtin_nontemporal_load(reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 3 * D + col));
+        const TF_GLOBAL tf_u32x4* xp0 = reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 0 * D + col);
+        const TF_GLOBAL tf_u32x4* xp1 = reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 1 * D + col);
+        const TF_GLOBAL tf_u32x4* xp2 = reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 2 * D + col);
+        const TF_GLOBAL tf_u32x4* xp3 = reinterpret_cast<const TF_GLOBAL tf_u32x4*>(x + 3 * D + col);
+        const tf_u32x4 x0p = cached ? *xp0 : __builtin_nontemporal_load(xp0);
+        const tf_u32x4 x1p = cached ? *xp1 : __builtin_nontemporal_load(xp1);
+        const tf_u32x4 x2p = cached ? *xp2 : __builtin_nontemporal_load(xp2);
+        const tf_u32x4 x3p = cached ? *xp3 : __builtin_nontemporal_load(xp3);
         const uint32_t a0[4] = {x0p.x, x0p.y, x0p.z, x0p.w};
         const uint32_t a1[4] = {x1p.x, x1p.y, x1p.z, x1p.w};
         const uint32_t a2[4] = {x2p.x, x2p.y, x2p.z, x2p.w};
@@ -403,8 +408,10 @@ extern "C" __global__ __launch_bounds__(320) void tf_ds_aux_hc_finish_d5120(tf_d
             const uint32_t oh = bf16_rne(hi_f(ww[u]) * (c[k * 8 + u * 2 + 1] * rinv));
             ow[u] = ol | (oh << 16);
         }
-        __builtin_nontemporal_store(tf_u32x4{ow[0], ow[1], ow[2], ow[3]},
-                                    reinterpret_cast<TF_GLOBAL tf_u32x4*>(out + col));
+        const tf_u32x4 packed = tf_u32x4{ow[0], ow[1], ow[2], ow[3]};
+        TF_GLOBAL tf_u32x4* op = reinterpret_cast<TF_GLOBAL tf_u32x4*>(out + col);
+        if (cached) *op = packed;
+        else __builtin_nontemporal_store(packed, op);
     }
 
     if (wave == 0) {

@@ -214,6 +214,7 @@ pub const Model = struct {
     ids64: []i64,
     vocab: usize,
     logits: []f32, // round.max_rows rows of logits on the host
+    head_meta_host: []u32, // world * round.max_rows * 128 u32s (16 KiB): gathered local argmax / Top-64
     amax: u64, // u32 [round.max_rows]: a round's greedy tokens on the device (roundArgmax)
     amax_host: [round.max_rows]u32 = undefined,
     // the stream a fill is running: its slot and its view of the caches (its extent from base)
@@ -736,6 +737,7 @@ pub const Model = struct {
         m.ids64 = try a.alloc(i64, chunk_rows);
         m.vocab = sp.world * m.w.head.n;
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
+        m.head_meta_host = try a.alloc(u32, sp.world * round.max_rows * 128);
         return m;
     }
 
@@ -1488,12 +1490,22 @@ pub const Model = struct {
         return m.ch.head_g;
     }
 
+    /// Whether the loaded kit supports the requested round head mode (`argmax` / `topk64` need Phase 9B glue kernels).
+    pub fn canHeadMode(m: *const Model, mode: round.HeadMode) bool {
+        return switch (mode) {
+            .full => true,
+            .argmax => m.ops.head_argmax_local != null,
+            .topk64 => m.ops.head_topk64_local != null,
+        };
+    }
+
     /// One round over every stream's window (rows.windows, each with its stream's slot and extent), then each window
     /// whose stream drafts has its rows' taps absorbed into its slot's drafter rings at its positions (the served
     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
     /// overwrites them). absorb[i]: window i's stream drafts.
-    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool) !void {
+    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, head_mode: round.HeadMode) !void {
         const e = &m.eng;
+        m.rd.head_mode = head_mode;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
@@ -1571,6 +1583,23 @@ pub const Model = struct {
     }
 
     /// The round's logits, R rows of the vocabulary, on the host (after verify).
+    /// The round's greedy tokens from `.argmax` head mode: zero extra GPU launch, zero 2nd stream sync, 32..512 B D2H.
+    pub fn roundArgmaxMeta(m: *Model, R: usize) ![]const u32 {
+        const d = m.ctx.d;
+        const n_u32 = m.eng.world * R * 4;
+        try gpu.copyD2H(d, std.mem.sliceAsBytes(m.head_meta_host[0..n_u32]), m.rd.head_meta);
+        for (0..R) |r| m.amax_host[r] = @import("sampling.zig").mergeArgmaxMeta(m.head_meta_host[0..n_u32], m.eng.world, R, r);
+        return m.amax_host[0..R];
+    }
+
+    /// The round's gathered per-rank Top-64 metadata from `.topk64` head mode: zero 2nd sync, 1..16 KiB D2H.
+    pub fn roundTopk64Meta(m: *Model, R: usize) ![]const u32 {
+        const d = m.ctx.d;
+        const n_u32 = m.eng.world * R * 128;
+        try gpu.copyD2H(d, std.mem.sliceAsBytes(m.head_meta_host[0..n_u32]), m.rd.head_meta);
+        return m.head_meta_host[0..n_u32];
+    }
+
     /// The round's greedy tokens, R rows (the device's argmax of the round's logits, as sampling.argmax), on the host.
     pub fn roundArgmax(m: *Model, R: usize) ![]const u32 {
         const d = m.ctx.d;

@@ -36,6 +36,8 @@ pub const Ops = struct {
     gather: gpu.Function,
     copy16: gpu.Function,
     argmax_rows: gpu.Function,
+    head_argmax_local: ?gpu.Function = null,
+    head_topk64_local: ?gpu.Function = null,
     gpu_clock: ?gpu.Function, // profiles only
     /// HIP: nanoseconds a tick of the device's constant wall clock in 32.32 fixed point, glue.clock's last parameter
     /// (CUDA's %globaltimer counts nanoseconds itself).
@@ -298,6 +300,32 @@ pub const Ops = struct {
         a.add(@as(c_int, @intCast(n)));
         a.add(out);
         try go(o.argmax_rows, s, rows, 1024, &a);
+    }
+
+    /// Phase 9B (D1.3/D3.2): Local-shard argmax per row -> out [rows, 4] u32 = {val_bits, global_id, 0, 0} (16 B/row).
+    pub fn headArgmaxLocal(o: *const Ops, s: gpu.Stream, logits: u64, ld: usize, n: usize, id_base: usize, rows: usize, out: u64) !void {
+        if (rows == 0 or n == 0) return;
+        const f = o.head_argmax_local orelse return error.MissingKernel;
+        var a: gpu.Args = .{};
+        a.add(logits);
+        a.add(@as(u64, ld));
+        a.add(@as(i32, @intCast(n)));
+        a.add(@as(u32, @intCast(id_base)));
+        a.add(out);
+        try go(f, s, rows, 1024, &a);
+    }
+
+    /// Phase 9B (D1.3/D3.2): Local-shard exact Top-64 per row -> out [rows, 64] (val_bits, global_id) (512 B/row).
+    pub fn headTopk64Local(o: *const Ops, s: gpu.Stream, logits: u64, ld: usize, n: usize, id_base: usize, rows: usize, out: u64) !void {
+        if (rows == 0 or n == 0) return;
+        const f = o.head_topk64_local orelse return error.MissingKernel;
+        var a: gpu.Args = .{};
+        a.add(logits);
+        a.add(@as(u64, ld));
+        a.add(@as(i32, @intCast(n)));
+        a.add(@as(u32, @intCast(id_base)));
+        a.add(out);
+        try go(f, s, rows, 512, &a);
     }
 
     /// The GPU clock (ns) into buf[i] when the stream reaches it (a profile; on HIP the wall clock scaled to ns).

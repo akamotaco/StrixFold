@@ -104,9 +104,10 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_coll_stage(tf_ds_coll_sh
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
-        const uint32_t n = __hip_atomic_fetch_add(&s->staged, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1;
-        if (n == gridDim.x) {
-            __hip_atomic_store(&s->staged, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool last = (gridDim.x == 1u) ||
+            (__hip_atomic_fetch_add(&s->staged, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u == gridDim.x);
+        if (last) {
+            if (gridDim.x > 1u) __hip_atomic_store(&s->staged, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             s->slot[slot].bytes = bytes;
             s->slot[slot].site = site;
             __hip_atomic_store(&s->seq, q, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -140,9 +141,10 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_coll_collect(tf_ds_coll_
     tf_ds_coll_copy(peer, rx + (uint64_t)slot * slot_bytes, bytes);
     __syncthreads();
     if (threadIdx.x == 0) {
-        const uint32_t n = __hip_atomic_fetch_add(&s->collected, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1;
-        if (n == gridDim.x) {
-            __hip_atomic_store(&s->collected, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const bool last = (gridDim.x == 1u) ||
+            (__hip_atomic_fetch_add(&s->collected, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u == gridDim.x);
+        if (last) {
+            if (gridDim.x > 1u) __hip_atomic_store(&s->collected, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             __hip_atomic_store(&s->slot[slot].consumed, q, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         }
     }

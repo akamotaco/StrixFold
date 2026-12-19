@@ -667,18 +667,41 @@ pub const Drafter = struct {
             .parts = .{ .pm = dr.pm_, .pl = dr.pl_, .po = dr.po_ },
         });
         try tri_norm.ropeHeads(t, dr.o, rope.cos, rope.sin, pos, rd, true, R, hl, hd);
-        // wo_ab: dense/FP8 runs per-group GEMV/GEMM directly
+        // wo_ab: dense/FP8 runs fused multi-output WMMA GEMV (R<=20) or per-group GEMV/GEMM
         const uw = lay.groups * lay.wo_a[0].n;
         const gw = hl * hd / lay.groups;
         if (lay.wo_a[0].dense == 0 or lay.wo_b.dense == 0) return notPorted(@src());
-        var col: usize = 0;
-        for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
-            if (R <= 20) {
-                try dense.gemvBf16(e.dk orelse return error.NoDenseKernels, e.s, wo, dr.o + gi * gw * 2, hl * hd, dr.u + col * 2, uw, R);
-            } else {
-                try dense.gemmOut(e.dk, e.s, e.blas, wo, dr.o + gi * gw * 2, hl * hd, dr.u + col * 2, uw, R, false, true);
+        if (R <= 20 and lay.groups >= 2 and lay.groups <= 4) {
+            var xs_wo: [4]u64 = undefined;
+            var ldxs_wo: [4]usize = undefined;
+            var outs_wo: [4]u64 = undefined;
+            var ldos_wo: [4]usize = undefined;
+            const bf16_wo = [4]bool{ true, true, true, true };
+            var col_m: usize = 0;
+            for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+                xs_wo[gi] = dr.o + gi * gw * 2;
+                ldxs_wo[gi] = hl * hd;
+                outs_wo[gi] = dr.u + col_m * 2;
+                ldos_wo[gi] = uw;
+                col_m += wo.n;
             }
-            col += wo.n;
+            if (dense.canGemvMulti(e.dk, lay.wo_a[0..lay.groups], xs_wo[0..lay.groups], ldxs_wo[0..lay.groups], ldos_wo[0..lay.groups], R)) {
+                try dense.gemvMulti(e.dk.?, e.s, lay.wo_a[0..lay.groups], xs_wo[0..lay.groups], ldxs_wo[0..lay.groups], outs_wo[0..lay.groups], ldos_wo[0..lay.groups], bf16_wo[0..lay.groups], R);
+            } else {
+                for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+                    try dense.gemvBf16(e.dk orelse return error.NoDenseKernels, e.s, wo, xs_wo[gi], hl * hd, outs_wo[gi], uw, R);
+                }
+            }
+        } else {
+            var col: usize = 0;
+            for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+                if (R <= 20) {
+                    try dense.gemvBf16(e.dk orelse return error.NoDenseKernels, e.s, wo, dr.o + gi * gw * 2, hl * hd, dr.u + col * 2, uw, R);
+                } else {
+                    try dense.gemmOut(e.dk, e.s, e.blas, wo, dr.o + gi * gw * 2, hl * hd, dr.u + col * 2, uw, R, false, true);
+                }
+                col += wo.n;
+            }
         }
         // (on HIP the attention gather's own block: an in-place gather, Engine.sendOf)
         const pa_out = e.sendOf(dr.pa, dr.ga, R * c.hidden * 4);

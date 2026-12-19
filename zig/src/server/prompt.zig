@@ -21,9 +21,8 @@ pub fn renderIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, t
     return renderNormalizedIds(srv, cx, normalized, tools, thinking, effort, generation);
 }
 
-/// Render normalized messages without rejecting authenticated image placeholders a second time.
-fn renderNormalizedIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, thinking: bool, effort: ?[]const u8, generation: bool) errors.Refused![]const u32 {
-    const normalized = try messages_mod.toolArguments(cx, messages, srv.dialect);
+/// Render normalized messages (already normalized and tool-argument-expanded) once per generation flag.
+fn renderPreparedIds(srv: *Server, cx: *Cx, ready: Value, tools: []const Value, thinking: bool, effort: ?[]const u8, generation: bool) errors.Refused![]const u32 {
     var problem: []const u8 = "";
     const options: model_text.RenderOptions = .{
         .tools = if (tools.len > 0) Value{ .array = @constCast(tools) } else null,
@@ -32,7 +31,7 @@ fn renderNormalizedIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Va
         .reasoning_effort = if (thinking) effort else null,
         .reasoning_effort_value = if (thinking) srv.effortValue(effort) else null,
     };
-    var ids = srv.text.renderIds(cx.a, normalized, options, &problem) catch |e| switch (e) {
+    var ids = srv.text.renderIds(cx.a, ready, options, &problem) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Template => return cx.fail(.server, "{s}", .{problem}),
     };
@@ -49,6 +48,12 @@ fn renderNormalizedIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Va
     return ids;
 }
 
+/// Render normalized messages without rejecting authenticated image placeholders a second time.
+fn renderNormalizedIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, thinking: bool, effort: ?[]const u8, generation: bool) errors.Refused![]const u32 {
+    const normalized = try messages_mod.toolArguments(cx, messages, srv.dialect);
+    return renderPreparedIds(srv, cx, normalized, tools, thinking, effort, generation);
+}
+
 /// A request's prompt: raw text or ids for a completion, else the chat template's, with its history length.
 pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort: ?[]const u8) errors.Refused!Rendered {
     if (input.prompt) |p| switch (p) {
@@ -61,14 +66,17 @@ pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort:
     if (input.images.len > 0) {
         const vision = srv.info.vision orelse return cx.refuse("image input: this engine has no vision hook");
         const tagged = try imageIdentities(cx, input.messages, vision.placeholder, input.images.len);
-        const raw = try renderNormalizedIds(srv, cx, tagged, input.tools, thinking, effort, true);
-        const raw_history = try renderNormalizedIds(srv, cx, tagged, input.tools, thinking, effort, false);
+        const ready = try messages_mod.toolArguments(cx, tagged, srv.dialect);
+        const raw = try renderPreparedIds(srv, cx, ready, input.tools, thinking, effort, true);
+        const raw_history = try renderPreparedIds(srv, cx, ready, input.tools, thinking, effort, false);
         var r = try spans(srv, cx, raw, input.images);
         r.history_len = expandedAt(raw, historyLen(raw, raw_history), vision.token, r.images);
         return r;
     }
-    const prompt = try renderIds(srv, cx, input.messages, input.tools, thinking, effort, true);
-    const history = try renderIds(srv, cx, input.messages, input.tools, thinking, effort, false);
+    const normalized = try messages_mod.normalize(cx, input.messages, srv.late_system, srv.needs_user_after_tool, srv.dialect);
+    const ready = try messages_mod.toolArguments(cx, normalized, srv.dialect);
+    const prompt = try renderPreparedIds(srv, cx, ready, input.tools, thinking, effort, true);
+    const history = try renderPreparedIds(srv, cx, ready, input.tools, thinking, effort, false);
     return .{ .ids = prompt, .history_len = historyLen(prompt, history) };
 }
 

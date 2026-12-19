@@ -120,10 +120,21 @@ fn evenRows(r: usize) usize {
     return (r + 1) & ~@as(usize, 1);
 }
 
+/// How the round's final head gathers logits across TP ranks (Phase 9B D1.3/D3.2):
+/// - full: full vocab gather -> rd.logits [R, world * hn] (grammar, round_sha, trace_rounds>=2, Probe, layer_main)
+/// - argmax: local per-rank argmax (16 B/row) gathered into rd.head_meta (zero copyRows, zero 2nd sync)
+/// - topk64: local per-rank exact Top-64 (512 B/row) gathered into rd.head_meta (bit-exact for top_k<=56)
+pub const HeadMode = enum(u8) {
+    full = 0,
+    argmax = 1,
+    topk64 = 2,
+};
+
 /// A round's buffers for up to max_rows rows (Python allocates them a round; their contents never carry over).
 pub const Round = struct {
     r: usize = 0,
     bucket: usize = 0,
+    head_mode: HeadMode = .full,
     glue: u64, // int64 [glue_n, max_rows]
     // RoundDecoder.inputs: one int64 buffer of five rows (ids, positions, slots, the extent's base and end). The
     // served [5, R] puts the positions R * 8 bytes in, 16-byte aligned at even R only. Here each row is R rounded up
@@ -203,6 +214,8 @@ pub const Round = struct {
     hl: u64, // fp32 [R, columns]
     hg: u64, // fp32 [world, R, columns]
     logits: u64, // fp32 [R, world * columns]: the rows' logits, the ranks' columns in rank order
+    head_meta_send: u64 = 0, // [R, 128] u32 (512 B/row) on non-HIP; 0 on HIP (in-place in head_meta)
+    head_meta: u64 = 0, // [world, R, 128] u32 (16 KiB at R=16, world=2): gathered local argmax or Top-64
     taps: u64, // bf16 [R, taps * D]
     sink: tri_hc.Sink,
     // the mixes' side work (their dots and the Sinkhorn: useSide) on a stream of its own, joined at the next mix
@@ -355,6 +368,8 @@ pub const Round = struct {
         rd.hl = if (gpu.backend == .hip) 0 else try a.take(R * w.head.n * 4);
         rd.hg = try a.take(e.world * R * hh * 4);
         rd.logits = try a.take(R * e.world * hh * 4);
+        rd.head_meta_send = if (gpu.backend == .hip) 0 else try a.take(R * 512);
+        rd.head_meta = try a.take(e.world * R * 512);
         rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
         var ev = try gpu.Event.init(e.d, false);
         errdefer ev.deinit();
@@ -603,7 +618,10 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         try tri_basic.rmsnorm(t, rd.qa, lay.wq_a.n, lay.q_norm, rd.qr, lay.wq_a.n, c.eps, R, lay.wq_a.n);
     }
     try tri_norm.kvNormRope(t, rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), c.eps, true, rd_dim, rd.kout, R, hd);
-    if (fused_qnorm) {
+    const fused_q_rope = fused_qnorm and fitq_linear.canFuseDecRope(e.fql, lay.wq_b, R, hd, rd_dim);
+    if (fused_q_rope) {
+        try fitq_linear.linearPreRotatedRope(e.fql.?, e.s, lay.wq_b, ch.fql.?, rd.q, lay.wq_b.n, rope.cos, rope.sin, pos, rd_dim, R);
+    } else if (fused_qnorm) {
         try fitq_linear.linearPreRotated(e.fql.?, e.s, lay.wq_b, ch.fql.?, rd.q, lay.wq_b.n, R, true, false);
     } else if (lay.wq_b.fitq != null) {
         const fql = e.fql orelse return error.NoFitqLinearKernels;
@@ -613,7 +631,9 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         const dk = e.dk orelse return error.NoDenseKernels;
         try dense.gemvBf16(dk, e.s, lay.wq_b, rd.qr, lay.wq_a.n, rd.q, lay.wq_b.n, R);
     } else return error.UnsupportedProjection;
-    try tri_norm.ropeHeads(t, rd.q, rope.cos, rope.sin, pos, rd_dim, false, R, hl, hd);
+    if (!fused_q_rope) {
+        try tri_norm.ropeHeads(t, rd.q, rope.cos, rope.sin, pos, rd_dim, false, R, hl, hd);
+    }
     if (need_iq) {
         const iqb = lay.idx_wq_b.?;
         if (iqb.fitq != null) {
@@ -920,7 +940,7 @@ pub const Graphs = struct {
     /// (0: never), the check that the eager path leaves the state the graphs do.
     eager_every: u64 = 0,
 
-    pub const Key = struct { rows: u32, bucket: u64, stretch: u32 };
+    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, head_mode: HeadMode = .full };
     const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry };
 
     pub fn init(gpa: std.mem.Allocator) Graphs {
@@ -1012,7 +1032,8 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         }
         try rd.clock(e, Round.clock_wait);
         if (graphs != null and !eager) {
-            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn }, e, rd, ch, cs, rings, &cy, li, end);
+            const key_hm: HeadMode = if (end == w.layers.len and probe == null) rd.head_mode else .full;
+            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .head_mode = key_hm }, e, rd, ch, cs, rings, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
             if (graphs) |g| g.eager += 1;
@@ -1109,18 +1130,41 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     try rd.mark(e, .post);
     cy.* = .{ .h = h, .spare = spare, .pre = pre, .pre_f = pre_f, .ntap = ntap, .sh = sh, .kk = rd.kk, .has_cand = rd.has_cand, .has_cblk = rd.has_cblk };
     if (end < w.layers.len) return;
-    // the head on every row: the logits, the ranks' columns in rank order (g.permute(1, 0, 2))
+    // the head on every row: full vocab gather (.full) or local argmax / Top-64 metadata gather (.argmax / .topk64)
+    const hm: HeadMode = if (probe != null) .full else rd.head_mode;
     try tri_basic.collapseNorm(t, h, pre, w.norm, rd.xc, c.eps, R, d);
     const hn: usize = w.head.n;
-    const hl = e.sendOf(rd.hl, rd.hg, R * hn * 4);
-    try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{hl}, &.{hn}, &.{.f32});
-    try Probe.check(probe, .head_cols, w.layers.len, hl);
-    const hh = hn;
-    try e.gatherF32(hl, rd.hg, R * hn, .at(.round_head, w.layers.len));
-    try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
-    for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
-    try rd.mark(e, .head);
-    try Probe.check(probe, .logits, w.layers.len, rd.logits);
+    switch (hm) {
+        .full => {
+            const hl = e.sendOf(rd.hl, rd.hg, R * hn * 4);
+            try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{hl}, &.{hn}, &.{.f32});
+            try Probe.check(probe, .head_cols, w.layers.len, hl);
+            const hh = hn;
+            try e.gatherF32(hl, rd.hg, R * hn, .at(.round_head, w.layers.len));
+            try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
+            for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+            try rd.mark(e, .head);
+            try Probe.check(probe, .logits, w.layers.len, rd.logits);
+        },
+        .argmax => {
+            // Write local [R, hn] logits into rd.logits (scratch), reduce to 16 B/row (val, global_id, 0, 0), gather R*4 f32s
+            try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{rd.logits}, &.{hn}, &.{.f32});
+            const meta_bytes = R * 16;
+            const ms = e.sendOf(rd.head_meta_send, rd.head_meta, meta_bytes);
+            try e.ops.headArgmaxLocal(e.s, rd.logits, hn, hn, @as(usize, e.comm.rank) * hn, R, ms);
+            try e.gatherF32(ms, rd.head_meta, R * 4, .at(.round_head, w.layers.len));
+            try rd.mark(e, .head);
+        },
+        .topk64 => {
+            // Write local [R, hn] logits into rd.logits (scratch), select local Top-64 (512 B/row), gather R*128 f32s
+            try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{rd.logits}, &.{hn}, &.{.f32});
+            const meta_bytes = R * 512;
+            const ms = e.sendOf(rd.head_meta_send, rd.head_meta, meta_bytes);
+            try e.ops.headTopk64Local(e.s, rd.logits, hn, hn, @as(usize, e.comm.rank) * hn, R, ms);
+            try e.gatherF32(ms, rd.head_meta, R * 128, .at(.round_head, w.layers.len));
+            try rd.mark(e, .head);
+        },
+    }
     if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
 }
 

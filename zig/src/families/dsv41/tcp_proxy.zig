@@ -389,8 +389,12 @@ pub const TcpProxy = struct {
         if (code != 0) t.poison(code);
     }
 
+    /// Phase 9B (D1.2): keep small decode gathers (<=24 KiB: R=1 20 KiB) on 1 WG (zero inter-WG atomics,
+    /// 5x less system-scope coherent polling contention) and 24..64 KiB (R=2..3) on 2 WGs.
     pub fn blocks(bytes: usize) u32 {
-        return @intCast(std.math.clamp((bytes + 4095) / 4096, 1, 64));
+        if (bytes <= 24 * 1024) return 1;
+        if (bytes <= 64 * 1024) return 2;
+        return @intCast(std.math.clamp((bytes + 16383) / 16384, 4, 64));
     }
 
     fn allGather(ptr: *anyopaque, stream: gpu.Stream, site: coll.Site, send: u64, recv: u64, bytes: usize) coll.Error!void {

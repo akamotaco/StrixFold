@@ -472,6 +472,81 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_rot_q_1024_bf16(
 }
 
 /* ============================================================================
+ * 3a. Phase 9B (P5.2): Fused Inverse RoPE + rot_in=1024 A8 Quantization (prefill wo_a)
+ * Eliminates aux.rope_heads(inv) (~200-250 ms on 64K prefill) + ch.o read/write pass;
+ * 0-ULP bit-exact to aux_rope_heads(inv) -> rot_q_1024 for hd=512, rd<=512.
+ * Grid: (rows, groups, 1), Block: 512 (16 waves, 16 KB LDS).
+ * ============================================================================ */
+extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_rot_q_1024_rope_bf16(
+    const uint16_t* __restrict__ x, const uint32_t* __restrict__ sign_in,
+    const float* __restrict__ cos_t, const float* __restrict__ sin_t, const int64_t* __restrict__ pos,
+    int8_t* __restrict__ act_i8, float* __restrict__ act_scale, int32_t* __restrict__ act_sum,
+    int32_t rows, int32_t groups, int32_t rd, int64_t ldx) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t g = blockIdx.y;
+    if (row >= static_cast<uint32_t>(rows) || g >= static_cast<uint32_t>(groups)) return;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int blk4 = tid >> 7;
+    const int sub_wave = (tid >> 5) & 3;
+    const int ltid = tid & 127;
+
+    tf_ds_cgptr_t<uint16_t> x_row = tf_ds_gconst<uint16_t>(reinterpret_cast<uintptr_t>(x)) +
+                                    static_cast<uint64_t>(row) * ldx + static_cast<uint64_t>(g) * 4096ULL;
+    tf_ds_cgptr_t<uint32_t> sig_g = tf_ds_gconst<uint32_t>(reinterpret_cast<uintptr_t>(sign_in));
+    tf_ds_cgptr_t<float> cos_g = tf_ds_gconst<float>(reinterpret_cast<uintptr_t>(cos_t));
+    tf_ds_cgptr_t<float> sin_g = tf_ds_gconst<float>(reinterpret_cast<uintptr_t>(sin_t));
+    const int64_t p_row = tf_ds_gconst<int64_t>(reinterpret_cast<uintptr_t>(pos))[row];
+    const uint32_t rope_start = 512u - static_cast<uint32_t>(rd);
+    const uint32_t d0 = static_cast<uint32_t>(sub_wave) * 128u + static_cast<uint32_t>(lane) * 4u;
+
+    __shared__ float s_x[4096];
+    __shared__ float s_max[16];
+    __shared__ int32_t s_sum[16];
+
+    float c0 = 0.0f, c1 = 0.0f, s0 = 0.0f, s1 = 0.0f;
+    const bool do_rope = (d0 >= rope_start);
+    if (do_rope) {
+        const uint32_t pair0 = (d0 - rope_start) >> 1;
+        const uint64_t roff = static_cast<uint64_t>(p_row) * static_cast<uint64_t>(rd >> 1) + pair0;
+        c0 = cos_g[roff];      c1 = cos_g[roff + 1];
+        s0 = -sin_g[roff];     s1 = -sin_g[roff + 1];
+    }
+
+    const uint32_t b1024 = static_cast<uint32_t>(blk4) * 1024u;
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const uint32_t s = static_cast<uint32_t>(it * 4 + sub_wave);
+        const uint32_t col0 = b1024 + s * 128u + static_cast<uint32_t>(lane) * 4u;
+        float v[4];
+        tf_ds_load_bf16x4(x_row + col0, v);
+        if (do_rope) {
+            const float re0 = fmaf(v[0], c0, -(v[1] * s0));
+            const float im0 = fmaf(v[1], c0, v[0] * s0);
+            const float re1 = fmaf(v[2], c1, -(v[3] * s1));
+            const float im1 = fmaf(v[3], c1, v[2] * s1);
+            v[0] = FqlRoundBf16(re0);
+            v[1] = FqlRoundBf16(im0);
+            v[2] = FqlRoundBf16(re1);
+            v[3] = FqlRoundBf16(im1);
+        }
+        const uint32_t sw = sig_g[col0 >> 5];
+        const uint32_t sb = col0 & 31u;
+        v[0] = ((sw >> (sb + 0u)) & 1u) ? -v[0] : v[0];
+        v[1] = ((sw >> (sb + 1u)) & 1u) ? -v[1] : v[1];
+        v[2] = ((sw >> (sb + 2u)) & 1u) ? -v[2] : v[2];
+        v[3] = ((sw >> (sb + 3u)) & 1u) ? -v[3] : v[3];
+        tf_ds_wht128(v);
+        reinterpret_cast<float4*>(s_x)[col0 >> 2] = make_float4(v[0], v[1], v[2], v[3]);
+    }
+    __syncthreads();
+
+    FqlRot1024Epilogue(s_x, s_max, s_sum, act_i8, act_scale, act_sum, row, g, static_cast<uint32_t>(rows), wave, lane, blk4, ltid);
+}
+
+/* ============================================================================
  * 3b. Phase 8B: Fused Sparse-Attn Split Merge + Inverse RoPE + rot_in=1024 A8 Quant
  * Replaces _sparse_attn_merge (Triton) + aux_rope_heads(inv) + rot_q_1024 (3 launches -> 1,
  * 0 rd.o VRAM round-trips, 0-ULP bit-exact for H=32, HD=512, groups=4, splits=8).
@@ -672,11 +747,13 @@ extern "C" __global__ void __launch_bounds__(640) tf_ds_fitq_rot_f32_1024_bf16(
  * Each wave owns one complete 128-element output row (32 lanes x 4 elements).
  * Eliminates the second LDS roundtrip + barrier and reduces global stores 4x.
  * ============================================================================ */
-template <bool OutBf16>
+template <bool OutBf16, bool WithRope = false>
 static __device__ __forceinline__ void FqlUnrotateStore(
     const float* __restrict__ epi_row, const uint32_t* __restrict__ out_signs,
     void* __restrict__ dst_row, uint32_t row_base, uint32_t out_col_base,
-    int32_t accumulate, int lane) {
+    int32_t accumulate, int lane,
+    const float* __restrict__ cos_t = nullptr, const float* __restrict__ sin_t = nullptr,
+    const int64_t* __restrict__ pos = nullptr, uint64_t row_idx = 0, int32_t rd = 0) {
     constexpr float kInvSqrt128 = 0.08838834764831844f;
     float v[4];
     const float4 fv = reinterpret_cast<const float4*>(epi_row)[lane];
@@ -693,6 +770,31 @@ static __device__ __forceinline__ void FqlUnrotateStore(
     v[2] *= ((sw >> (sb + 2u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
     v[3] *= ((sw >> (sb + 3u)) & 1u) ? -kInvSqrt128 : kInvSqrt128;
     if constexpr (OutBf16) {
+        if constexpr (WithRope) {
+            const uint32_t col_in_head = (row_base & 511u) + static_cast<uint32_t>(lane) * 4u;
+            const uint32_t rope_start = 512u - static_cast<uint32_t>(rd);
+            if (col_in_head >= rope_start) {
+                v[0] = FqlRoundBf16(v[0]);
+                v[1] = FqlRoundBf16(v[1]);
+                v[2] = FqlRoundBf16(v[2]);
+                v[3] = FqlRoundBf16(v[3]);
+                const uint32_t pair0 = (col_in_head - rope_start) >> 1;
+                const int64_t p_row = tf_ds_gconst<int64_t>(reinterpret_cast<uintptr_t>(pos))[row_idx];
+                const uint64_t roff = static_cast<uint64_t>(p_row) * static_cast<uint64_t>(rd >> 1) + pair0;
+                tf_ds_cgptr_t<float> cg = tf_ds_gconst<float>(reinterpret_cast<uintptr_t>(cos_t));
+                tf_ds_cgptr_t<float> sg = tf_ds_gconst<float>(reinterpret_cast<uintptr_t>(sin_t));
+                const float c0 = cg[roff], c1 = cg[roff + 1];
+                const float s0 = sg[roff], s1 = sg[roff + 1];
+                const float re0 = fmaf(v[0], c0, -(v[1] * s0));
+                const float im0 = fmaf(v[0], s0, v[1] * c0);
+                const float re1 = fmaf(v[2], c1, -(v[3] * s1));
+                const float im1 = fmaf(v[2], s1, v[3] * c1);
+                v[0] = re0;
+                v[1] = im0;
+                v[2] = re1;
+                v[3] = im1;
+            }
+        }
         uint2 packed;
         packed.x = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(v[0]))) |
                    (static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(v[1]))) << 16);
@@ -788,13 +890,15 @@ static __device__ __forceinline__ void FqlDecDot4Loop(
     }
 }
 
-template <bool OutBf16>
+template <bool OutBf16, bool WithRope = false>
 static __device__ __forceinline__ void tf_ds_fitq_lin_dec_t4_body(
     const uint32_t* __restrict__ streams, const __half* __restrict__ s_row,
     const uint32_t* __restrict__ out_signs, const int8_t* __restrict__ act_i8,
     const float* __restrict__ act_scale, const int32_t* __restrict__ act_sum,
     void* __restrict__ y, int32_t n, int32_t k, int32_t rows, int64_t ldy,
-    float unit, float c_shift, int32_t accumulate, uint32_t blk_id, uint32_t out_col_base) {
+    float unit, float c_shift, int32_t accumulate, uint32_t blk_id, uint32_t out_col_base,
+    const float* __restrict__ cos_t = nullptr, const float* __restrict__ sin_t = nullptr,
+    const int64_t* __restrict__ pos = nullptr, int32_t rd = 0) {
     (void)n;
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -860,7 +964,8 @@ static __device__ __forceinline__ void tf_ds_fitq_lin_dec_t4_body(
                 void* dst_row = OutBf16
                     ? static_cast<void*>(reinterpret_cast<__hip_bfloat16*>(y) + row_idx * ldy)
                     : static_cast<void*>(reinterpret_cast<float*>(y) + row_idx * ldy);
-                FqlUnrotateStore<OutBf16>(ep.y[wave], out_signs, dst_row, blk_id * 128u, out_col_base, accumulate, lane);
+                FqlUnrotateStore<OutBf16, WithRope>(ep.y[wave], out_signs, dst_row, blk_id * 128u, out_col_base,
+                                                    accumulate, lane, cos_t, sin_t, pos, row_idx, rd);
             }
             if (sub + 8 < rr || r0 + 16 < rows) __syncthreads();
         }
@@ -883,6 +988,18 @@ extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_lin_dec_t4_bf16(
     float unit, float c_shift) {
     tf_ds_fitq_lin_dec_t4_body<true>(streams, s_row, out_signs, act_i8, act_scale, act_sum,
                                      y, n, k, rows, ldy, unit, c_shift, 0, blockIdx.x, 0u);
+}
+
+/* Phase 9B (D2.2): Fused wq_b decode t4 -> BF16 + forward RoPE on last rd dims of each 512-dim head (-40 launches/rnd). */
+extern "C" __global__ void __launch_bounds__(512) tf_ds_fitq_lin_dec_t4_bf16_rope(
+    const uint32_t* streams, const __half* s_row, const uint32_t* out_signs,
+    const int8_t* act_i8, const float* act_scale, const int32_t* act_sum,
+    __hip_bfloat16* y, const float* cos_t, const float* sin_t, const int64_t* pos,
+    int32_t n, int32_t k, int32_t rows, int32_t rd, int64_t ldy,
+    float unit, float c_shift) {
+    tf_ds_fitq_lin_dec_t4_body<true, true>(streams, s_row, out_signs, act_i8, act_scale, act_sum,
+                                           y, n, k, rows, ldy, unit, c_shift, 0, blockIdx.x, 0u,
+                                           cos_t, sin_t, pos, rd);
 }
 
 /* ============================================================================

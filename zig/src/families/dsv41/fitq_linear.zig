@@ -28,10 +28,12 @@ pub const Kernels = struct {
     rot_q_256: gpu.Function,
     rmsnorm_rot_q_256: ?gpu.Function = null,
     rot_q_1024: gpu.Function,
+    rot_q_1024_rope: ?gpu.Function = null,
     attn_merge_rope_rot1024: ?gpu.Function = null,
     rot_f32_1024: gpu.Function,
     dec_t4_f32: gpu.Function,
     dec_t4_bf16: gpu.Function,
+    dec_t4_bf16_rope: ?gpu.Function = null,
     woa_dec_t4_bf16: gpu.Function,
     pre_t4_f32: gpu.Function,
     pre_t4_bf16: gpu.Function,
@@ -142,6 +144,66 @@ pub fn canFuseWoaAttnParts(k: ?*const Kernels, ws: []const weights.Linear, rows:
     }
     const fl0 = ws[0].fitq orelse return false;
     return fl0.kind == .t4 and ws[0].k == 4096 and fl0.rot_in == 1024 and fl0.rot_out == 128;
+}
+
+/// Whether `wq_b` decode (`rows <= 16`) can fuse forward RoPE into `dec_t4_bf16_rope`.
+pub fn canFuseDecRope(k: ?*const Kernels, l: weights.Linear, rows: usize, hd: usize, rd: usize) bool {
+    const fql = k orelse return false;
+    const fl = l.fitq orelse return false;
+    return fql.dec_t4_bf16_rope != null and fl.kind == .t4 and fl.rot_out == 128 and
+        rows > 0 and rows <= 16 and hd == 512 and rd > 0 and rd <= 128 and (rd & 7) == 0 and
+        l.n > 0 and l.n % 512 == 0 and l.k > 0 and l.k <= 4096 and l.k % 16 == 0;
+}
+
+/// Whether prefill `ropeHeads(inv) + wo_a` can fuse inverse RoPE into `rot_q_1024_rope`.
+pub fn canFuseWoaInvRope(k: ?*const Kernels, ws: []const weights.Linear, hd: usize, rd: usize) bool {
+    const fql = k orelse return false;
+    if (fql.rot_q_1024_rope == null or ws.len == 0 or ws.len > 4 or hd != 512 or rd == 0 or rd > 512 or (rd & 7) != 0) {
+        return false;
+    }
+    const fl0 = ws[0].fitq orelse return false;
+    return fl0.kind == .t4 and ws[0].k == 4096 and fl0.rot_in == 1024 and fl0.rot_out == 128;
+}
+
+/// Phase 9B (D2.2): FITQ t4 decode (`rows <= 16`) -> BF16 with fused forward RoPE (assumes `sc.act_*` pre-rotated).
+pub fn linearPreRotatedRope(
+    k: *const Kernels,
+    s: gpu.Stream,
+    l: weights.Linear,
+    sc: Scratch,
+    y: u64,
+    ldy: usize,
+    cos_t: u64,
+    sin_t: u64,
+    pos: u64,
+    rd: usize,
+    rows: usize,
+) !void {
+    if (rows == 0) return;
+    const f = k.dec_t4_bf16_rope orelse return error.MissingKernel;
+    const fl = l.fitq orelse return error.NotFitqLinear;
+    if (fl.kind != .t4 or rows > 16 or rows > sc.cap or l.k == 0 or l.k > 4096 or l.k % 16 != 0 or l.n == 0 or l.n % 512 != 0 or fl.rot_out != 128 or rd == 0 or rd > 128 or (rd & 7) != 0) {
+        return error.UnsupportedShape;
+    }
+    var a: gpu.Args = .{};
+    a.add(fl.streams);
+    a.add(fl.s_row);
+    a.add(fl.out_signs);
+    a.add(sc.act_i8);
+    a.add(sc.act_scale);
+    a.add(sc.act_sum);
+    a.add(y);
+    a.add(cos_t);
+    a.add(sin_t);
+    a.add(pos);
+    a.add(@as(i32, @intCast(l.n)));
+    a.add(@as(i32, @intCast(l.k)));
+    a.add(@as(i32, @intCast(rows)));
+    a.add(@as(i32, @intCast(rd)));
+    a.add(@as(i64, @intCast(ldy)));
+    a.add(fl.unit);
+    a.add(fl.c_shift);
+    try gpu.launch.launch(f, .{ .grid = .{ .x = l.n / 128 }, .block = .{ .x = 512 } }, s, &a);
 }
 
 /// Phase 8B: Fused RMSNorm + rot_in=256 A8 quantization (writes BF16 `out_norm` AND `sc.act_*`).
@@ -387,6 +449,45 @@ pub fn woaFromAttnParts(
         .rows = @intCast(rows), .groups = @intCast(ws.len), .splits = @intCast(splits), .rd = @intCast(rd),
     });
     try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(ws.len) }, .block = .{ .x = 512 } }, s, &a);
+    try launchWoaT4(k, s, ws, fl0, sc, y, ldy, rows);
+}
+
+/// Phase 9B (P5.2): Fused inverse RoPE + multi-group rot_q_1024 + FITQ t4 wo_a projection (prefill).
+pub fn woaInvRope(
+    k: *const Kernels,
+    s: gpu.Stream,
+    ws: []const weights.Linear,
+    sc: Scratch,
+    x: u64,
+    ldx: usize,
+    cos_t: u64,
+    sin_t: u64,
+    pos: u64,
+    rd: usize,
+    y: u64,
+    ldy: usize,
+    rows: usize,
+) !void {
+    if (rows == 0 or ws.len == 0) return;
+    const f = k.rot_q_1024_rope orelse return error.MissingKernel;
+    if (rd == 0 or rd > 512 or (rd & 7) != 0) return error.UnsupportedShape;
+    const fl0 = try validateWoa(ws, sc, rows);
+    {
+        var a: gpu.Args = .{};
+        a.add(x);
+        a.add(fl0.sign_in);
+        a.add(cos_t);
+        a.add(sin_t);
+        a.add(pos);
+        a.add(sc.act_i8);
+        a.add(sc.act_scale);
+        a.add(sc.act_sum);
+        a.add(@as(i32, @intCast(rows)));
+        a.add(@as(i32, @intCast(ws.len)));
+        a.add(@as(i32, @intCast(rd)));
+        a.add(@as(i64, @intCast(ldx)));
+        try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(ws.len) }, .block = .{ .x = 512 } }, s, &a);
+    }
     try launchWoaT4(k, s, ws, fl0, sc, y, ldy, rows);
 }
 

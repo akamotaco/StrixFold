@@ -22,6 +22,7 @@ pub const Kernels = struct {
     fp8_gemv_wmma_ks8: ?gpu.Function = null,
     fp8_gemv_bf16_wmma_ks4: ?gpu.Function = null,
     fp8_gemv_bf16_wmma_ks8: ?gpu.Function = null,
+    fp8_gemv_multi_wmma_ks8: ?gpu.Function = null,
     fp8_shared_swiglu_wmma_ks4: ?gpu.Function = null,
     fp8_shared_swiglu_wmma_ks8: ?gpu.Function = null,
     fp8_gemm_wmma_128_f32: ?gpu.Function = null,
@@ -36,6 +37,80 @@ pub const Kernels = struct {
 pub const block_cols_w1 = 8;
 /// Output columns a coalesced KSplit LDS-WMMA decode block owns (BN=16).
 pub const block_cols_wmma_dec = 16;
+
+/// Phase 9B (D2.1): Multi-output FP8 E4M3fn + UE8M0 WMMA decode args (matches abi.h tf_ds_fp8_multi_args, 208 B).
+pub const Fp8MultiArgs = extern struct {
+    w: [4]u64 = .{ 0, 0, 0, 0 },
+    s: [4]u64 = .{ 0, 0, 0, 0 },
+    x: [4]u64 = .{ 0, 0, 0, 0 },
+    y: [4]u64 = .{ 0, 0, 0, 0 },
+    ldx: [4]u32 = .{ 0, 0, 0, 0 },
+    ldy: [4]u32 = .{ 0, 0, 0, 0 },
+    n: [4]u32 = .{ 0, 0, 0, 0 },
+    blk_off: [4]u32 = .{ 0, 0, 0, 0 },
+    k: i32 = 0,
+    rows: i32 = 0,
+    n_outs: u32 = 0,
+    bf16_mask: u32 = 0,
+};
+
+/// Whether 2..4 FP8 projections with uniform K (K % 256 == 0) can fuse into one WMMA ks8 multi-output launch.
+pub fn canGemvMulti(
+    k: ?*const Kernels,
+    ls: []const weights.Linear,
+    xs: []const u64,
+    ldxs: []const usize,
+    ldos: []const usize,
+    rows: usize,
+) bool {
+    const dk = k orelse return false;
+    if (dk.fp8_gemv_multi_wmma_ks8 == null or rows == 0 or ls.len < 2 or ls.len > 4) return false;
+    const k0 = ls[0].k;
+    if (k0 == 0 or k0 % 256 != 0) return false;
+    for (ls, 0..) |l, i| {
+        if (l.fitq != null or l.dense == 0 or l.fp8_scales == 0 or l.k != k0 or l.n == 0) return false;
+        if (l.dense % 16 != 0 or !wantFp8WmmaDec(xs[i]) or ldxs[i] < l.k or ldxs[i] % 8 != 0 or ldos[i] < l.n) return false;
+    }
+    return true;
+}
+
+/// Phase 9B (D2.1): Fused 2..4-output FP8 WMMA ks8 decode launch (exact per-output local block K-stagger, 0-ULP identical).
+pub fn gemvMulti(
+    k: *const Kernels,
+    s: gpu.Stream,
+    ls: []const weights.Linear,
+    xs: []const u64,
+    ldxs: []const usize,
+    outs: []const u64,
+    ldos: []const usize,
+    out_bf16: []const bool,
+    rows: usize,
+) !void {
+    const f = k.fp8_gemv_multi_wmma_ks8 orelse return error.MissingKernel;
+    if (rows == 0) return;
+    if (!canGemvMulti(k, ls, xs, ldxs, ldos, rows)) return error.UnsupportedShape;
+    var ma: Fp8MultiArgs = .{
+        .k = @intCast(ls[0].k),
+        .rows = @intCast(rows),
+        .n_outs = @intCast(ls.len),
+    };
+    var total_blks: u32 = 0;
+    for (ls, 0..) |l, i| {
+        ma.w[i] = l.dense;
+        ma.s[i] = l.fp8_scales;
+        ma.x[i] = xs[i];
+        ma.y[i] = outs[i];
+        ma.ldx[i] = @intCast(ldxs[i]);
+        ma.ldy[i] = @intCast(ldos[i]);
+        ma.n[i] = @intCast(l.n);
+        ma.blk_off[i] = total_blks;
+        if (out_bf16[i]) ma.bf16_mask |= (@as(u32, 1) << @intCast(i));
+        total_blks += @intCast((l.n + block_cols_wmma_dec - 1) / block_cols_wmma_dec);
+    }
+    var a: gpu.Args = .{};
+    a.add(ma);
+    try gpu.launch.launch(f, .{ .grid = .{ .x = total_blks }, .block = .{ .x = 256 } }, s, &a);
+}
 
 /// Always route aligned FP8 decode/verify windows (R >= 1) through the coalesced KSplit LDS-WMMA
 /// kernels so every batch size R=1..20 sums K tiles in the exact same hardware order (100% row-invariant).
