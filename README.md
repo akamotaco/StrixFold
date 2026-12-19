@@ -26,12 +26,12 @@ Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx11
 
 | Metric | **Option 1: Dual USB4 TCP** *(2× USB4 only, 120W)* | **Option 2: 80G USB4-over-RDMA** *(120W Balanced / **`140W` GTR9 Boost**)* | Notes |
 | --- | ---: | ---: | --- |
-| **Code Decode (`DRAFTS=1`, 400t)** | **83.36 tok/s** | **85.96 – 86.43** / **86.70 tok/s** | `5.2–5.3 tok/round`, 100% deterministic & 0-bit row-invariant |
-| **Prose Decode (`DRAFTS=1`, 372t)** | **44.11–44.28 tok/s** | **49.24** / **49.43 tok/s** | Phase 9B–9D RDMA early-done + FP8 multi + RoPE/head fusions + native `rowmm_parts` |
-| **Korean Decode (`DRAFTS=1`, 200t)** | **48.72 tok/s** | **54.85 – 55.43** / **55.06 tok/s** | Pure `AR R=1`: **`35.15` (`120W`) / `35.19` (`140W`) tok/s** (`28.4 ms/tok`) |
-| **2-Stream Parallel (`2×200t`, sum / agg)** | **94.19 / 65.04 tok/s** | **96.93 – 98.47 / 71.89** (`140W`: `71.77` agg) | `AR_N2`: **`52.00 / 48.02`** (`140W`: **`52.39 / 48.19 tok/s`**) |
-| **4-Stream Parallel (`4×200t`, sum / agg)** | **115.82 / 86.54 tok/s** | **120.27 / 92.61** (`140W`: **`119.46 / 93.21`**) | `AR_N4`: **`75.28 / 68.12`** (`140W`: **`75.76 / 68.55`**) · Sampled (`T=0.6, k=56`): **`89.55 agg`** |
-| **Prompt Prefill (`2K` / `30K` / `97K` / `150K`)** | **1,747 / 1,761 / — / —** | **1,819 / 1,787 / 1,749 / 1,696** (`140W`: **1,888 / 1,860 / 1,815 / 1,785 tok/s**) | `140W` GTR9 boost: **`+3.8% ~ +5.3%`** (`150K` `-4.48 s`), `0` host fallback (`PREFILL_SPLIT=256`) |
+| **Code Decode (`DRAFTS=1`, 400t)** | **83.36 tok/s** | **85.96** / **86.60 tok/s** | `5.2–5.3 tok/round`, 100% deterministic & 0-bit row-invariant |
+| **Prose Decode (`DRAFTS=1`, 372t)** | **44.11–44.28 tok/s** | **49.24** / **49.53 tok/s** | Phase 9B–9D RDMA early-done + FP8 multi + RoPE/head fusions + native `rowmm_parts` |
+| **Korean Decode (`DRAFTS=1`, 200t)** | **48.72 tok/s** | **54.85** / **55.16 tok/s** | Pure `AR R=1`: **`35.15` (`120W`) / `35.21` (`140W`) tok/s** (`28.4 ms/tok`) |
+| **2-Stream Parallel (`2×200t`, sum / agg)** | **94.19 / 65.04 tok/s** | **96.93 / 71.89** (`140W`: **`99.57 / 72.28`**) | `AR_N2`: **`52.00 / 48.02`** (`AR_N3`: `65.05` / `140W`: **`65.44 tok/s`**) |
+| **4-Stream Parallel (`4×200t`, sum / agg)** | **115.82 / 86.54 tok/s** | **120.27 / 92.61** (`140W`: **`121.22 / 93.76`**) | `AR_N4`: **`75.28 / 68.12`** (`140W`: **`75.85 / 68.60`**) · Sampled (`T=0.6, k=56`): **`89.55 agg`** |
+| **Prompt Prefill (`2K` / `30K` / `97K` / `150K`)** | **1,747 / 1,761 / — / —** | **1,812 / 1,787 / 1,749 / 1,696** (`140W`: **1,901 / 1,866 / 1,836 / 1,791 tok/s**) | `140W` GTR9 boost: **`+4.4% ~ +5.6%`** (`150K` **`-4.70 s`**), `0` host fallback (`PREFILL_SPLIT=256`) |
 | **Context / KV Pool / Concurrency** | **524,288 / 1,048,576 pool / 4 streams** | *(same)* | `sf-disk` 64 GiB persistent prefix cache on both nodes (`PREFILL_SPLIT=256`) |
 | **Multimodal Vision** | **Enabled (`MODALITIES=text_image`)** | *(same)* | `MAX_IMAGES=128`, `MAX_IMAGE_TOKENS=65536` (~64–128 imgs/session), ViT on `node0` (`+1.22 GiB`) |
 | **Unbound v2 Weight Override** | **0.0% speed loss / +0 MiB VRAM** | *(same)* | `4.25 GiB`/node sidecar (`114` whole tensors + `1,856` sparse expert slices) |
@@ -45,10 +45,10 @@ Measured with `temperature=0`, non-repeating real Zig/HIP source files, unique n
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | **`0K`** *(29t)* | — | **`0.144 s`** | **`34.84 – 35.15 tok/s`** | **`28.4 – 28.7 ms`** | **`59.36 – 85.96 tok/s`** | `59.4` (`57%` acc, `tg128`) · `86.0` (`87%` acc, `code_400`, `AR==MTP` 0-bit) |
 | **`512`** *(483t)* | **`821.4 tok/s`** | **`0.59 s`** | **`34.58 tok/s`** | **`28.9 ms`** | — | Cold Engram lookup startup (`+20.2%` vs Phase 8) |
-| **`2K`** *(2,035t)* | **`1,561.7 tok/s`** | **`1.30 s`** | **`33.80 tok/s`** | **`29.6 ms`** | — | Real code (**`1,819 tok/s`** on `prefill_2k` @ 120W / **`1,888 tok/s`** @ 140W) |
+| **`2K`** *(2,035t)* | **`1,561.7 tok/s`** | **`1.30 s`** | **`33.80 tok/s`** | **`29.6 ms`** | — | Real code (**`1,812 tok/s`** on `prefill_2k` @ 120W / **`1,901 tok/s`** @ 140W) |
 | **`8K`** *(8,175t)* | **`1,718.2 tok/s`** | **`4.76 s`** | **`34.24 tok/s`** | **`29.2 ms`** | **`59.77 tok/s`** (`67.2%` acc) | Warm-prefix follow-up TTFT: **`1.34 s`** (`6.1k tok/s` eff.) |
 | **`16K`** *(16,362t)* | **`1,779.2 tok/s`** | **`9.20 s`** | **`34.19 tok/s`** | **`29.3 ms`** | **`57.21 tok/s`** (`66.7%` acc) | Warm-prefix follow-up TTFT: **`1.31 s`** (`12.6k tok/s` eff.) |
-| **`32K`** *(32,752t)* | **`1,775.7 tok/s`** | **`18.46 s`** | **`33.96 tok/s`** | **`29.5 ms`** | **`56.37 tok/s`** (`66.9%` acc) | Peak real-code cold prefill (`120W`: **`1,787/s`**, `140W`: **`1,860/s`**); warm TTFT `1.37 s` |
+| **`32K`** *(32,752t)* | **`1,775.7 tok/s`** | **`18.46 s`** | **`33.96 tok/s`** | **`29.5 ms`** | **`56.37 tok/s`** (`66.9%` acc) | Peak real-code cold prefill (`120W`: **`1,787/s`**, `140W`: **`1,866/s`**); warm TTFT `1.37 s` |
 | **`64K`** *(65,499t)* | **`1,763.7 tok/s`** | **`37.17 s`** | **`33.49 tok/s`** | **`29.9 ms`** | **`52.95 tok/s`** (`60.3%` acc) | Warm-prefix follow-up TTFT **`1.41 s`** (`47.7k tok/s` eff.) |
 | **`128K`** *(131,060t)* | **`1,714.7 tok/s`** | **`76.49 s`** | **`33.53 tok/s`** | **`29.8 ms`** | **`58.00 tok/s`** (`67.4%` acc) | **Sub-30ms AR & `-401 ms` cold prefill (`aux_hc_finish` + `aux.gather_tiles`)!** Warm TTFT **`1.51 s`** (`90.1k tok/s` eff.) |
 
@@ -102,7 +102,7 @@ Choose whichever physical setup fits your desk and maintenance preference — **
 | --- | --- | --- | --- | --- |
 | **Option 1: Dual USB4 TCP (Default, Cleanest)** | **2 × USB4 40 Gbps cables only** | Stock Ubuntu `thunderbolt_net` + SMU H2H (`0` extra DKMS modules) | Dual-cable `tcp_proxy` + `tcp_host` (`115.8 tok/s` `par4`, `83.4 tok/s` `code`) | Clean minimal wiring, zero custom RDMA kernel maintenance, plug-and-play after OS kernel upgrades |
 | **Option 2: USB4-over-RDMA (Default IOMMU)** | **2 × USB4 40 Gbps cables + 1 × direct Ethernet cable** (10GbE `enp198s0`, `0.15 ms` RTT) | [`tools/usb4-rdma/`](tools/usb4-rdma/README.md) (`donnerkeule` + Linux 7.0 `0001`/`0003`/`0005` backports) | **`74.5 Gbps` unidir / `103.6 Gbps` bidir**, `8.8 / 33.1 / 63.3 µs` (`118.9 tok/s` `par4`, `84.7 tok/s` `code`, `1,789 tok/s` `2K`) | Lower TTFT & faster multi-stream/prefill while keeping default IOMMU enabled |
-| **Option 2+: USB4-over-RDMA + `amd_iommu=off` (Max Perf)** | Same as Option 2 | Same + `sudo ./tools/usb4-rdma/usb4_rdma_ctl.sh iommu-off` (1-file reversible GRUB drop-in; per [`gufo-org/donnerkeule` Strix Halo guide](https://github.com/gufo-org/donnerkeule/blob/main/docs/STRIX_HALO_BOARDS.md)) | **`74.2 Gbps` unidir / `115.3 Gbps` bidir**, `8.3 / 32.5 / 63.0 µs` (**`86.4 tok/s` `code`**, **`120.3 / 92.6` `par4`**, **`1,819 tok/s` `2K`** @ 120W; **`93.2 agg` / `1,888 tok/s`** @ 140W) | Peak verified performance (`0` lost frames, 2/2 clean cold/warm reboot persistence) |
+| **Option 2+: USB4-over-RDMA + `amd_iommu=off` (Max Perf)** | Same as Option 2 | Same + `sudo ./tools/usb4-rdma/usb4_rdma_ctl.sh iommu-off` (1-file reversible GRUB drop-in; per [`gufo-org/donnerkeule` Strix Halo guide](https://github.com/gufo-org/donnerkeule/blob/main/docs/STRIX_HALO_BOARDS.md)) | **`74.2 Gbps` unidir / `115.3 Gbps` bidir**, `8.3 / 32.5 / 63.0 µs` (**`86.0 tok/s` `code`**, **`120.3 / 92.6` `par4`**, **`1,812 tok/s` `2K`** @ 120W; **`121.2 / 93.8` `par4`** & **`1,901 tok/s` `2K`** @ 140W) | Peak verified performance (`0` lost frames, 2/2 clean cold/warm reboot persistence) |
 
 > **Verified Physical Topology (`2 × Beelink GTR9 Pro`)**:
 > - Rear USB4 port mapping on both units: **Left port = `0-2` (`domain 0`, `usb4_rdma0/1`)**, **Right port = `1-2` (`domain 1`, `usb4_rdma5/6`)**.
@@ -121,7 +121,7 @@ Because DeepSeek-V4.1-Flash uses a compressed FP4 MLA KV cache (**`890 B/token`*
 | **`1m`** *(Full Spec)* | `~/llm.sh start 1m [--unbound]` | **`1,046,528`** (`~1M`) / **`2,097,152`** (`2M`) | `4` streams (`R=16`) | **`65,536`** (`128` imgs) | `0.5 GiB` | `113G` / `6G` | **`~6.8 GiB`** (`~6.3G`) | 1–2 ultra-long sessions (up to full 1M context each) + heavy Vision |
 | **`wide`** *(3–4 Users)* | `~/llm.sh start wide [--unbound]` | `524,288` / **`2,097,152`** (`2M`) | `4` streams (`R=16`) | **`65,536`** (`128` imgs) | **`1.0 GiB`** | `113G` / `6G` | **`~7.3 GiB`** (`~6.3G`) | 3–4 concurrent users (`4 × 512K` contention-free KV pool + 2× GPU prefix cache) |
 
-> **Why `MEMORY_LIMIT_GB` & `MEMORY_RESERVE_GIB` change in `1m`/`wide`**: On `node0` (which also hosts the `1.22 GiB` ViT tower), raising `MEMORY_LIMIT_GB` to `113` prevents HIP admission refusal, and lowering `MEMORY_RESERVE_GIB` from `8` → `6` ensures the Engram OOM guard (`NonCmaAvail - (reserve + 1.5 GiB ViT margin)`) preserves 100% of `ENGRAM_PIN_SCALES` (`732 MiB`) and `ENGRAM_ROW_CACHE_MIB` (`256 MiB`). Keeping `ROUND_ROWS=16` (`4` streams) stays inside the Phase 5–9D `R<=16` kernel sweet spot (**`120.3 tok/s` sum / `92.6–93.2 tok/s` agg**).
+> **Why `MEMORY_LIMIT_GB` & `MEMORY_RESERVE_GIB` change in `1m`/`wide`**: On `node0` (which also hosts the `1.22 GiB` ViT tower), raising `MEMORY_LIMIT_GB` to `113` prevents HIP admission refusal, and lowering `MEMORY_RESERVE_GIB` from `8` → `6` ensures the Engram OOM guard (`NonCmaAvail - (reserve + 1.5 GiB ViT margin)`) preserves 100% of `ENGRAM_PIN_SCALES` (`732 MiB`) and `ENGRAM_ROW_CACHE_MIB` (`256 MiB`). Keeping `ROUND_ROWS=16` (`4` streams) stays inside the Phase 5–9D `R<=16` kernel sweet spot (**`120.3–121.2 tok/s` sum / `92.6–93.8 tok/s` agg**).
 
 ---
 
