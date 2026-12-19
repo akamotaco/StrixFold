@@ -1463,5 +1463,54 @@ Phase 7 실측 텔레메트리(`speculative.proposer.rounds_by_rows` / `draft_ms
   - **`llm.sh status` 응답 속도**: 10회 SSH → 1회 SSH 배치 (**`0.685 s`**)
 
 
+---
+
+## 38. Phase 9B (Tier 2 — RDMA·Head·RoPE·FP8 Multi-Output·Host 0-bit 무손실 심화 최적화, 2026-12-19)
+
+### 38.1 구현 내역 (Deploy `1aeba394960f`, `kit 44bf9951355a` · 95 HIP 커널 · `Scratch=0` · `flat_load/store=0`)
+1. **`D1.1` + `D1.2` (`rdma_core.zig`, `coll.hip`, `tcp_proxy.zig`)**:
+   - `rdma_core.zig`: `completions()`를 `waitRecv()` / `waitSend()`로 분리하여 **수신 CQ 완료 즉시 `slot.done = q` 게시**(GPU collect 조기 해제) 후, `q += 1` 전 미완료 송신 CQ만 드레인(`nslot >= 2`로 TX DMA 랩어라운드 원천 차단).
+   - `coll.hip` / `tcp_proxy.zig`: 소형 디코드 gather(`<= 24 KiB` → `1 WG`, `<= 64 KiB` → `2 WG`)에서 `gridDim.x == 1` 시 `staged`/`collected` agent atomic 생략.
+2. **`D2.1` (`fp8.hip`, `abi.h`, `dense.zig`, `prompt.zig`, `draft.zig`)**:
+   - `tf_ds_fp8_gemv_multi_wmma_ks8`(`tf_ds_fp8_multi_args` 208 B, `79 VGPR`, `Scratch=0`, `flat_load/store=0`): 2~4개 FP8 투영을 **1회 런치**로 융합(출력별 `local_blk` 유지로 WMMA K-stagger 0-ULP 동일).
+   - `prompt.zig:grouped()`(`wq_a+wkv[+comp_wkv+comp_wgate]`, `-46 launches/rnd` + `draft.zig` `stage_kv`·`wq_a+wkv`) 및 `draft.zig:wo_a` 4그룹(`-9 launches/pass`) 자동 적용. 실 GPU 차분 0-bit 일치, 4-출력 혼합 BF16/FP32 `75.6 µs → 62.0 µs` (`1.22×`).
+3. **`D2.2` + `P5.2` (`fitq_linear.hip`, `fitq_linear.zig`, `round.zig`, `prompt.zig`)**:
+   - `tf_ds_fitq_lin_dec_t4_bf16_rope` (`93 VGPR`, `Scratch=0`, `flat=0`): 디코드 `wq_b` 출력에 forward RoPE 융합(`-40 launches/rnd`, `131,072/131,072` BF16 0-bit 일치, `R=1/4` `-1.8~2.2 µs/layer`).
+   - `tf_ds_fitq_rot_q_1024_rope_bf16` (`42 VGPR`, `Scratch=0`, `flat=0`): 프리필 `wo_a`에 inverse RoPE 융합(`act_i8/scale/sum` 0-bit 일치, `R=1024` `369.5 → 245.7 µs`, **`1.50×` / `-4.95 ms/chunk`**).
+4. **`D1.3` + `D3.2` (`glue.hip`, `ops.zig`, `round.zig`, `model.zig`, `sampling.zig`, `lanes.zig`)**:
+   - `tf_ds_glue_head_argmax_local` (`12 VGPR`, `8.8 µs @ R=16`) & `tf_ds_glue_head_topk64_local` (`25 VGPR`, `8.2 KiB LDS`, `18.4~23.1 µs @ R=1..16`, `Scratch=0`, `flat=0`): 11-bit 기수 히스토그램 + LDS Bitonic Sort(및 `-0.0/+0.0`·1000-동점·NaN 폴백)로 각 랭크 로컬 `argmax`(**`16 B/row`**) 또는 `Top-64`(**`512 B/row`**)만 RDMA gather.
+   - `R=16` 샘플링 기준 RDMA 트래픽 **`4.14 MiB → 8 KiB` (`517×` 절감)**, `argmax` 기준 **`16,000×` 절감**, `copyRows` 0회, `verify()` 후 **2차 `stream.synchronize()` 완전 제거** (`copyD2H` `32 B..16 KiB` + CPU 병합 `<0.5 µs`).
+   - `grammar`, `round_sha`, `trace_rounds >= 2`, `Probe`, `layer_main`, `top_k == 0` / `top_k > 56`에서는 `.verify` 와이어 프레임 `head_mode` 플래그로 기존 `full_logits` 경로를 100% 보존.
+5. **`server/prompt.zig` (`pi 1.1` 안전 개선)**: `prompt.prepare()`에서 `messages_mod.normalize` + `toolArguments`를 2회(prompt/history)에서 **1회**로 통합(`srv.late_system` 및 `compact.zig` 호환성 100% 유지).
+6. **실측 A/B로 기각한 1건 (`D2.3` `tri_hc.zig` 디코드 `aux.hc_finish` 라우팅)**:
+   - 1차 빌드(`5cd57ce77`)에서 `hcPre2(sink==null)`에 `aux.hc_finish`(`hc_finish_fp32_bound`)를 연결해 A/B 분리 검증한 결과: (a) 1-ULP 환원 순서 차이로 `prose_372`/`KR_PROMPT` SHA가 변동(`7c96533b573a → 806569495caf`), (b) 단일 WG(`grid=(R,1)`)가 Collapse+RMSNorm 이후 Sinkhorn을 직렬 실행해 Triton `_hc_finish_s`(`grid=(R,2)` 2WGs 병렬)보다 오히려 느림(`AR_N1` `34.59 vs 35.04`, `AR_N4` `73.80 vs 75.43`).
+   - `tri_hc.zig` 11줄 원복(`1aeba394960f`) 즉시 **10/10 전 벤치마크 0-bit SHA 복원** 및 전 구간 추가 가속 확인.
+
+### 38.2 Phase 9B (`1aeba394960f`, `kit 44bf9951355a`) 2노드 80G RDMA A/B 실측 영수증
+- **무결성 검증**: `test-dsv41-hip-host` / `test-server` / `dsv41-cpu` / `native-hip` PASS, `isa-lint` 95커널 `0` 오류, `run_gpu_tests.sh` (`smoke/abi/glue` 3/3) PASS, 신규 커널 5종 실 GPU 차분 0-bit 일치, `211,817`회 gather `host = 0`, 양 노드 8개 RDMA 레일 `rx_lost_frames = 0`.
+- **성능 및 0-bit 패리티 비교 (`Unbound wide 524K`, 80G RDMA + `amd_iommu=off`, 120W `Balanced` 기본 정숙)**:
+
+| 벤치마크 (`temperature=0`, Unbound v2 `524K`) | Phase 9A (`1ead91c37`) | **Phase 9B (`1aeba3949`)** | **Δ (vs Phase 9A)** | **0-bit SHA 패리티** |
+|---|---:|---:|---:|---|
+| **`ar_R1_code` (`R=1`, 120t)** | `33.45 tok/s` | **`35.11 tok/s`** (`3.541 s`) | **`+5.0%`** (**35 돌파!**) | `aad274f2108c` ✅ 일치 |
+| **`code_400` (`DRAFTS=1`, 400t)** | `83.10 tok/s` | **`86.43 tok/s`** (`4.774 s`) | **`+4.0%`** (`-0.20 s`) | `e33caf596e65` ✅ 일치 |
+| **`prose_372` (`DRAFTS=1`, 372t)** | `47.02 tok/s` | **`49.24 tok/s`** (`7.713 s`) | **`+4.7%`** (`-0.36 s`) | `7c96533b573a` ✅ 일치 |
+| **`korean_200` (`DRAFTS=1`, 200t)** | `52.34 tok/s` | **`55.43 tok/s`** (`3.779 s`) | **`+5.9%`** (`-0.22 s`) | `25a33ac32b27` ✅ 일치 |
+| **`par2_200` (`2×200t`, agg / sum)** | `68.52 / 92.30` | **`71.87 / 98.41 tok/s`** | **`agg +4.9% / sum +6.6%`** | `fa78..`, `9ace..` ✅ 일치 |
+| **`par4_200` (`4×200t`, agg / sum)** | `89.10 / 113.83` | **`91.53 / 117.61 tok/s`** | **`agg +2.7% / sum +3.3%`** | 4스트림 전부 ✅ 일치 |
+| **`prefill_2k` (`2,018t`, `prefill_s`)** | `1.1267 s` (`1,791/s`) | **`1.1163 s` (`1,808 tok/s`)** | **`+0.9%`** (`-10.4 ms`) | `0d56469044a0` ✅ 일치 |
+| **`AR_N1` (`R=1`, 64t, sum / agg)** | `33.85 / 31.37` | **`35.04 / 32.65 tok/s`** | **`+3.5%`** (`+1.19 tok/s`) | `896ca8ae40aa` ✅ 일치 |
+| **`AR_N2` (`R=2`, 2×64t, sum / agg)** | `50.21 / 46.11` | **`51.91 / 47.94 tok/s`** | **`+3.4%`** (`+1.70 tok/s`) | 2스트림 전부 ✅ 일치 |
+| **`AR_N3` (`R=3`, 3×64t, sum / agg)** | `62.22 / 56.61` | **`65.06 / 59.22 tok/s`** | **`+4.6%`** (`+2.84 tok/s`) | `b75e0b07ff28` 포함 ✅ 일치 |
+| **`AR_N4` (`R=4`, 4×64t, sum / agg)** | `72.11 / 65.28` | **`75.43 / 68.28 tok/s`** | **`+4.6%`** (`+3.32 tok/s`) | `2aa5644ed965` 포함 ✅ 일치 |
+
+- **실전 에이전트 샘플링 (`D1.3 head_topk64_local`) & 그래머 폴백 검증**:
+  - **Greedy `AR == MTP` 400t**: `AR 34.96 tok/s` == `MTP 85.85 tok/s` (`tok_sha = e33caf596e65` 0-bit 일치).
+  - **Sampled (`T=0.6, top_k=56, top_p=0.95, seed=42`) `AR == MTP` 200t**: **`AR 34.89 tok/s`** == **`MTP 74.96 tok/s`** (`tok_sha = 00928a0398bf` 0-bit 일치 — greedy `34.96` 대비 **오버헤드 0%**!).
+  - **Sampled 4스트림 병렬 (`T=0.6, top_k=56`)**: **`89.55 agg tok/s`** (`wall 8.933 s`, `stream0 tok_sha = 00928a0398bf` 행 불변성 100%, greedy `par4_200` `8.74 s`와 동급!).
+  - **JSON Schema 그래머 제약 디코드 (`.full` 폴백)**: `{"name": "Alice", "age": 30}` (`68.46 tok/s`, 정상 동작 확인).
+
+
+
 
 

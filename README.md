@@ -22,20 +22,20 @@ cd ~/ai/models/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw && sha256sum -c model.fitq.s
 
 ## Verified Performance & Production Spec
 
-Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X each, SMU H2H, ROCm 10.1 / HIP 7.16, Linux 7.0 with `kho=off`, Zig 0.17.0, **Phase 8 `kit 558e19f60906`**, production 524K config):
+Tested on **2 × Beelink GTR9 Pro** (AMD Ryzen AI Max+ 395 / Radeon 8060S `gfx1151`, 128 GB LPDDR5X each, SMU H2H, ROCm 10.1 / HIP 7.16, Linux 7.0 with `kho=off`, Zig 0.17.0, **Phase 9B `kit 44bf9951355a`**, production 524K config):
 
 | Metric | **Option 1: Dual USB4 TCP** *(2× USB4 only)* | **Option 2: 80G USB4-over-RDMA** *(2× USB4 + 10GbE + `amd_iommu=off`)* | Notes |
 | --- | ---: | ---: | --- |
-| **Code Decode (`DRAFTS=1`, 400t)** | **83.36 tok/s** | **85.41 tok/s** *(62.2 ms/rnd)* | `5.2–5.3 tok/round`, 100% deterministic & row-invariant |
-| **Prose Decode (`DRAFTS=1`, 372t)** | **44.11–44.28 tok/s** | **46.98 tok/s** | Phase 8B fusions (`-120` launches/rnd, `-80` Triton) |
-| **Korean Decode (`DRAFTS=1`, 200t)** | **48.72 tok/s** | **52.48 tok/s** | `AR R=1`: **`33.82–33.83 tok/s`** (`30.09 ms/rnd`) on Phase 8 RDMA |
-| **2-Stream Parallel (`2×200t`, sum / agg)** | **94.19 / 65.04 tok/s** | **96.82 / 68.59 tok/s** | `AR_N2`: **`50.18 / 46.26 tok/s`** |
-| **4-Stream Parallel (`4×200t`, sum / agg)** | **115.82 / 86.54 tok/s** | **118.85 / 89.37 tok/s** | `AR_N4`: **`71.53 / 64.90 tok/s`** |
-| **Prompt Prefill (`2K` / `32K` real code)** | **1,747 / 1,761 tok/s** | **1,801 (`2K`) / 1,794 (`32K`) tok/s** | Adaptive WideBK `t3` MoE + `COLL_SLOT_KIB=41024` (`0` host fallback) |
+| **Code Decode (`DRAFTS=1`, 400t)** | **83.36 tok/s** | **86.43 tok/s** | `5.2–5.3 tok/round`, 100% deterministic & 0-bit row-invariant |
+| **Prose Decode (`DRAFTS=1`, 372t)** | **44.11–44.28 tok/s** | **49.24 tok/s** | Phase 9B RDMA early-done + FP8 multi + RoPE/head fusions |
+| **Korean Decode (`DRAFTS=1`, 200t)** | **48.72 tok/s** | **55.43 tok/s** | Pure `AR R=1`: **`35.11 tok/s`** (`28.5 ms/tok`) on Phase 9B RDMA |
+| **2-Stream Parallel (`2×200t`, sum / agg)** | **94.19 / 65.04 tok/s** | **98.41 / 71.87 tok/s** | `AR_N2`: **`51.91 / 47.94 tok/s`** |
+| **4-Stream Parallel (`4×200t`, sum / agg)** | **115.82 / 86.54 tok/s** | **117.61 / 91.53 tok/s** | `AR_N4`: **`75.43 / 68.28 tok/s`** · Sampled (`T=0.6, k=56`): **`89.55 agg`** (`head_topk64`) |
+| **Prompt Prefill (`2K` / `32K` real code)** | **1,747 / 1,761 tok/s** | **1,808 (`2K`) / 1,794 (`32K`) tok/s** | Adaptive WideBK `t3` MoE + `woaInvRope` (`1.50×` @ `R=1024`) + `0` host fallback |
 | **Context / KV Pool / Concurrency** | **524,288 / 1,048,576 pool / 4 streams** | *(same)* | `sf-disk` 64 GiB persistent prefix cache on both nodes (`PREFILL_SPLIT=256`) |
 | **Multimodal Vision** | **Enabled (`MODALITIES=text_image`)** | *(same)* | `MAX_IMAGES=128`, `MAX_IMAGE_TOKENS=65536` (~64–128 imgs/session), ViT on `node0` (`+1.22 GiB`) |
 | **Unbound v2 Weight Override** | **0.0% speed loss / +0 MiB VRAM** | *(same)* | `4.25 GiB`/node sidecar (`114` whole tensors + `1,856` sparse expert slices) |
-| **Per-node GPU Weight & RAM Footprint** | **`108.28 GiB` (`node1`) / `109.51 GiB` (`node0` w/ ViT)** | *(+`~0.6 GiB` RDMA slab)* | **`8.3–9.7 GiB`** non-CMA RAM free (`CmaFree = 0.00 GiB`) |
+| **Per-node GPU Weight & RAM Footprint** | **`108.28 GiB` (`node1`) / `109.51 GiB` (`node0` w/ ViT)** | *(+`~0.6 GiB` RDMA slab)* | **`-200 MiB/node`** GTT arena saved (Phase 9A); **`8.3–9.7 GiB`** non-CMA RAM free |
 
 ### Standardized Context Scaling (`pp` / `tg128`, Cold Real-Code Corpus, 80G RDMA + `amd_iommu=off`)
 
