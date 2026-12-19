@@ -306,7 +306,7 @@
       </div>
       <div class="card">
         <div class="card-title"><span>실시간 Prefill</span><span id="ov-wait" class="pill muted">대기 0</span></div>
-        <div><span id="ov-pre" class="big c-cyan">0.0</span><span class="big-unit">tok/s</span></div>
+        <div><span id="ov-pre" class="big c-cyan">0.0</span><span id="ov-pre-unit" class="big-unit">tok/s</span></div>
         <div id="ov-pre-sub" class="sub">세션 평균 - tok/s · 524K</div>
       </div>
       <div class="card">
@@ -376,7 +376,7 @@
       </div>
       <div class="card">
         <div class="card-title"><span>Prefill 속도</span><span id="inf-wait" class="pill muted">대기 0</span></div>
-        <div><span id="inf-pre" class="big c-cyan">0.0</span><span class="big-unit">tok/s</span></div>
+        <div><span id="inf-pre" class="big c-cyan">0.0</span><span id="inf-pre-unit" class="big-unit">tok/s</span></div>
         <div id="inf-pre-sub" class="sub">평균 - · 완료 0건</div>
       </div>
       <div class="card">
@@ -633,6 +633,12 @@ const fmtUptime = (s) => {
   if (!s) return '-';
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
   return (d ? `${d}d ` : '') + `${h}h ${m}m`;
+};
+const fmtElapsed = (sec) => {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const mm = String(Math.floor(s / 60)).padStart(2, '0');
+  const ss = String(s % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
 };
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtClock = (tsSec) => {
@@ -1188,10 +1194,28 @@ function renderSnapshot(snap) {
   $('ov-streams').textContent = `실행 ${m.requests_running ?? 0}/${llm.max_batch_size || 4}`;
   $('ov-streams').className = `pill ${(m.requests_running || 0) > 0 ? 'ok' : 'muted'}`;
 
-  $('ov-pre').textContent = Number(llm.live_prefill_tok_s || 0).toFixed(1);
-  $('ov-pre-sub').textContent = `세션 평균 ${m.avg_prefill_tok_s ?? '-'} tok/s · ${llm.context_length ? Math.round(llm.context_length/1024)+'K' : '-'}`;
-  $('ov-wait').textContent = `대기 ${m.requests_waiting ?? 0}`;
-  $('ov-wait').className = `pill ${(m.requests_waiting || 0) > 0 ? 'warn' : 'muted'}`;
+  const preActive = !!llm.prefill_active;
+  const livePre = Number(llm.live_prefill_tok_s || 0);
+  const lastPre = Number(llm.last_prefill_tok_s || 0);
+  const lastPreTag = (lastPre > 0 && llm.last_prefill_at)
+    ? `직전 ${fmtInt(Math.round(lastPre))} tok/s (${fmtClock(llm.last_prefill_at)})`
+    : `세션 평균 ${m.avg_prefill_tok_s ?? '-'} tok/s`;
+  const waitCnt = m.requests_waiting ?? 0;
+  const g0 = n0?.sys?.thermal?.gpu_busy ?? 0, g1 = n1?.sys?.thermal?.gpu_busy ?? 0;
+
+  if (preActive) {
+    $('ov-pre').textContent = fmtElapsed(llm.prefill_elapsed_s);
+    $('ov-pre-unit').textContent = '경과 (Prefill 중)';
+    $('ov-pre-sub').textContent = `GPU ${g0}% / ${g1}% · 장문 프롬프트 연산 중 (완료 시 속도 산출)`;
+    $('ov-wait').className = 'pill info';
+    $('ov-wait').innerHTML = `<span class="dot"></span>Prefill 중${waitCnt > 0 ? ` · 대기 ${waitCnt}` : ''}`;
+  } else {
+    $('ov-pre').textContent = livePre.toFixed(1);
+    $('ov-pre-unit').textContent = 'tok/s';
+    $('ov-pre-sub').textContent = `${lastPreTag} · ${llm.context_length ? Math.round(llm.context_length/1024)+'K' : '-'}`;
+    $('ov-wait').textContent = `대기 ${waitCnt}`;
+    $('ov-wait').className = `pill ${waitCnt > 0 ? 'warn' : 'muted'}`;
+  }
 
   $('ov-mtp').textContent = Number(m.mtp_accept_pct ?? 0).toFixed(1);
   $('ov-mtp-sub').textContent = `TTFT P50 ${m.ttft_p50_s ?? '-'}s · P95 ${m.ttft_p95_s ?? '-'}s`;
@@ -1234,10 +1258,19 @@ function renderSnapshot(snap) {
   $('inf-streams').textContent = `실행 ${m.requests_running ?? 0}/${llm.max_batch_size || 4}`;
   $('inf-streams').className = `pill ${(m.requests_running || 0) > 0 ? 'ok' : 'muted'}`;
 
-  $('inf-pre').textContent = Number(llm.live_prefill_tok_s || 0).toFixed(1);
-  $('inf-pre-sub').textContent = `평균 ${m.avg_prefill_tok_s ?? '-'} tok/s · 완료 ${fmtInt(m.requests_completed || 0)}건`;
-  $('inf-wait').textContent = `대기 ${m.requests_waiting ?? 0}`;
-  $('inf-wait').className = `pill ${(m.requests_waiting || 0) > 0 ? 'warn' : 'muted'}`;
+  if (preActive) {
+    $('inf-pre').textContent = fmtElapsed(llm.prefill_elapsed_s);
+    $('inf-pre-unit').textContent = '경과 (Prefill 중)';
+    $('inf-pre-sub').textContent = `GPU ${g0}% / ${g1}% · 연산 완료 시 속도 반영 · 완료 ${fmtInt(m.requests_completed || 0)}건`;
+    $('inf-wait').className = 'pill info';
+    $('inf-wait').innerHTML = `<span class="dot"></span>Prefill 중${waitCnt > 0 ? ` · 대기 ${waitCnt}` : ''}`;
+  } else {
+    $('inf-pre').textContent = livePre.toFixed(1);
+    $('inf-pre-unit').textContent = 'tok/s';
+    $('inf-pre-sub').textContent = `${lastPreTag} · 완료 ${fmtInt(m.requests_completed || 0)}건`;
+    $('inf-wait').textContent = `대기 ${waitCnt}`;
+    $('inf-wait').className = `pill ${waitCnt > 0 ? 'warn' : 'muted'}`;
+  }
 
   $('inf-mtp').textContent = Number(m.mtp_accept_pct ?? 0).toFixed(1);
   $('inf-mtp-sub').textContent = `TTFT P50 ${m.ttft_p50_s ?? '-'}s · P95 ${m.ttft_p95_s ?? '-'}s`;

@@ -777,6 +777,9 @@ class ClusterCollector:
         self._tick = 0
         self._last_tick_ts = 0.0
         self._seeded_requests = False
+        self._prefill_started_at: float | None = None
+        self._last_prefill_tok_s: float = 0.0
+        self._last_prefill_at: float | None = None
         self._prev_cpu: dict[str, list[int]] = {}
         self._prev_rdma: dict[str, tuple[float, dict[str, tuple[int, int, int]]]] = {}
         self._prev_counters: tuple[float, int, int, int, int] | None = None
@@ -1107,16 +1110,48 @@ class ClusterCollector:
             )
             self._seeded_requests = True
 
+        n0_th = (node0_data["sys"]["thermal"] if node0_data else {})
+        n1_th = node1_data["sys"]["thermal"]
+        llm_online = llm_health is not None and llm_health.get("status") == "ok"
+        llm_warming = bool((llm_health or {}).get("warming", False))
+        live_conns = int(((llm_health or {}).get("live") or {}).get("connections", 0))
+        running_cnt = int(llm_metrics.get("requests_running", 0) or live_conns)
+        gpu_max = max(int(n0_th.get("gpu_busy", 0) or 0), int(n1_th.get("gpu_busy", 0) or 0))
+
+        if live_pre > 0.0:
+            self._last_prefill_tok_s = round(live_pre, 1)
+            self._last_prefill_at = now
+            self._prefill_started_at = None
+            prefill_active = False
+        elif (
+            llm_online
+            and not llm_warming
+            and running_cnt > 0
+            and live_dec <= 0.0
+            and (gpu_max >= 30 or self._prefill_started_at is not None)
+        ):
+            if self._prefill_started_at is None:
+                self._prefill_started_at = now
+            prefill_active = True
+        else:
+            self._prefill_started_at = None
+            prefill_active = False
+        prefill_elapsed_s = round(now - self._prefill_started_at, 1) if (prefill_active and self._prefill_started_at) else 0.0
+
         llm_summary: dict[str, Any] = {
-            "online": llm_health is not None and llm_health.get("status") == "ok",
+            "online": llm_online,
             "status": (llm_health or {}).get("status", "offline"),
             "model": (llm_health or {}).get("model", "-"),
             "max_batch_size": (llm_health or {}).get("max_batch_size", 0),
             "context_length": (llm_health or {}).get("context_length", 0),
-            "warming": bool((llm_health or {}).get("warming", False)),
+            "warming": llm_warming,
             "live_decode_tok_s": round(live_dec, 1),
             "live_prefill_tok_s": round(live_pre, 1),
-            "live_connections": int(((llm_health or {}).get("live") or {}).get("connections", 0)),
+            "prefill_active": prefill_active,
+            "prefill_elapsed_s": prefill_elapsed_s,
+            "last_prefill_tok_s": self._last_prefill_tok_s,
+            "last_prefill_at": round(self._last_prefill_at, 1) if self._last_prefill_at else None,
+            "live_connections": live_conns,
             "live_waiting": int(((llm_health or {}).get("live") or {}).get("waiting", 0)),
             "recent_mtp_pct": recent_mtp_pct,
             "proxy_active": proxy_active,
@@ -1134,8 +1169,6 @@ class ClusterCollector:
         overall = "crit" if has_crit else ("warn" if has_warn else "ok")
 
         # History point (compact)
-        n0_th = (node0_data["sys"]["thermal"] if node0_data else {})
-        n1_th = node1_data["sys"]["thermal"]
         dt_tick = (now - self._last_tick_ts) if self._last_tick_ts > 0 else self.interval_s
         self._last_tick_ts = now
         total_pwr = float(n0_th.get("power_w", 0.0) or 0.0) + float(n1_th.get("power_w", 0.0) or 0.0)
