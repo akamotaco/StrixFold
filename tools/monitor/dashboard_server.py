@@ -1132,7 +1132,8 @@ class ClusterCollector:
         ):
             if self._prefill_started_at is None:
                 self._prefill_started_at = now
-            prefill_active = True
+            # Only surface elapsed timer once prefill spans >= 1.5s (avoids 00:00 flicker on short prefills)
+            prefill_active = (now - self._prefill_started_at) >= 1.5
         else:
             self._prefill_started_at = None
             prefill_active = False
