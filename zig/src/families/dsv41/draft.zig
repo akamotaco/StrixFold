@@ -307,7 +307,7 @@ pub const Drafter = struct {
         dr.pl_ = try a.take(R * hl * tri_attn.attn_splits * 4);
         dr.po_ = try a.take(R * hl * tri_attn.attn_splits * hd * 4);
         dr.u = try a.take(R * b0.groups * b0.wo_a[0].n * 2);
-        dr.pa = try a.take(R * d * 4);
+        dr.pa = if (gpu.backend == .hip) 0 else try a.take(R * d * 4);
         dr.ga = try a.take(e.world * R * d * 4);
         const ne: usize = c.draft_experts;
         const use_aux_gate = if (e.t.aux) |ax| ax.gate != null and d == 5120 and ne % 64 == 0 else false;
@@ -322,7 +322,7 @@ pub const Drafter = struct {
         }
         dr.pick = try a.take(R * dr.slots_moe * 4);
         dr.mw = try a.take(R * dr.slots_moe * 4);
-        dr.pm = try a.take(R * d * 4);
+        dr.pm = if (gpu.backend == .hip) 0 else try a.take(R * d * 4);
         dr.gm = try a.take(e.world * R * d * 4);
         const fex = b0.fp8_experts orelse return notPorted(@src());
         const sz = fitq_experts.Scratch.fp8Sizes(R, dr.topk, d, fex.inter, fex.e_local);
@@ -571,16 +571,25 @@ pub const Drafter = struct {
         const S = dr.ds.blocks.len;
         try Probe.check(probe, .stages_h, S, h);
         try Probe.check(probe, .stages_pre, S, pre);
-        // the head on every row (this rank's columns: the Markov loop scores them without a gather)
+        // the head on every row (this rank's columns: the Markov loop scores them without a gather).
+        // When steps < n (N=3,4: steps=3 vs n=5) and no probe is attached, compact to only the N*steps rows
+        // actually consumed by Markov + confidence head (cuts 40% wasted head_plain8 compute, 0-bit identical).
         try tri_basic.collapse(t, h, pre, dr.xc, R, d);
-        try tri_basic.rmsnorm(t, dr.xc, d, dr.ds.norm, dr.xn, d, c.eps, R, d);
-        try prompt.grouped(e, ch, R, &.{e.w.head}, &.{dr.xn}, &.{d}, &.{dr.local}, &.{e.w.head.n}, &.{.f32});
+        const compact = steps < n and probe == null;
+        const head_r: usize = if (compact) N * steps else R;
+        const head_src: u64 = if (compact) dr.x else dr.xc;
+        const mk_block: usize = if (compact) steps else n;
+        if (compact) {
+            try e.ops.copyRows(e.s, dr.xc, n * d * 2, dr.x, steps * d * 2, steps * d * 2, N);
+        }
+        try tri_basic.rmsnorm(t, head_src, d, dr.ds.norm, dr.xn, d, c.eps, head_r, d);
+        try prompt.grouped(e, ch, head_r, &.{e.w.head}, &.{dr.xn}, &.{d}, &.{dr.local}, &.{e.w.head.n}, &.{.f32});
         try Probe.check(probe, .local, S, dr.local);
         // the Markov loop: out [N, steps + 1], each stream's last token first
         const ts = steps + 1;
         var g: MarkovGather = .{ .e = e, .dst = dr.mg };
         const rc: ?tri_markov.Race = if (race) .{ .f = t.aux.?.markov_race.?, .keys = dr.keys } else null;
-        try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
+        try dr.mk.steps(t, dr.local, dr.out, ts, N, mk_block, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
         try Probe.check(probe, .markov, S, dr.out);
         // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
         const rank = c.markov_rank;
@@ -588,8 +597,9 @@ pub const Drafter = struct {
         try gpu.fill8Async(e.d, e.s.handle, ch.invalid, 0, 4);
         for (0..N) |i| {
             try e.ops.gatherRows(e.s, dr.ds.markov_embed, c.vocab, dr.out + i * ts * 8, dr.embs + i * steps * rank * 2, rank * 2, steps, ch.invalid);
-            try e.ops.toF32(e.s, dr.xc + i * n * d * 2, dr.xcf + i * steps * d * 4, steps * d);
+            if (!compact) try e.ops.toF32(e.s, dr.xc + i * n * d * 2, dr.xcf + i * steps * d * 4, steps * d);
         }
+        if (compact) try e.ops.toF32(e.s, dr.x, dr.xcf, N * steps * d);
         try e.ops.toF32(e.s, dr.embs, dr.ef, N * steps * rank);
         try e.ops.copyRows(e.s, dr.xcf, d * 4, dr.conf_in, w * 4, d * 4, N * steps);
         try e.ops.copyRows(e.s, dr.ef, rank * 4, dr.conf_in + d * 4, w * 4, rank * 4, N * steps);

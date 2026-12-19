@@ -128,11 +128,19 @@ cmd_brief() {
     echo "OFF / 데몬 미설치 (설치: tools/thermal/install_thermal.sh)"
     return 0
   fi
-  local m1 m0 s1 s0
+  local m1 m0 s1 s0 r0
   m1=$(tr -d '[:space:]' < "$MODE_FILE" 2>/dev/null || echo "off")
-  m0=$(ssh -n -o BatchMode=yes -o ConnectTimeout=2 "$NODE0_SSH" "tr -d '[:space:]' < '$MODE_FILE' 2>/dev/null || echo '?'" 2>/dev/null || echo "?")
   s1=$(cat "$STATUS_FILE" 2>/dev/null || true)
-  s0=$(ssh -n -o BatchMode=yes -o ConnectTimeout=2 "$NODE0_SSH" "cat '$STATUS_FILE' 2>/dev/null || true" 2>/dev/null || true)
+  if [ -n "${THERMAL_NODE0_MODE+x}" ] || [ -n "${THERMAL_NODE0_STATUS+x}" ]; then
+    m0="${THERMAL_NODE0_MODE:-?}"
+    s0="${THERMAL_NODE0_STATUS:-}"
+  else
+    r0=$(ssh -n -o BatchMode=yes -o ConnectTimeout=2 "$NODE0_SSH" \
+      "printf '%s\n' \"\$(tr -d '[:space:]' < '$MODE_FILE' 2>/dev/null || echo '?')\"; cat '$STATUS_FILE' 2>/dev/null || true" 2>/dev/null || true)
+    m0=$(printf '%s\n' "$r0" | head -n 1)
+    m0="${m0:-?}"
+    s0=$(printf '%s\n' "$r0" | tail -n +2)
+  fi
   python3 - "$m1" "$m0" "$s1" "$s0" <<'PY'
 import json, sys
 m1, m0, s1, s0 = sys.argv[1:5]

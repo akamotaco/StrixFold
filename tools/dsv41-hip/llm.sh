@@ -221,10 +221,55 @@ cmd_status() {
   echo "============================================================"
   echo " StrixFold 2노드 클러스터 상태"
   echo "============================================================"
-  if ! wait_node0; then exit 1; fi
+
+  # Batch ALL node0 status probes into a SINGLE SSH round-trip (saves ~1–2s vs 10 separate SSH calls)
+  local r0_raw
+  if ! r0_raw=$(ssh -n -o BatchMode=yes -o ConnectTimeout=4 "$NODE0_SSH" '
+    p0=$(pgrep -x tensorfold-nati 2>/dev/null | tr "\n" " ")
+    prx=$(systemctl --user is-active strixfold-https-proxy.service 2>/dev/null || echo inactive)
+    iommu=$(grep -qw amd_iommu=off /proc/cmdline && echo off || echo on)
+    h2h=$([ -f /run/gtr9-usb4-h2h.applied ] && echo 1 || echo 0)
+    mem=$(awk "/^MemAvailable:/ {a=\$2} /^CmaFree:/ {c=\$2} END {printf \"%.2f|%.2f\", (a-c)/1048576, c/1048576}" /proc/meminfo)
+    gtt=$(cat /sys/class/drm/card*/device/mem_info_gtt_used 2>/dev/null | head -n1 | awk "{printf \"%.2f\", \$1/1073741824}")
+    cnt=0; ok40=0; us=""
+    for d in /sys/bus/thunderbolt/devices/*-*; do
+      [ -f "$d/rx_speed" ] || continue
+      cnt=$((cnt+1))
+      rx=$(cat "$d/rx_speed" 2>/dev/null || echo "?"); rxl=$(cat "$d/rx_lanes" 2>/dev/null || echo "?")
+      tx=$(cat "$d/tx_speed" 2>/dev/null || echo "?"); txl=$(cat "$d/tx_lanes" 2>/dev/null || echo "?")
+      if [ "$rx" = "20.0 Gb/s" ] && [ "$rxl" = "2" ] && [ "$tx" = "20.0 Gb/s" ] && [ "$txl" = "2" ]; then
+        ok40=$((ok40+1)); us="${us}$(basename "$d")(40G) "
+      else
+        us="${us}$(basename "$d")(WARN:${rx}x${rxl}/${tx}x${txl}) "
+      fi
+    done
+    tmode=$(tr -d "[:space:]" < /var/lib/strixfold-thermal/mode 2>/dev/null || echo "?")
+    tstat=$(tr -d "\r\n" < /run/strixfold-thermal/status.json 2>/dev/null || true)
+    rdma=""
+    for d in /sys/class/infiniband/usb4_rdma*; do
+      [ -e "$d" ] && rdma="${rdma}$(basename "$d") $(cat "$d/node_desc");"
+    done
+    printf "P0=%s\nPRX=%s\nIOMMU=%s\nH2H=%s\nMEM=%s\nGTT=%s\nUSB=%d|%d|%s\nTMODE=%s\nTSTAT=%s\nRDMA=%s\n" \
+      "$p0" "$prx" "$iommu" "$h2h" "$mem" "${gtt:-0.00}" "$cnt" "$ok40" "${us% }" "$tmode" "$tstat" "$rdma"
+  ' 2>/dev/null); then
+    if ! wait_node0; then exit 1; fi
+    r0_raw=""
+  fi
+
+  local r_p0="" r_prx="inactive" r_iommu="?" r_h2h="0" r_mem="0.00|0.00" r_gtt="0.00" r_usb="0|0|" r_tmode="?" r_tstat="" r_rdma=""
+  local k v
+  while IFS='=' read -r k v; do
+    case "$k" in
+      P0) r_p0="$v" ;; PRX) r_prx="$v" ;; IOMMU) r_iommu="$v" ;; H2H) r_h2h="$v" ;;
+      MEM) r_mem="$v" ;; GTT) r_gtt="$v" ;; USB) r_usb="$v" ;;
+      TMODE) r_tmode="$v" ;; TSTAT) r_tstat="$v" ;; RDMA) r_rdma="$v" ;;
+    esac
+  done <<< "$r0_raw"
 
   echo "[1] 실행 중인 LLM 서버:"
-  if check_running; then
+  local p1
+  p1=$(pgrep -x 'tf-dsv41-lanes' 2>/dev/null || true)
+  if [ -n "$p1" ] || [ -n "${r_p0// /}" ]; then
     local mode_label="알 수 없음"
     if [ -f "$ACTIVE_FILE" ]; then
       local active_conf
@@ -232,14 +277,17 @@ cmd_status() {
       mode_label=$(basename "$active_conf")
       ok "실행 중 (설정: ${mode_label})"
       if [ -f "$active_conf" ]; then
-        local a_ctx a_pool a_img a_cache a_par a_think
-        a_ctx=$(awk -F= '/^CONTEXT=/{print $2}' "$active_conf")
-        a_pool=$(awk -F= '/^POOL=/{print $2}' "$active_conf")
-        a_img=$(awk -F= '/^MAX_IMAGE_TOKENS=/{print $2}' "$active_conf")
-        a_cache=$(awk -F= '/^PROMPT_CACHE_GIB=/{print $2}' "$active_conf")
-        a_par=$(awk -F= '/^PARALLEL=/{print $2}' "$active_conf")
-        a_think=$(awk -F= '/^THINKING=/{print $2}' "$active_conf")
-        echo "  프로필: CONTEXT=${a_ctx:-?} | POOL=${a_pool:-?} | PARALLEL=${a_par:-?} | THINKING=${a_think:-1} | MAX_IMAGE_TOKENS=${a_img:-4096} | PROMPT_CACHE=${a_cache:-0.5} GiB"
+        awk -F= '
+          /^CONTEXT=/          {ctx=$2}
+          /^POOL=/             {pool=$2}
+          /^MAX_IMAGE_TOKENS=/ {img=$2}
+          /^PROMPT_CACHE_GIB=/ {cache=$2}
+          /^PARALLEL=/         {par=$2}
+          /^THINKING=/         {think=$2}
+          END {
+            printf "  프로필: CONTEXT=%s | POOL=%s | PARALLEL=%s | THINKING=%s | MAX_IMAGE_TOKENS=%s | PROMPT_CACHE=%s GiB\n",
+              (ctx?ctx:"?"), (pool?pool:"?"), (par?par:"?"), (think?think:"1"), (img?img:"4096"), (cache?cache:"0.5")
+          }' "$active_conf"
       fi
     else
       ok "실행 중 (설정: ${mode_label})"
@@ -249,7 +297,7 @@ cmd_status() {
   fi
 
   echo "[2] API Key 프록시 (node0 HTTP:${HTTP_PORT} / HTTPS:${HTTPS_PORT}):"
-  if ssh "$NODE0_SSH" "systemctl --user is-active --quiet strixfold-https-proxy.service"; then
+  if [ "$r_prx" = "active" ]; then
     local hc
     hc=$(curl -sS --max-time 3 -o /dev/null -w "%{http_code}" "${HTTP_BASE}/health" 2>/dev/null || echo "000")
     if [ "$hc" = "200" ]; then
@@ -265,14 +313,31 @@ cmd_status() {
   tr_mode=$(detect_transport)
   echo "[3] USB4 고속 직결 링크 (감지 모드: ${tr_mode^^}):"
   if [ "$tr_mode" = "rdma" ]; then
-    local ctrl_ok="FAIL" pair dev0 dev1 iommu1 iommu0
+    local ctrl_ok="FAIL" pair dev0 dev1 iommu1 local_desc peer_desc
     ping -c1 -W1 10.42.0.1 >/dev/null 2>&1 && ctrl_ok="OK (10.42.0.1)"
-    pair=$(find_rdma_pair)
+    peer_desc=$(printf '%s' "$r_rdma" | tr ';' '\n')
+    local_desc=$(for d in /sys/class/infiniband/usb4_rdma*; do [ -e "$d" ] && echo "$(basename "$d") $(cat "$d/node_desc")"; done 2>/dev/null || true)
+    pair=$(python3 - "$peer_desc" "$local_desc" <<'PY'
+import sys, re
+def parse(txt):
+    out = []
+    for line in txt.splitlines():
+        m = re.match(r'(\S+)\s+tbv\s+l=(\S+)\s+r=(\S+)\s+lane=(\d+)', line.strip())
+        if m: out.append((m.group(1), m.group(2), m.group(3), int(m.group(4))))
+    return out
+peer, loc = parse(sys.argv[1]), parse(sys.argv[2])
+for pd, pl, pr, plane in peer:
+    if plane != 0: continue
+    for ld, ll, lr, llane in loc:
+        if llane == 0 and pl == lr and pr == ll:
+            print(f"{pd} {ld}"); sys.exit(0)
+if peer and loc: print(f"{peer[0][0]} {loc[0][0]}")
+PY
+)
     read -r dev0 dev1 <<< "$pair"
     iommu1=$(grep -qw 'amd_iommu=off' /proc/cmdline && echo "off" || echo "on")
-    iommu0=$(ssh "$NODE0_SSH" "grep -qw 'amd_iommu=off' /proc/cmdline && echo off || echo on")
     echo "  전송 방식: USB4-over-RDMA (donnerkeule) | 10GbE 제어망: ${ctrl_ok}"
-    echo "  RDMA 페어: node0=${dev0:-?} <-> node1=${dev1:-?} | amd_iommu: node1=${iommu1}, node0=${iommu0}"
+    echo "  RDMA 페어: node0=${dev0:-?} <-> node1=${dev1:-?} | amd_iommu: node1=${iommu1}, node0=${r_iommu}"
   else
     local p0_ok="FAIL" p1_ok="FAIL"
     ping -c1 -W1 10.40.0.1 >/dev/null 2>&1 && p0_ok="OK (10.40.0.1)"
@@ -280,17 +345,37 @@ cmd_status() {
     echo "  전송 방식: USB4 Dual TCP (thunderbolt_net)"
     echo "  thunderbolt0: ${p0_ok} | thunderbolt1: ${p1_ok}"
   fi
-  show_usb4_speeds
+  local c1=0 ok1=0 s1="" rx rxl tx txl c0 ok0 s0
+  for d in /sys/bus/thunderbolt/devices/*-*; do
+    [ -f "$d/rx_speed" ] || continue
+    c1=$((c1 + 1))
+    rx=$(cat "$d/rx_speed" 2>/dev/null || echo "?"); rxl=$(cat "$d/rx_lanes" 2>/dev/null || echo "?")
+    tx=$(cat "$d/tx_speed" 2>/dev/null || echo "?"); txl=$(cat "$d/tx_lanes" 2>/dev/null || echo "?")
+    if [ "$rx" = "20.0 Gb/s" ] && [ "$rxl" = "2" ] && [ "$tx" = "20.0 Gb/s" ] && [ "$txl" = "2" ]; then
+      ok1=$((ok1 + 1)); s1="${s1}$(basename "$d")(40G) "
+    else
+      s1="${s1}$(basename "$d")(WARN:${rx}x${rxl}/${tx}x${txl}) "
+    fi
+  done
+  IFS='|' read -r c0 ok0 s0 <<< "$r_usb"
+  echo "  링크 속도: node1=[${s1% }] | node0=[${s0:-없음}]"
+  if [ "${c1:-0}" -lt 2 ] || [ "${ok1:-0}" -lt 2 ] || [ "${c0:-0}" -lt 2 ] || [ "${ok0:-0}" -lt 2 ]; then
+    warn "USB4 링크가 정상 40G + 40G (80 Gbps) 상태가 아닙니다! (케이블 불량/접촉 이슈 또는 HW 점검 필요)"
+    warn "  정밀 점검: ~/ai/StrixFold/tools/dsv41-hip/usb4_cable_test.sh"
+  fi
   echo -n "  node1 H2H: "; [ -f /run/gtr9-usb4-h2h.applied ] && echo "적용됨" || echo "미적용 (재부팅 직후라면 확인 필요)"
-  echo -n "  node0 H2H: "; ssh "$NODE0_SSH" "[ -f /run/gtr9-usb4-h2h.applied ] && echo 적용됨 || echo 미적용"
+  echo "  node0 H2H: $([ "$r_h2h" = "1" ] && echo "적용됨" || echo "미적용")"
 
   echo "[4] 노드별 메모리 · GPU GTT:"
   awk '/^MemAvailable:/ {a=$2} /^CmaFree:/ {c=$2} END {printf "  node1: 실가용 %6.2f GiB (CmaFree %.2f GiB)\n", (a-c)/1048576, c/1048576}' /proc/meminfo
-  cat /sys/class/drm/card*/device/mem_info_gtt_used 2>/dev/null | awk '{printf "  node1 GTT: %6.2f GiB\n", $1/1073741824}'
-  ssh "$NODE0_SSH" "awk '/^MemAvailable:/ {a=\$2} /^CmaFree:/ {c=\$2} END {printf \"  node0: 실가용 %6.2f GiB (CmaFree %.2f GiB)\\n\", (a-c)/1048576, c/1048576}' /proc/meminfo; cat /sys/class/drm/card*/device/mem_info_gtt_used 2>/dev/null | awk '{printf \"  node0 GTT: %6.2f GiB\\n\", \$1/1073741824}'"
+  cat /sys/class/drm/card*/device/mem_info_gtt_used 2>/dev/null | head -n1 | awk '{printf "  node1 GTT: %6.2f GiB\n", $1/1073741824}'
+  local r_noncma r_cma
+  IFS='|' read -r r_noncma r_cma <<< "$r_mem"
+  printf "  node0: 실가용 %6.2f GiB (CmaFree %.2f GiB)\n" "${r_noncma:-0}" "${r_cma:-0}"
+  printf "  node0 GTT: %6.2f GiB\n" "${r_gtt:-0}"
   echo "[5] 전력/팬 동적 제어 (Beelink GTR9 Pro 전용):"
   if [ -x "$THERMAL_CTL_SCRIPT" ]; then
-    echo "  상태: $("$THERMAL_CTL_SCRIPT" brief 2>/dev/null || echo '확인 불가')"
+    echo "  상태: $(THERMAL_NODE0_MODE="$r_tmode" THERMAL_NODE0_STATUS="$r_tstat" "$THERMAL_CTL_SCRIPT" brief 2>/dev/null || echo '확인 불가')"
   else
     echo "  미설치"
   fi
@@ -373,10 +458,12 @@ build_profile_conf() {
 
 sync_pi_models_context() {
   local ctx=$1
+  # StrixFold usableContext(CONTEXT, ROUND_ROWS=16) = CONTEXT - 18 (e.g., 524288 -> 524270)
+  local usable=$((ctx > 18 ? ctx - 18 : ctx))
   local target
   for target in "$PI_MODELS" "${HOME}/.pi/agent/models.json"; do
     [ -f "$target" ] || continue
-    python3 - "$target" "$ctx" <<'PY'
+    python3 - "$target" "$usable" <<'PY'
 import json, sys
 path, ctx = sys.argv[1], int(sys.argv[2])
 try:

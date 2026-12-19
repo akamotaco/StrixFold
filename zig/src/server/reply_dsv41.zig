@@ -137,6 +137,62 @@ fn param(s: []const u8) ?struct { name: []const u8, string: bool, value: []const
     return .{ .name = r[0..at], .string = is_true, .value = value };
 }
 
+/// Incremental state for `shownIncremental`: tracks </think> and calls_start boundaries so streaming scans O(new bytes)
+/// per round instead of re-scanning the entire accumulated text from offset 0.
+pub const ShownCursor = struct {
+    thinking: bool = false,
+    init: bool = false,
+    think_done: bool = false,
+    reason_end: usize = 0,
+    content_start: usize = 0,
+    calls_at: ?usize = null,
+    scanned: usize = 0,
+};
+
+/// Same result as `shown(text, thinking)`, scanning only newly arrived bytes (plus tag overlap).
+/// Safely resets if `text` shrinks (e.g., stop-string truncation).
+pub fn shownIncremental(cur: *ShownCursor, text: []const u8, thinking: bool) struct { reasoning: []const u8, content: []const u8 } {
+    if (!cur.init or cur.thinking != thinking or text.len < cur.scanned) {
+        cur.* = .{ .thinking = thinking, .init = true };
+    }
+    const max_tag = @max(think_end.len, calls_start.len);
+    if (thinking and !cur.think_done) {
+        if (cur.calls_at) |ca| return .{ .reasoning = text[0..ca], .content = "" };
+        const scan_from = cur.scanned -| (max_tag - 1);
+        const r = readUntil(text, scan_from, &.{ think_end, calls_start });
+        if (r.stop == null) {
+            cur.scanned = text.len;
+            const held = @max(reply_text.partialTag(text, think_end), reply_text.partialTag(text, calls_start));
+            return .{ .reasoning = text[0 .. text.len - held], .content = "" };
+        }
+        const hit = r.next - (if (r.stop.? == 0) think_end.len else calls_start.len);
+        cur.reason_end = hit;
+        if (r.stop.? == 1) {
+            cur.calls_at = hit;
+            cur.scanned = r.next;
+            return .{ .reasoning = text[0..hit], .content = "" };
+        }
+        cur.think_done = true;
+        cur.content_start = r.next;
+        cur.scanned = r.next;
+    }
+    const reasoning = if (thinking) text[0..cur.reason_end] else "";
+    if (cur.calls_at) |ca| {
+        return .{ .reasoning = reasoning, .content = text[cur.content_start..ca] };
+    }
+    const scan_from = @max(cur.content_start, cur.scanned -| (calls_start.len - 1));
+    const c = readUntil(text, scan_from, &.{calls_start});
+    if (c.stop != null) {
+        const hit = c.next - calls_start.len;
+        cur.calls_at = hit;
+        cur.scanned = c.next;
+        return .{ .reasoning = reasoning, .content = text[cur.content_start..hit] };
+    }
+    cur.scanned = text.len;
+    const rest = text[cur.content_start..];
+    return .{ .reasoning = reasoning, .content = rest[0 .. rest.len - reply_text.partialTag(rest, calls_start)] };
+}
+
 /// What a streamed reply may show of `text` so far: the reasoning and content no later text changes (an end that
 /// could still begin </think> or the calls block held back).
 pub fn shown(text: []const u8, thinking: bool) struct { reasoning: []const u8, content: []const u8 } {
@@ -253,4 +309,31 @@ test "a streamed reply shows a prefix of the final reading at every cut" {
     try std.testing.expectEqualStrings("answer", shown("answer\n\n<", false).content);
     try std.testing.expectEqualStrings("answer\n\nmore", shown("answer\n\nmore", false).content);
     try std.testing.expectEqualStrings("almost", shown("almost</th", true).reasoning);
+}
+
+test "shownIncremental matches shown byte-for-byte across thinking, calls, and truncation" {
+    const samples = [_][]const u8{
+        "think</th not yet\n\n</think>Checking.\n\n" ++ weather[11..],
+        "reasoning straight to call" ++ weather[9..],
+        "Checking.\n\n" ++ weather[11..],
+        "plain answer without tags",
+    };
+    for (samples) |full| {
+        for ([_]bool{ true, false }) |thinking| {
+            var cur: ShownCursor = .{};
+            var cut: usize = 0;
+            while (cut <= full.len) : (cut += 1) {
+                const a = shown(full[0..cut], thinking);
+                const b = shownIncremental(&cur, full[0..cut], thinking);
+                try std.testing.expectEqualStrings(a.reasoning, b.reasoning);
+                try std.testing.expectEqualStrings(a.content, b.content);
+            }
+            // Simulate stop-string truncation (text shrinks)
+            const shrunk = full[0 .. full.len / 2];
+            const a2 = shown(shrunk, thinking);
+            const b2 = shownIncremental(&cur, shrunk, thinking);
+            try std.testing.expectEqualStrings(a2.reasoning, b2.reasoning);
+            try std.testing.expectEqualStrings(a2.content, b2.content);
+        }
+    }
 }

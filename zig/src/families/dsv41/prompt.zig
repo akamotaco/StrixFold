@@ -341,7 +341,7 @@ pub const Chunk = struct {
         ch.wlo = try a.take(8);
         ch.o = try a.take(cap * hl * hd * 2);
         ch.u = try a.take(cap * groups * o_lora * 2);
-        ch.pa = try a.take(cap * d * 4);
+        ch.pa = if (gpu.backend == .hip) 0 else try a.take(cap * d * 4);
         ch.ga = try a.take(e.world * cap * d * 4);
         ch.neg = try a.take(cap * 8);
         ch.ring_idx = try a.take((c.window + ring_extra) * 8);
@@ -373,7 +373,7 @@ pub const Chunk = struct {
         };
         ch.pick_vl = try a.take(cap * sl * 4);
         ch.wts_vl = try a.take(cap * sl * 4);
-        ch.pm = try a.take(cap * d * 4);
+        ch.pm = if (gpu.backend == .hip) 0 else try a.take(cap * d * 4);
         ch.gm = try a.take(e.world * cap * d * 4);
         // compressed layers: the smallest ratio sets the most compressed entries a row can see
         var min_ratio: usize = 0;
@@ -429,7 +429,8 @@ pub const Chunk = struct {
             const ew = lay.engram_wkv orelse continue;
             const en = ew.n;
             ch.eb = try a.take(cap * ew.k * 2);
-            ch.ek = try a.take(cap * ew.n * 4);
+            // On TP2 HIP, engramHalves uses ch.ek strictly for this rank's ew.n/2 column half; non-halves HIP uses ch.ekg in place.
+            ch.ek = if (engramHalves(e)) try a.take(cap * (ew.n / 2) * 4) else if (gpu.backend == .hip) 0 else try a.take(cap * ew.n * 4);
             ch.ekg = try a.take(e.world * cap * en * 4);
             ch.kv = try a.take(cap * en * 2);
             break;

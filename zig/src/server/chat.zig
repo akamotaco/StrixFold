@@ -373,6 +373,7 @@ const Generation = struct {
     hidden: std.ArrayList(u8) = .empty, // reused for the answer without its call blocks
     streamed: Shown = .{}, // what content streamed, kept apart from the decode buffer that grows under slices
     streamed_reasoning: Shown = .{},
+    dsv41_cursor: reply_dsv41.ShownCursor = .{},
     streaming_done: bool = false,
     first_ns: ?i96 = null,
     last_ns: ?i96 = null,
@@ -423,20 +424,20 @@ const Generation = struct {
         g.last_ns = arrived;
         const sink = g.sink orelse return;
         if (g.streaming_done) return;
-        var fresh: std.ArrayList(u32) = .empty;
+        var fresh_len: usize = 0;
         for (chunk[0..landed]) |t| {
             if (g.eos(t)) {
                 g.streaming_done = true;
                 break;
             }
-            try fresh.append(g.a, t);
+            fresh_len += 1;
         }
-        const all = try g.visible.extend(g.a, g.srv.text, decodeText, fresh.items);
+        const all = try g.visible.extend(g.a, g.srv.text, decodeText, chunk[0..fresh_len]);
         const text = g.stops.visible(all, true);
         if (g.visible.pending()) return; // a character still split across tokens
         if (g.srv.dialect == .deepseek_v41) {
             // the official reading's prefix: reasoning and content, the calls only when the reply ends (finish)
-            const v = reply_dsv41.shown(text, g.thinking);
+            const v = reply_dsv41.shownIncremental(&g.dsv41_cursor, text, g.thinking);
             try g.showUpTo(sink, &g.streamed_reasoning, v.reasoning, "reasoning_content");
             return g.showUpTo(sink, &g.streamed, v.content, null);
         }
@@ -467,7 +468,7 @@ const Generation = struct {
 
     /// Streams what `now` adds to what `shown` sent (a content string, or a `key` delta).
     fn showUpTo(g: *Generation, sink: Sink, shown: *Shown, now: []const u8, key: ?[]const u8) Failure!void {
-        const piece = shown.after(now, false);
+        const piece = shown.after(now, true);
         if (piece.len == 0) return;
         try shown.set(g.a, now, piece);
         try g.emit(sink, if (key) |k| try deltaOf(g.a, k, piece) else .{ .string = piece });

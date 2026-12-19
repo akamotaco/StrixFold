@@ -104,8 +104,9 @@ static __device__ __forceinline__ void tf_ds_wht128(float v[4]) {
     tf_ds_wht_stage<16>(v, threadIdx.x & 31);
 }
 
+template <typename SignsPtr>
 static __device__ __forceinline__ void tf_ds_unrotate_out128_wave(
-    float* __restrict__ y, const uint32_t* __restrict__ out_signs, uint32_t row_base, int lane) {
+    float* __restrict__ y, SignsPtr out_signs, uint32_t row_base, int lane) {
     constexpr float kInvSqrt128 = 0.08838834764831844f;
     float v[4];
     const float4 fv = reinterpret_cast<const float4*>(y)[lane];
@@ -131,6 +132,16 @@ static __device__ __forceinline__ void tf_ds_load_bf16x4(const uint16_t* p, floa
     out[2] = __uint_as_float(raw.y << 16);
     out[3] = __uint_as_float(raw.y & 0xFFFF0000u);
 }
+
+#if defined(__HIP_DEVICE_COMPILE__)
+static __device__ __forceinline__ void tf_ds_load_bf16x4(tf_ds_cgptr_t<uint16_t> p, float out[4]) {
+    const tf_ds_u32x2_t raw = *reinterpret_cast<tf_ds_cgptr_t<tf_ds_u32x2_t>>(p);
+    out[0] = __uint_as_float(raw.x << 16);
+    out[1] = __uint_as_float(raw.x & 0xFFFF0000u);
+    out[2] = __uint_as_float(raw.y << 16);
+    out[3] = __uint_as_float(raw.y & 0xFFFF0000u);
+}
+#endif
 
 static __device__ __forceinline__ float tf_ds_wave_sum(float v) {
     v += __shfl_xor(v, 16);
