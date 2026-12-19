@@ -682,6 +682,7 @@ def build_share_bundle(env: dict[str, str], *, api_key: str | None = None, model
         f"  API Key              : {key or '(미설정)'}",
         f"  Model ID             : {model}",
         "  지원 기능            : 524K 컨텍스트 · 스트리밍 · 비전(이미지) · Reasoning",
+        '  Thinking 제어        : 기본 ON (끄기: reasoning_effort="none" | 켜기: low/medium/high)',
         "",
         "  [OpenAI 호환 앱 입력값 (ChatBox / Cherry Studio / Open WebUI / Cursor 등)]",
         "   - Provider  : OpenAI Compatible (Custom)",
