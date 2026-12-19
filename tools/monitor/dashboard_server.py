@@ -636,6 +636,38 @@ _DONE_RE = re.compile(
 )
 _SFDISK_RE = re.compile(r"sf-disk:.*event=(\S+).*result=(\S+).*tokens=(\d+).*bytes=(\d+)\s+ms=(\d+)")
 _ERR_RE = re.compile(r"\b(error|err:|fatal|panic|oom|killed|traceback|refused [1-9]|failed [1-9]|warn:|warning)\b", re.IGNORECASE)
+_NOISE_RE = re.compile(
+    r"(amdxdna.*SVA bind device failed|workqueue:.*hogged CPU|kauditd_printk_skb:.*callbacks suppressed)",
+    re.IGNORECASE,
+)
+_HARD_ERR_RE = re.compile(
+    r"\b(fatal|panic|oom|out of memory|killed process|traceback|segfault|error:|err:|refused [1-9]|failed [1-9]|link down|disconnected)\b",
+    re.IGNORECASE,
+)
+_WARN_LINE_RE = re.compile(
+    r"(native RX lost|descriptor rejected|native retransmit|\bwarn\b|\bwarning\b|throttl)",
+    re.IGNORECASE,
+)
+_INFO_LINE_RE = re.compile(r"(native ACK matched after retry)", re.IGNORECASE)
+
+
+def classify_log_line(source: str, line: str) -> str:
+    """Classify a log line into 'err' | 'warn' | 'info' | 'noise'."""
+    if source == "CRIT":
+        return "err"
+    if source == "WARN":
+        return "warn"
+    if source == "INFO":
+        return "info"
+    if _NOISE_RE.search(line):
+        return "noise"
+    if _INFO_LINE_RE.search(line):
+        return "info"
+    if _WARN_LINE_RE.search(line):
+        return "warn"
+    if _HARD_ERR_RE.search(line) and not line.startswith("info: prompt cache:") and not line.startswith("info: sf-disk:"):
+        return "err"
+    return "info"
 
 
 def parse_rank_logs(rank0_lines: list[str], rank1_lines: list[str]) -> dict[str, Any]:
@@ -1149,27 +1181,30 @@ class ClusterCollector:
             return self._seq, {"snapshot": self.latest, "history": list(self.history)[-1:]}
 
     def get_logs(self, source: str) -> list[dict[str, str]]:
+        def mk(src: str, line: str) -> dict[str, str]:
+            return {"source": src, "level": classify_log_line(src, line), "line": line}
+
         with self._lock:
             if source == "rank0":
-                return [{"source": "rank0", "line": l} for l in self._rank_logs["rank0"]]
+                return [mk("rank0", l) for l in self._rank_logs["rank0"]]
             if source == "rank1":
-                return [{"source": "rank1", "line": l} for l in self._rank_logs["rank1"]]
+                return [mk("rank1", l) for l in self._rank_logs["rank1"]]
             if source == "kernel1":
-                return [{"source": "kernel:node1", "line": l} for l in self._kernel_logs["node1"]]
+                return [mk("kernel:node1", l) for l in self._kernel_logs["node1"]]
             if source == "kernel0":
-                return [{"source": "kernel:node0", "line": l} for l in self._kernel_logs["node0"]]
-            # Default: combined alerts & errors
+                return [mk("kernel:node0", l) for l in self._kernel_logs["node0"]]
+            # Default: combined alerts & errors (strictly capped)
             out: list[dict[str, str]] = []
             for a in self.latest.get("alerts") or []:
-                out.append({"source": a["sev"].upper(), "line": f"[{a['code']}] {a['title']} — {a['detail']}"})
+                out.append(mk(a["sev"].upper(), f"[{a['code']}] {a['title']} — {a['detail']}"))
             for src_nm, lines in (("rank0", self._rank_logs["rank0"]), ("rank1", self._rank_logs["rank1"])):
                 for l in lines:
                     if _ERR_RE.search(l) and not l.startswith("info: prompt cache:") and not l.startswith("info: sf-disk:"):
-                        out.append({"source": src_nm, "line": l})
-            for kn, lines in (("kernel:node1", self._kernel_logs["node1"][-15:]), ("kernel:node0", self._kernel_logs["node0"][-15:])):
+                        out.append(mk(src_nm, l))
+            for kn, lines in (("kernel:node1", self._kernel_logs["node1"][-20:]), ("kernel:node0", self._kernel_logs["node0"][-20:])):
                 for l in lines:
-                    out.append({"source": kn, "line": l})
-            return out
+                    out.append(mk(kn, l))
+            return out[-120:]
 
 
 # ---------------------------------------------------------------------------

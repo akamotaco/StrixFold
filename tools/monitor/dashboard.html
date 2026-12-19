@@ -157,18 +157,37 @@
   .mini .v { font-size: 16px; font-weight: 700; font-family: var(--mono); margin-top: 2px; }
 
   /* Logs */
-  .tabs { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 6px; }
+  .sev-bar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; font-size: 11.5px; }
+  .sev-btn {
+    padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    background: var(--panel-2); color: var(--muted); border: 1px solid var(--border);
+  }
+  .sev-btn.active { border-color: var(--cyan); color: var(--text); background: var(--cyan-bg); }
+  .sev-btn.err.active { border-color: var(--red); color: #fecaca; background: var(--red-bg); }
+  .sev-btn.warn.active { border-color: var(--amber); color: #fde68a; background: var(--amber-bg); }
+  .sev-btn.info.active { border-color: var(--cyan); color: #bae6fd; background: var(--cyan-bg); }
+  .noise-lbl { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; color: var(--muted); cursor: pointer; user-select: none; }
   .log-box {
     background: #070b13; border: 1px solid var(--border); border-radius: 8px;
     padding: 10px; height: 290px; overflow: auto;
     font-family: var(--mono); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-all;
   }
-  .log-line { padding: 1px 0; }
-  .log-line.crit { color: #fca5a5; }
+  .log-line { padding: 2px 0; border-bottom: 1px solid rgba(34,48,74,.25); }
+  .log-line.err { color: #fca5a5; }
   .log-line.warn { color: #fcd34d; }
-  .log-line.info { color: #93c5fd; }
+  .log-line.info { color: #bae6fd; }
+  .log-line.noise { color: #64748b; }
+  .lvl-tag {
+    display: inline-block; min-width: 38px; text-align: center;
+    padding: 0 5px; margin-right: 6px; border-radius: 4px; font-size: 10.5px; font-weight: 700;
+  }
+  .lvl-tag.err { background: var(--red-bg); color: var(--red); }
+  .lvl-tag.warn { background: var(--amber-bg); color: var(--amber); }
+  .lvl-tag.info { background: var(--cyan-bg); color: var(--cyan); }
+  .lvl-tag.noise { background: rgba(100,116,139,.18); color: #94a3b8; }
   .log-src { color: #64748b; margin-right: 6px; }
-  .scroll-tbl { max-height: 290px; overflow: auto; }
+  .scroll-tbl { max-height: 318px; overflow: auto; }
 </style>
 </head>
 <body>
@@ -336,16 +355,26 @@
 
     <div class="card">
       <div class="card-title">
-        <span>문제 감지 &amp; 실시간 로그 뷰어</span>
+        <span>문제 감지 &amp; 실시간 로그 뷰어 <span style="font-weight:400;text-transform:none">(최근 140줄 고정 링버퍼)</span></span>
         <span id="log-counts" class="pill muted">-</span>
       </div>
       <div class="tabs">
-        <button class="tab-btn active" data-src="alerts">🚨 알림/에러</button>
+        <button class="tab-btn active" data-src="alerts">🚨 통합 감지</button>
         <button class="tab-btn" data-src="rank0">rank0.log</button>
         <button class="tab-btn" data-src="rank1">rank1.log</button>
         <button class="tab-btn" data-src="kernel1">Kernel node1</button>
         <button class="tab-btn" data-src="kernel0">Kernel node0</button>
-        <input id="log-filter" type="text" placeholder="필터 (예: err, lost, sf-disk)" style="margin-left:auto;width:170px" />
+        <input id="log-filter" type="text" placeholder="검색어 (예: crc, sf-disk)" style="margin-left:auto;width:155px" />
+      </div>
+      <div class="sev-bar">
+        <button class="sev-btn active" data-lvl="all">전체 <span id="cnt-all">0</span></button>
+        <button class="sev-btn err" data-lvl="err">🔴 에러 <span id="cnt-err">0</span></button>
+        <button class="sev-btn warn" data-lvl="warn">🟡 경고 <span id="cnt-warn">0</span></button>
+        <button class="sev-btn info" data-lvl="info">🔵 알림 <span id="cnt-info">0</span></button>
+        <label class="noise-lbl" title="amdxdna(NPU) · workqueue hogged CPU 등 알려진 무해 커널 로그 숨기기">
+          <input id="chk-hide-noise" type="checkbox" checked />
+          무해 노이즈 숨김 (<span id="cnt-noise">0</span>)
+        </label>
       </div>
       <div id="log-box" class="log-box">로그 불러오는 중...</div>
     </div>
@@ -360,6 +389,8 @@ const state = {
   history: [],
   snapshot: null,
   logSrc: 'alerts',
+  logLvl: 'all',
+  hideNoise: true,
   logLines: [],
   lastLogFetch: 0,
 };
@@ -718,19 +749,54 @@ async function fetchLogs() {
 function renderLogs() {
   const flt = ($('log-filter').value || '').trim().toLowerCase();
   const box = $('log-box');
-  const lines = state.logLines.filter(x => !flt || x.line.toLowerCase().includes(flt) || x.source.toLowerCase().includes(flt));
+  const raw = state.logLines || [];
+
+  const counts = { err: 0, warn: 0, info: 0, noise: 0 };
+  for (const x of raw) {
+    const lv = x.level || 'info';
+    counts[lv] = (counts[lv] || 0) + 1;
+  }
+  const visTotal = counts.err + counts.warn + counts.info + (state.hideNoise ? 0 : counts.noise);
+  $('cnt-all').textContent = visTotal;
+  $('cnt-err').textContent = counts.err;
+  $('cnt-warn').textContent = counts.warn;
+  $('cnt-info').textContent = counts.info;
+  $('cnt-noise').textContent = counts.noise;
+
+  const lines = raw.filter(x => {
+    const lv = x.level || 'info';
+    if (state.hideNoise && lv === 'noise') return false;
+    if (state.logLvl !== 'all' && lv !== state.logLvl) return false;
+    if (flt && !x.line.toLowerCase().includes(flt) && !x.source.toLowerCase().includes(flt)) return false;
+    return true;
+  });
+
   if (!lines.length) {
-    box.innerHTML = '<div style="color:var(--green)">✅ 표시할 경고/에러 로그가 없습니다.</div>';
+    const emptyMsg = state.logLvl === 'err' ? '✅ 에러 로그 0건 (정상)'
+                   : (state.logLvl === 'warn' ? '✅ 경고 로그 0건 (정상)' : '✅ 표시할 로그가 없습니다.');
+    box.innerHTML = `<div style="color:var(--green)">${emptyMsg}</div>`;
     return;
   }
+
+  const lblMap = { err: '에러', warn: '경고', info: '알림', noise: '무해' };
   box.innerHTML = lines.map(x => {
-    const low = x.line.toLowerCase();
-    const cls = (x.source === 'CRIT' || /\b(error|err:|fatal|panic|oom|killed|lost)\b/.test(low)) ? 'crit'
-              : (x.source === 'WARN' || /\b(warn|warning|hogged|rejected|refused)\b/.test(low)) ? 'warn'
-              : (x.source === 'INFO' ? 'info' : '');
-    return `<div class="log-line ${cls}"><span class="log-src">[${esc(x.source)}]</span>${esc(x.line)}</div>`;
+    const lv = x.level || 'info';
+    return `<div class="log-line ${lv}"><span class="lvl-tag ${lv}">${lblMap[lv] || lv}</span><span class="log-src">[${esc(x.source)}]</span>${esc(x.line)}</div>`;
   }).join('');
 }
+
+document.querySelectorAll('.sev-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.sev-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    state.logLvl = btn.dataset.lvl;
+    renderLogs();
+  });
+});
+$('chk-hide-noise').addEventListener('change', (e) => {
+  state.hideNoise = e.target.checked;
+  renderLogs();
+});
 
 function syncSpeedUI() {
   document.querySelectorAll('.spd-btn').forEach(b => {
