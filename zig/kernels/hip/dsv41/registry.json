@@ -89,7 +89,7 @@
    "owner": "w-tri",
    "kit": "dsv41",
    "kernels": [
-    {"id": "aux.sparse_attn", "symbol": "tf_ds_aux_sparse_attn_h32_d512", "spec": {"heads": 32, "hd": 512}, "block": [256, 1, 1], "numerics": "sparse_attn_sink_bf16p", "allow_scratch": true}
+    {"id": "aux.sparse_attn", "symbol": "tf_ds_aux_sparse_attn_h32_d512", "spec": {"heads": 32, "hd": 512}, "block": [256, 1, 1], "numerics": "sparse_attn_sink_bf16p"}
    ]
   },
   {
@@ -98,6 +98,7 @@
    "kit": "dsv41",
    "kernels": [
     {"id": "aux.index_rows", "symbol": "tf_ds_aux_index_rows_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
+    {"id": "aux.index_rows_pooled", "symbol": "tf_ds_aux_index_rows_pooled_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
     {"id": "aux.index_dec", "symbol": "tf_ds_aux_index_dec_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"}
    ]
   },

@@ -64,6 +64,22 @@ pub const IndexK = union(enum) {
 /// index_keys' cand: the candidate pool's block mask (bool [R, >= cdiv(n, cand_block)], read as u8) and its row stride.
 pub const Cand = struct { mask: u64, stride: usize };
 
+/// Phase 9C (P2): Prompt-chunk indexer scores with fused candidate pool mask skip (flags bit 2).
+/// Skips FP4 loads, decodes, and WMMAs for tiles/subtiles masked out by `pool` (`u8 [rows, pool_ms]`, block size `cb`),
+/// writing `-inf` directly and eliminating the separate `applyPool` launch. Returns false if unsupported (caller falls back).
+pub fn indexScorePooled(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u64, pool: u64, pool_ms: usize, cand_block: usize, rows: usize, ih: usize, id: usize) !bool {
+    const x = t.aux orelse return false;
+    const f = x.index_pooled orelse return false;
+    if (k != .fp4 or ih != tri_aux.index_heads or id != tri_aux.index_dim or cand_block < 8 or !pow2(cand_block)) return false;
+    const nt = tri.cdiv(n, tile);
+    try t.runHip("aux.index_rows_pooled", f, tri_aux.indexGrid(rows, nt), tri_aux.IndexArgs{
+        .q = q, .k = k.codes(), .ks = k.scales(), .w = w, .vis = vis, .out = out, .tmax = out, .pool = pool,
+        .rows = @intCast(rows), .n = @intCast(n), .nt = @intCast(nt), .flags = 4,
+        .pool_ms = @intCast(pool_ms), .cb = @intCast(cand_block),
+    });
+    return true;
+}
+
 /// index_score: q [R, IH, ID], k, w [R, IH], vis [R] -> out [R, n] fp32 scores; `keys`: int64 keys; `tmax`: tile maxima.
 pub fn indexScore(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u64, base: ?u64, keys: bool, tmax: ?u64, rowwise: bool, rows: usize, ih: usize, id: usize) !void {
     const nt = tri.cdiv(n, tile);

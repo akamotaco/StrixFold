@@ -124,28 +124,40 @@ __device__ inline void stage_quarter(const Quarter& cur, __bf16 kc[2][NT][KPAD],
 }
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(tf_ds_aux_index_args a) {
+// 8 rows x 64 keys per step: 8 waves (row w = wave w), 32 lanes (l16: 16 keys, hi: heads 2 i + hi).
+// POOLED = false keeps the unpooled kernel's ISA/VGPR/SGPR untouched (0% overhead);
+// POOLED = true (Phase 9C P2) checks all 8 rows x 8 blocks in 2 coalesced u8 loads + 2 __ballots, skipping
+// masked-out 64-key tiles (FP4 load + decode + barrier) and 16-key subtiles (16 WMMAs) with wave-uniform SGPR masks.
+template <bool POOLED>
+__device__ __forceinline__ void index_rows_body(tf_ds_aux_index_args a) {
     __shared__ __attribute__((aligned(32))) __bf16 kc[2][NT][KPAD];   // two key tiles, bf16, rows padded (2 x 17 KB)
+    __shared__ float w_s[RT][IH];                                      // POOLED: head weights in LDS (-16 VGPRs, 1 KB)
 
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
     const int r0 = blockIdx.x * RT, row = r0 + w;
     const bool live = row < a.rows;
-    const bool keys = a.flags & 1, tmax_on = a.flags & 2;
-    const int n = a.n, nt = a.nt;
+    const bool keys = (a.flags & 1) != 0, tmax_on = (a.flags & 2) != 0;
+    const int n = a.n, nt = a.nt, pool_ms = a.pool_ms, cb = a.cb;
 
-    // this wave's Q fragments (row, head 16 g + l16, 8 k-steps) and head weights (head 16 g + 2 i + hi)
+    // this wave's Q fragments (row, head 16 g + l16, 8 k-steps) and head weights (head 16 g + 2 i + hi).
+    // POOLED stages w into w_s[RT][IH] in LDS (-16 VGPRs, 0-bit exact, guarantees 0 spills).
     tf_bf16x16 qf[2][8];
     float wv[2][8];
     int64_t vis = 0;
+    if constexpr (POOLED) {
+        w_s[w][lane] = live ? __uint_as_float((uint32_t)gp<const uint16_t>(a.w)[(int64_t)row * IH + lane] << 16) : 0.f;
+    }
     if (live) {
 #pragma unroll
         for (int g = 0; g < 2; ++g) {
             const TF_GLOBAL __bf16* q = gp<const __bf16>(a.q) + ((int64_t)row * IH + g * 16 + l16) * ID;
 #pragma unroll
             for (int ks = 0; ks < 8; ++ks) qf[g][ks] = frag_g(q + ks * 16);
-            const TF_GLOBAL uint16_t* wr = gp<const uint16_t>(a.w) + (int64_t)row * IH + g * 16;
+            if constexpr (!POOLED) {
+                const TF_GLOBAL uint16_t* wr = gp<const uint16_t>(a.w) + (int64_t)row * IH + g * 16;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) wv[g][i] = __uint_as_float((uint32_t)wr[2 * i + hi] << 16);
+                for (int i = 0; i < 8; ++i) wv[g][i] = __uint_as_float((uint32_t)wr[2 * i + hi] << 16);
+            }
         }
         vis = gp<const int64_t>(a.vis)[row];
     }
@@ -158,6 +170,31 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(
             vmax = v > vmax ? v : vmax;
         }
     const int live_tiles = (int)((vmax + NT - 1) / NT) < nt ? (int)((vmax + NT - 1) / NT) : nt;
+
+    // Phase 9C (P2): Check all 8 rows x 8 blocks (64 keys) of tile kt in 2 coalesced u8 loads + 2 __ballots.
+    // Every wave gets identical wave-uniform SGPRs (lo32 for rows 0..3, hi32 for rows 4..7). cb is a power of 2 >= 8.
+    const int cb_sh = POOLED ? (__ffs(cb) - 1) : 3;
+    auto load_tile_masks = [&](int kt, uint32_t& my_mask) -> bool {
+        if constexpr (!POOLED) {
+            my_mask = 0xFFu;
+            return true;
+        } else {
+            const int r_sub = lane >> 3;
+            const int blk = lane & 7;
+            const int t_blk = kt * NT + blk * 8;
+            const bool in_n = (t_blk < n);
+            const int row0 = r0 + r_sub;
+            const int row1 = r0 + r_sub + 4;
+            const int b_idx = t_blk >> cb_sh;
+            bool ok0 = false, ok1 = false;
+            if (in_n && row0 < a.rows) ok0 = gp<const uint8_t>(a.pool)[(int64_t)row0 * pool_ms + b_idx] != 0;
+            if (in_n && row1 < a.rows) ok1 = gp<const uint8_t>(a.pool)[(int64_t)row1 * pool_ms + b_idx] != 0;
+            const uint32_t lo32 = (uint32_t)__ballot(ok0);
+            const uint32_t hi32 = (uint32_t)__ballot(ok1);
+            my_mask = ((w < 4 ? (lo32 >> (w * 8)) : (hi32 >> ((w - 4) * 8))) & 0xFFu);
+            return (lo32 | hi32) != 0u;
+        }
+    };
 
     const int sk = tid >> 2, sq = tid & 3;                    // the staged key and quarter of this thread
     auto load = [&](int kt, Quarter& qd) {
@@ -181,17 +218,105 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(
     // more workgroups; a key's results do not depend on the split); tiles tb .. le - 1 hold visible keys
     const int per = (nt + (int)gridDim.y - 1) / (int)gridDim.y, tb = (int)blockIdx.y * per;
     const int te = tb + per < nt ? tb + per : nt, le = live_tiles < te ? live_tiles : te;
-    if (tb < le) {
-        load(tb, nxt);
+
+    if constexpr (!POOLED) {
+        if (tb < le) {
+            load(tb, nxt);
+            stage(nxt, 0);
+            if (tb + 1 < le) load(tb + 1, nxt);
+        }
+        lds_sync();
+
+        for (int kt = tb; kt < te; ++kt) {
+            const int64_t t0 = (int64_t)kt * NT;
+            if (kt >= le) {
+                if (live) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int64_t t = t0 + j * 16 + l16;
+                        if (hi == 0 && t < n) {
+                            if (keys) gp<int64_t>(a.out)[(int64_t)row * n + t] = score_key(-__builtin_inff(), t);
+                            else gp<float>(a.out)[(int64_t)row * n + t] = -__builtin_inff();
+                        }
+                    }
+                    if (keys && tmax_on && lane == 0)
+                        gp<int64_t>(a.tmax)[(int64_t)row * nt + kt] = score_key(-__builtin_inff(), t0);
+                }
+                continue;
+            }
+            const int b = (kt - tb) & 1;
+            if (live) {
+                int64_t best = INT64_MIN;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    tf_f32x8 acc0 = tf_f32x8{0, 0, 0, 0, 0, 0, 0, 0}, acc1 = acc0;
+#pragma unroll
+                    for (int ks = 0; ks < 8; ++ks) {
+                        const tf_bf16x16 kf = frag(&kc[b][j * 16 + l16][ks * 16]);
+                        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[0][ks], kf, acc0);
+                        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[1][ks], kf, acc1);
+                    }
+                    float s = 0.f;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) s += fmaxf(acc0[i], 0.f) * wv[0][i];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) s += fmaxf(acc1[i], 0.f) * wv[1][i];
+                    s += __shfl_xor(s, 16, 32);
+                    const int64_t t = t0 + j * 16 + l16;
+                    if (t >= vis) s = -__builtin_inff();
+                    if (t < n) {
+                        if (keys) {
+                            const int64_t key = score_key(s, t);
+                            if (hi == 0) gp<int64_t>(a.out)[(int64_t)row * n + t] = key;
+                            best = key > best ? key : best;
+                        } else if (hi == 0) {
+                            gp<float>(a.out)[(int64_t)row * n + t] = s;
+                        }
+                    }
+                }
+                if (keys && tmax_on) {
+#pragma unroll
+                    for (int o = 1; o < 16; o <<= 1) {
+                        const int64_t other = __shfl_xor(best, o, 32);
+                        best = other > best ? other : best;
+                    }
+                    if (lane == 0) gp<int64_t>(a.tmax)[(int64_t)row * nt + kt] = best;
+                }
+            }
+            if (kt + 1 < le) {
+                stage(nxt, b ^ 1);
+                if (kt + 2 < le) load(kt + 2, nxt);
+            }
+            lds_sync();
+        }
+        return;
+    }
+
+    auto next_active = [&](int from_kt, uint32_t& out_mask) -> int {
+        for (int k = from_kt; k < le; ++k) {
+            uint32_t m = 0u;
+            if (load_tile_masks(k, m)) {
+                out_mask = m;
+                return k;
+            }
+        }
+        out_mask = 0u;
+        return le;
+    };
+    uint32_t act0_mask = 0u, act1_mask = 0u;
+    int act0 = next_active(tb, act0_mask);
+    int act1 = (act0 < le) ? next_active(act0 + 1, act1_mask) : le;
+    int act_buf = 0;
+    if (act0 < le) {
+        load(act0, nxt);
         stage(nxt, 0);
-        if (tb + 1 < le) load(tb + 1, nxt);
+        if (act1 < le) load(act1, nxt);
     }
     lds_sync();
 
     for (int kt = tb; kt < te; ++kt) {
         const int64_t t0 = (int64_t)kt * NT;
-        if (kt >= live_tiles) {
-            // every row of the group sees none of this tile: -inf scores, their keys, the tile's maximum key
+        if (kt != act0) {
             if (live) {
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
@@ -206,13 +331,25 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(
             }
             continue;
         }
-        const int b = (kt - tb) & 1;
-        // 1. S = Q K^T for the row's 32 heads and the tile's 64 keys (4 tiles of 16): relu * w, the head sum, the
-        //    visible mask, keys and the tile's maximum
+        const int b = act_buf;
         if (live) {
+            const uint32_t rmask = act0_mask;
             int64_t best = INT64_MIN;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
+                const int64_t t = t0 + j * 16 + l16;
+                if ((rmask & (3u << (2 * j))) == 0u) {
+                    if (t < n) {
+                        if (keys) {
+                            const int64_t key = score_key(-__builtin_inff(), t);
+                            if (hi == 0) gp<int64_t>(a.out)[(int64_t)row * n + t] = key;
+                            best = key > best ? key : best;
+                        } else if (hi == 0) {
+                            gp<float>(a.out)[(int64_t)row * n + t] = -__builtin_inff();
+                        }
+                    }
+                    continue;
+                }
                 tf_f32x8 acc0 = tf_f32x8{0, 0, 0, 0, 0, 0, 0, 0}, acc1 = acc0;
 #pragma unroll
                 for (int ks = 0; ks < 8; ++ks) {
@@ -222,12 +359,11 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(
                 }
                 float s = 0.f;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) s += fmaxf(acc0[i], 0.f) * wv[0][i];
+                for (int i = 0; i < 8; ++i) s += fmaxf(acc0[i], 0.f) * w_s[w][2 * i + hi];
 #pragma unroll
-                for (int i = 0; i < 8; ++i) s += fmaxf(acc1[i], 0.f) * wv[1][i];
-                s += __shfl_xor(s, 16, 32);                       // the lane pair: heads 2 i and 2 i + 1
-                const int64_t t = t0 + j * 16 + l16;
-                if (t >= vis) s = -__builtin_inff();
+                for (int i = 0; i < 8; ++i) s += fmaxf(acc1[i], 0.f) * w_s[w][16 + 2 * i + hi];
+                s += __shfl_xor(s, 16, 32);
+                if (t >= vis || (((rmask >> (2 * j + (l16 >> 3))) & 1u) == 0u)) s = -__builtin_inff();
                 if (t < n) {
                     if (keys) {
                         const int64_t key = score_key(s, t);
@@ -247,14 +383,29 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(
                 if (lane == 0) gp<int64_t>(a.tmax)[(int64_t)row * nt + kt] = best;
             }
         }
-        // 2. stage the next live tile into the other buffer (last read before the previous barrier), then start
-        //    loading the one after it
-        if (kt + 1 < le) {
-            stage(nxt, b ^ 1);
-            if (kt + 2 < le) load(kt + 2, nxt);
+        if (act1 < le) {
+            stage(nxt, act_buf ^ 1);
+            uint32_t act2_mask = 0u;
+            const int act2 = next_active(act1 + 1, act2_mask);
+            if (act2 < le) load(act2, nxt);
+            act0 = act1;
+            act0_mask = act1_mask;
+            act1 = act2;
+            act1_mask = act2_mask;
+            act_buf ^= 1;
+        } else {
+            act0 = le;
         }
         lds_sync();
     }
+}
+
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_h32_d128(tf_ds_aux_index_args a) {
+    index_rows_body<false>(a);
+}
+
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_rows_pooled_h32_d128(tf_ds_aux_index_args a) {
+    index_rows_body<true>(a);
 }
 
 /* Phase 8C: Native HIP decode indexer for gfx1151 (wave32 WMMA, 0 scratch), reusing fp4x4_e8/score_key above.

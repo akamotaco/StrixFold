@@ -99,13 +99,13 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_attn_args, pad1) == 148, "pad1");
 /* w-tri: the indexer's scores of a prompt chunk (aux_index.hip, tf_ds_aux_index_rows_h32_d128). Device addresses: q
  * bf16 [rows, 32, 128]; k FP4 codes u8 [>= n, 64] with ks E8M0 scales u8 [>= n, 4]; w bf16 [rows, 32]; vis int64
  * [rows]; out fp32 [rows, n] scores or (flags bit 0) int64 keys; tmax int64 [rows, nt] (flags bit 1, with keys), nt =
- * ceil(n / 64). Grid (ceil(rows / 8), splits, 1), block 256: grid y splits the key tiles into consecutive ranges
- * (any count; about 240 workgroups in all fill the GPU). */
+ * ceil(n / 64); pool u8 [rows, pool_ms] candidate block mask (Phase 9C P2, flags bit 2, block size cb, skips
+ * masked-out key tiles & subtiles). Grid (ceil(rows / 8), splits, 1), block 256. */
 typedef struct {
-    uint64_t q, k, ks, w, vis, out, tmax;
-    int32_t rows, n, nt, flags;
+    uint64_t q, k, ks, w, vis, out, tmax, pool;
+    int32_t rows, n, nt, flags, pool_ms, cb;
 } tf_ds_aux_index_args;
-TF_DS_ASSERT(sizeof(tf_ds_aux_index_args) == 72, "tf_ds_aux_index_args size");
+TF_DS_ASSERT(sizeof(tf_ds_aux_index_args) == 88, "tf_ds_aux_index_args size");
 TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, q) == 0, "q");
 TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, k) == 8, "k");
 TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, ks) == 16, "ks");
@@ -113,10 +113,13 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, w) == 24, "w");
 TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, vis) == 32, "vis");
 TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, out) == 40, "out");
 TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, tmax) == 48, "tmax");
-TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, rows) == 56, "rows");
-TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, n) == 60, "n");
-TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, nt) == 64, "nt");
-TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, flags) == 68, "flags");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, pool) == 56, "pool");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, rows) == 64, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, n) == 68, "n");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, nt) == 72, "nt");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, flags) == 76, "flags");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, pool_ms) == 80, "pool_ms");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, cb) == 84, "cb");
 
 /* Phase 8C: Native HIP decode indexer (aux_index.hip, tf_ds_aux_index_dec_h32_d128), replacing Triton _index_score
  * (with per-row bases, candidate masks, dead_pad) and _index_score_cand. flags: 1 keys, 2 tmax, 4 has_base,

@@ -1005,15 +1005,20 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
             try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.keys, null, true, ch.tmax, false, m, ih, id);
             try tri_index.topkSelectPruned(e.t, ch.keys, n_comp_end, ch.tmax, kk, vr, out, ch.pbufs, torch_topk, m, n_comp_end);
         } else {
-            try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.score, null, false, null, false, m, ih, id);
             const mrows = ch.pool + r0 * ch.pool_ms;
-            if (pooled and li == c.candidate_source) {
-                try e.ops.blockMax(e.s, ch.score, n_comp_end, n_comp_end, cb, vr, ch.bmax, nbk, m);
-                try e.ops.topkIndices(e.s, ch.bmax, nbk, m, nbk, pk, ch.every, ch.pidx);
-                try e.ops.poolPick(e.s, ch.bmax, nbk, nbk, ch.pidx, pk, mrows, ch.pool_ms, 0, m);
-            } else if (pooled and c.candidate_source < li) {
+            if (pooled and c.candidate_source < li) {
                 if (!sh.pool) return error.NoCandidatePool;
-                try e.ops.applyPool(e.s, ch.score, n_comp_end, n_comp_end, cb, mrows, ch.pool_ms, m);
+                if (!try tri_index.indexScorePooled(e.t, q, k, wb, vr, n_comp_end, ch.score, mrows, ch.pool_ms, cb, m, ih, id)) {
+                    try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.score, null, false, null, false, m, ih, id);
+                    try e.ops.applyPool(e.s, ch.score, n_comp_end, n_comp_end, cb, mrows, ch.pool_ms, m);
+                }
+            } else {
+                try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.score, null, false, null, false, m, ih, id);
+                if (pooled and li == c.candidate_source) {
+                    try e.ops.blockMax(e.s, ch.score, n_comp_end, n_comp_end, cb, vr, ch.bmax, nbk, m);
+                    try e.ops.topkIndices(e.s, ch.bmax, nbk, m, nbk, pk, ch.every, ch.pidx);
+                    try e.ops.poolPick(e.s, ch.bmax, nbk, nbk, ch.pidx, pk, mrows, ch.pool_ms, 0, m);
+                }
             }
             try e.ops.topkIndices(e.s, ch.score, n_comp_end, m, n_comp_end, kk, vr, out);
         }
@@ -1277,6 +1282,20 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
     const ew = e.w.layers[li].engram_wkv orelse return;
     const n = ch.n;
     const prof = eh.io != null;
+    if (engramHalves(e) and n * ew.n * 4 > 32 * 1024 * 1024) {
+        // Phase 9C (P1): Use 0-bit-exact engramHalves + rows exchange in fillWhole only when the whole fp32
+        // gather would exceed the 40 MiB RDMA slot (n > 327, e.g. n=2048 -> 12.5 + 25.6 MiB <= 40 MiB RDMA,
+        // eliminating the 100 MiB tcp_host fallback while keeping short prompts on 1 gather & exact whole-GEMM order).
+        var tq = try engramRows(e, ch, eh, li, seq, true, true);
+        const x0 = engramXchg(e, ch, li, 0);
+        try e.comm.allGather(.at(.prompt_engram, li), x0.send, x0.recv, x0.count, x0.dtype, e.s);
+        try engramSum(e, ch, li);
+        const x1 = engramXchg(e, ch, li, 1);
+        try e.comm.allGather(.at(.prompt_engram, li), x1.send, x1.recv, x1.count, x1.dtype, e.s);
+        if (prof) eh.p_x += lap(e, eh, &tq);
+        try engramGate(e, ch, eh, li, .halves, &tq);
+        return;
+    }
     var tq = try engramRows(e, ch, eh, li, seq, false, true);
     const ek = ch.engramOut(e, ew.n); // where engramRows wrote the projection (TP2 on HIP: in place)
     try e.comm.allGather(.at(.prompt_engram, li), ek, ch.ekg, n * ew.n, .f32, e.s);

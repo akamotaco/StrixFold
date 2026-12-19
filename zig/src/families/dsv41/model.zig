@@ -655,8 +655,9 @@ pub const Model = struct {
             if (gpu.backend == .hip) m.img_buf = try gpu.DeviceBuffer.alloc(m.ctx.d, m.image_rows * c.hidden * 2);
         }
 
-        // fillSplit's Engram rows exchange: the peer's projection of this rank's columns (both ranks alike)
-        if (m.split_min > 0 and m.split_zip and m.engram_rows and m.eh != null and prompt.engramHalves(&m.eng)) try prompt.engramPeerLoad(&m.eng, &m.arena);
+        // engramHalves' Engram rows exchange: the peer's projection of this rank's columns (both ranks alike;
+        // Phase 9C P1: enabled for both fillWhole and fillSplit so 2048-row chunks stay <= 40 MiB RDMA).
+        if (m.engram_rows and m.eh != null and prompt.engramHalves(&m.eng)) try prompt.engramPeerLoad(&m.eng, &m.arena);
         // Engram host-RAM acceleration (OOM-guarded after arena, vision buf, and peer weights are allocated).
         if (m.eh) |*eh| {
             const apst_keep = if (std.c.getenv("TF_DS_ENGRAM_APST_KEEP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;

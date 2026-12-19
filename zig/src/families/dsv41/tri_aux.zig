@@ -44,8 +44,23 @@ pub const AttnArgs = extern struct {
     pad1: i32 = 0,
 };
 
-/// tf_ds_aux_index_args. flags: 1 int64 keys, 2 (with keys) tile maxima into tmax.
-pub const IndexArgs = extern struct { q: u64, k: u64, ks: u64, w: u64, vis: u64, out: u64, tmax: u64, rows: i32, n: i32, nt: i32, flags: i32 };
+/// tf_ds_aux_index_args. flags: 1 int64 keys, 2 (with keys) tile maxima into tmax, 4 fused candidate pool mask skip.
+pub const IndexArgs = extern struct {
+    q: u64,
+    k: u64,
+    ks: u64,
+    w: u64,
+    vis: u64,
+    out: u64,
+    tmax: u64,
+    pool: u64 = 0,
+    rows: i32,
+    n: i32,
+    nt: i32,
+    flags: i32,
+    pool_ms: i32 = 0,
+    cb: i32 = 8,
+};
 
 /// tf_ds_aux_index_dec_args. flags: 1 keys, 2 tmax, 4 has_base, 8 has_cand, 16 dead_pad, 32 cand_blocks.
 pub const IndexDecArgs = extern struct {
@@ -213,6 +228,7 @@ pub const Which = struct {
 pub const Aux = struct {
     attn: ?gpu.Function = null,
     index: ?gpu.Function = null,
+    index_pooled: ?gpu.Function = null,
     index_dec: ?gpu.Function = null,
     hc_mix: ?gpu.Function = null,
     hc_mix_dec: ?gpu.Function = null,
