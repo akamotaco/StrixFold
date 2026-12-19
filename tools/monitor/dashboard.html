@@ -300,14 +300,14 @@
 
     <div class="grid-4">
       <div class="card">
-        <div class="card-title"><span>실시간 Decode</span><span id="ov-streams" class="pill info">0/4</span></div>
-        <div><span id="ov-dec" class="big c-green">0.0</span><span class="big-unit">tok/s</span></div>
-        <div id="ov-dec-sub" class="sub">세션 평균 - tok/s · 생성 중 0t</div>
-      </div>
-      <div class="card">
         <div class="card-title"><span>실시간 Prefill</span><span id="ov-wait" class="pill muted">대기 0</span></div>
         <div><span id="ov-pre" class="big c-cyan">0.0</span><span id="ov-pre-unit" class="big-unit">tok/s</span></div>
         <div id="ov-pre-sub" class="sub">세션 평균 - tok/s · 524K</div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>실시간 Decode</span><span id="ov-streams" class="pill info">0/4</span></div>
+        <div><span id="ov-dec" class="big c-green">0.0</span><span class="big-unit">tok/s</span></div>
+        <div id="ov-dec-sub" class="sub">세션 평균 - tok/s · 생성 중 0t</div>
       </div>
       <div class="card">
         <div class="card-title"><span>DSpark MTP 채택률</span><span class="pill muted">TTFT</span></div>
@@ -343,8 +343,8 @@
         <div class="card-title">
           <span>실시간 추론 속도 (최근 6분)</span>
           <div class="legend">
-            <span><i class="sw" style="background:var(--green)"></i>Decode tok/s</span>
             <span><i class="sw" style="background:var(--cyan)"></i>Prefill / 10</span>
+            <span><i class="sw" style="background:var(--green)"></i>Decode tok/s</span>
           </div>
         </div>
         <div class="chart-wrap"><canvas id="ch-ov-tps"></canvas></div>
@@ -370,14 +370,14 @@
   <section id="tab-inference" class="tab-panel">
     <div class="grid-4">
       <div class="card">
-        <div class="card-title"><span>Decode 속도</span><span id="inf-streams" class="pill info">0/4</span></div>
-        <div><span id="inf-dec" class="big c-green">0.0</span><span class="big-unit">tok/s</span></div>
-        <div id="inf-dec-sub" class="sub">평균 - · 생성 중 0t</div>
-      </div>
-      <div class="card">
         <div class="card-title"><span>Prefill 속도</span><span id="inf-wait" class="pill muted">대기 0</span></div>
         <div><span id="inf-pre" class="big c-cyan">0.0</span><span id="inf-pre-unit" class="big-unit">tok/s</span></div>
         <div id="inf-pre-sub" class="sub">평균 - · 완료 0건</div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>Decode 속도</span><span id="inf-streams" class="pill info">0/4</span></div>
+        <div><span id="inf-dec" class="big c-green">0.0</span><span class="big-unit">tok/s</span></div>
+        <div id="inf-dec-sub" class="sub">평균 - · 생성 중 0t</div>
       </div>
       <div class="card">
         <div class="card-title"><span>MTP 채택률 · TTFT</span><span class="pill muted">Speculative</span></div>
@@ -394,10 +394,10 @@
     <div class="grid-2-wide">
       <div class="card">
         <div class="card-title">
-          <span>실시간 Decode &amp; Prefill 속도 (6분)</span>
+          <span>실시간 Prefill &amp; Decode 속도 (6분)</span>
           <div class="legend">
-            <span><i class="sw" style="background:var(--green)"></i>Decode tok/s</span>
             <span><i class="sw" style="background:var(--cyan)"></i>Prefill / 10</span>
+            <span><i class="sw" style="background:var(--green)"></i>Decode tok/s</span>
           </div>
         </div>
         <div class="chart-wrap tall"><canvas id="ch-inf-tps"></canvas></div>
@@ -941,9 +941,9 @@ function drawLineChart(canvasId, seriesList, yMaxOverride, tipFn) {
 }
 
 const tipTps = (p) => [
-  { c: '#22c55e', k: 'Decode', v: `${(p.dec || 0).toFixed(1)} tok/s` },
   { c: '#38bdf8', k: 'Prefill', v: `${(p.pre || 0).toFixed(1)} tok/s` },
-  { c: '#94a3b8', k: '활성 / 대기', v: `${p.run || 0} / ${p.wait || 0}` },
+  { c: '#22c55e', k: 'Decode', v: `${(p.dec || 0).toFixed(1)} tok/s` },
+  { c: '#94a3b8', k: '대기 / 실행', v: `${p.wait || 0} / ${p.run || 0}` },
 ];
 
 function renderVisibleCharts() {
