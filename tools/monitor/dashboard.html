@@ -1,0 +1,764 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>StrixFold 2-Node Cluster Monitor</title>
+<style>
+  :root {
+    --bg: #0b101b;
+    --panel: #111827;
+    --panel-2: #161f33;
+    --border: #22304a;
+    --text: #e5edf7;
+    --muted: #8fa3bf;
+    --green: #22c55e;
+    --green-bg: rgba(34,197,94,.13);
+    --cyan: #38bdf8;
+    --cyan-bg: rgba(56,189,248,.13);
+    --amber: #f59e0b;
+    --amber-bg: rgba(245,158,11,.14);
+    --red: #ef4444;
+    --red-bg: rgba(239,68,68,.15);
+    --purple: #a78bfa;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13.5px; line-height: 1.45;
+  }
+  .wrap { max-width: 1520px; margin: 0 auto; padding: 14px 16px 36px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 12px 16px; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 12px; margin-bottom: 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .brand h1 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -.01em; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    border: 1px solid transparent;
+  }
+  .pill.ok { color: var(--green); background: var(--green-bg); border-color: rgba(34,197,94,.35); }
+  .pill.warn { color: var(--amber); background: var(--amber-bg); border-color: rgba(245,158,11,.4); }
+  .pill.crit { color: var(--red); background: var(--red-bg); border-color: rgba(239,68,68,.45); }
+  .pill.info { color: var(--cyan); background: var(--cyan-bg); border-color: rgba(56,189,248,.35); }
+  .pill.muted { color: var(--muted); background: rgba(143,163,191,.1); border-color: var(--border); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .dot.pulse { animation: pulse 1.6s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  button, input[type="text"] {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 5px 10px; font-size: 12px; font-family: inherit;
+  }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--cyan); }
+  button.active { background: var(--cyan-bg); border-color: var(--cyan); color: var(--cyan); }
+
+  /* Alerts bar */
+  .alerts { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+  .alert-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 8px 13px; border-radius: 10px; border: 1px solid var(--border); font-size: 12.5px;
+  }
+  .alert-item.ok { background: var(--green-bg); border-color: rgba(34,197,94,.3); color: #bbf7d0; }
+  .alert-item.warn { background: var(--amber-bg); border-color: rgba(245,158,11,.4); color: #fde68a; }
+  .alert-item.crit { background: var(--red-bg); border-color: rgba(239,68,68,.5); color: #fecaca; }
+  .alert-item.info { background: var(--cyan-bg); border-color: rgba(56,189,248,.3); color: #bae6fd; }
+
+  /* Grids & Cards */
+  .grid-kpi { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+  @media (max-width: 1200px) {
+    .grid-kpi { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 820px) {
+    .grid-kpi, .grid-2, .grid-4 { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 13px 15px;
+  }
+  .card-title {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 12px; font-weight: 700; color: var(--muted);
+    text-transform: uppercase; letter-spacing: .04em; margin-bottom: 8px;
+  }
+  .big { font-size: 28px; font-weight: 800; font-family: var(--mono); letter-spacing: -.02em; }
+  .big-unit { font-size: 13px; font-weight: 600; color: var(--muted); margin-left: 3px; }
+  .sub { font-size: 12px; color: var(--muted); margin-top: 4px; font-family: var(--mono); }
+  .c-green { color: var(--green); }
+  .c-cyan { color: var(--cyan); }
+  .c-amber { color: var(--amber); }
+  .c-red { color: var(--red); }
+  .c-purple { color: var(--purple); }
+
+  /* Progress bars */
+  .bar-row { margin: 6px 0; }
+  .bar-lbl { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 3px; }
+  .bar-lbl span:last-child { font-family: var(--mono); color: var(--text); }
+  .bar-track { height: 7px; background: #1e293b; border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 999px; transition: width .35s ease; }
+
+  /* Charts */
+  .chart-wrap { position: relative; height: 150px; width: 100%; }
+  canvas { width: 100%; height: 100%; display: block; }
+  .legend { display: flex; gap: 12px; font-size: 11.5px; color: var(--muted); flex-wrap: wrap; }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .sw { width: 10px; height: 3px; border-radius: 2px; display: inline-block; }
+
+  /* Tables */
+  table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: var(--mono); }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid rgba(34,48,74,.65); }
+  th { color: var(--muted); font-weight: 600; font-family: var(--sans); font-size: 11.5px; }
+  tr:last-child td { border-bottom: none; }
+  .num { text-align: right; }
+
+  /* USB4 visual matrix */
+  .usb4-box {
+    display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 10px;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; margin-bottom: 10px;
+  }
+  .usb4-ports { display: flex; flex-direction: column; gap: 6px; }
+  .port-chip {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 5px 9px; border-radius: 7px; font-family: var(--mono); font-size: 12px;
+    border: 1px solid var(--border); background: var(--panel);
+  }
+  .port-chip.ok { border-color: rgba(34,197,94,.4); }
+  .port-chip.bad { border-color: rgba(239,68,68,.6); background: var(--red-bg); }
+  .flags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+
+  /* Node metric grid */
+  .node-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 10px; }
+  .mini {
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px;
+  }
+  .mini .k { font-size: 11px; color: var(--muted); }
+  .mini .v { font-size: 16px; font-weight: 700; font-family: var(--mono); margin-top: 2px; }
+
+  /* Logs */
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+  .log-box {
+    background: #070b13; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px; height: 290px; overflow: auto;
+    font-family: var(--mono); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-all;
+  }
+  .log-line { padding: 1px 0; }
+  .log-line.crit { color: #fca5a5; }
+  .log-line.warn { color: #fcd34d; }
+  .log-line.info { color: #93c5fd; }
+  .log-src { color: #64748b; margin-right: 6px; }
+  .scroll-tbl { max-height: 290px; overflow: auto; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- HEADER -->
+  <header>
+    <div class="brand">
+      <h1>StrixFold 2-Node Cluster Monitor</h1>
+      <span id="overall-pill" class="pill muted"><span class="dot"></span>연결 중...</span>
+      <span id="model-pill" class="pill info">model: -</span>
+      <span id="sse-pill" class="pill muted"><span class="dot pulse"></span>SSE 대기</span>
+    </div>
+    <div class="controls">
+      <span id="last-ts" style="font-family:var(--mono);font-size:12px;color:var(--muted)">--:--:--</span>
+      <button id="btn-pause">일시정지</button>
+      <button id="btn-refresh">새로고침</button>
+    </div>
+  </header>
+
+  <!-- ALERTS -->
+  <div id="alerts-box" class="alerts"></div>
+
+  <!-- ROW 1: LLM PERFORMANCE KPIs -->
+  <div class="grid-kpi">
+    <div class="card">
+      <div class="card-title"><span>실시간 Decode 속도</span><span id="kpi-streams" class="pill info">0/4</span></div>
+      <div><span id="kpi-dec" class="big c-green">0.0</span><span class="big-unit">tok/s</span></div>
+      <div id="kpi-dec-sub" class="sub">누적 평균: - tok/s · 생성 중: 0 tok</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>실시간 Prefill 속도</span><span id="kpi-wait" class="pill muted">대기 0</span></div>
+      <div><span id="kpi-pre" class="big c-cyan">0.0</span><span class="big-unit">tok/s</span></div>
+      <div id="kpi-pre-sub" class="sub">누적 평균: - tok/s · 컨텍스트: 524K</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>DSpark MTP 채택률</span><span class="pill muted">Speculative</span></div>
+      <div><span id="kpi-mtp" class="big c-purple">0.0</span><span class="big-unit">%</span></div>
+      <div id="kpi-mtp-sub" class="sub">TTFT P50: - s · P95: - s</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>KV 캐시 슬롯 (0~3)</span><span id="kpi-req" class="pill muted">완료 0건</span></div>
+      <div id="kv-bars"></div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Prompt Cache &amp; sf-disk</span><span id="kpi-pc-hit" class="pill muted">hit -%</span></div>
+      <div><span id="kpi-pc-used" class="big" style="font-size:22px">-</span><span class="big-unit">MiB</span></div>
+      <div id="kpi-pc-sub" class="sub">누적 생성: 0 tok · 프롬프트: 0 tok</div>
+    </div>
+  </div>
+
+  <!-- ROW 2: REAL-TIME CHARTS -->
+  <div class="grid-4">
+    <div class="card">
+      <div class="card-title">
+        <span>추론 속도 (tok/s)</span>
+        <div class="legend">
+          <span><i class="sw" style="background:var(--green)"></i>Decode</span>
+          <span><i class="sw" style="background:var(--cyan)"></i>Prefill/10</span>
+        </div>
+      </div>
+      <div class="chart-wrap"><canvas id="ch-tps"></canvas></div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>GPU 사용률 (%) &amp; 전력 (W)</span>
+        <div class="legend">
+          <span><i class="sw" style="background:#38bdf8"></i>n0 GPU%</span>
+          <span><i class="sw" style="background:#a78bfa"></i>n1 GPU%</span>
+          <span><i class="sw" style="background:#f59e0b"></i>n1 W</span>
+        </div>
+      </div>
+      <div class="chart-wrap"><canvas id="ch-gpu"></canvas></div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>온도 (°C) &amp; 팬 RPM</span>
+        <div class="legend">
+          <span><i class="sw" style="background:#38bdf8"></i>n0 °C</span>
+          <span><i class="sw" style="background:#f97316"></i>n1 °C</span>
+          <span><i class="sw" style="background:#22c55e"></i>n1 RPM/50</span>
+        </div>
+      </div>
+      <div class="chart-wrap"><canvas id="ch-tmp"></canvas></div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>USB4 RDMA 대역폭 (Gbps)</span>
+        <div class="legend">
+          <span><i class="sw" style="background:#22c55e"></i>TX+RX Gbps</span>
+          <span><i class="sw" style="background:#ef4444"></i>Lost Δ</span>
+        </div>
+      </div>
+      <div class="chart-wrap"><canvas id="ch-rdma"></canvas></div>
+    </div>
+  </div>
+
+  <!-- ROW 3: NETWORK / IP & USB4 40G+40G / RDMA -->
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-title">
+        <span>IP · 네트워크 &amp; 서비스 엔드포인트</span>
+        <span id="proxy-pill" class="pill muted">Proxy -</span>
+      </div>
+      <table>
+        <thead><tr><th>구분</th><th>주소 / 엔드포인트</th><th>상태</th></tr></thead>
+        <tbody id="ip-tbody"></tbody>
+      </table>
+      <div id="sys-flags" class="flags"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>USB4 40G + 40G 링크 &amp; RDMA 카운터</span>
+        <span id="usb4-pill" class="pill muted">확인 중</span>
+      </div>
+      <div class="usb4-box">
+        <div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:4px">node1 (rank 1)</div>
+          <div id="usb4-n1" class="usb4-ports"></div>
+        </div>
+        <div style="text-align:center;font-family:var(--mono);font-size:12px;color:var(--muted)">
+          <div id="usb4-mid" style="font-weight:700;color:var(--green)">40G + 40G</div>
+          <div id="coll-line" style="font-size:11px;margin-top:3px">host=0</div>
+        </div>
+        <div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:4px">node0 (rank 0)</div>
+          <div id="usb4-n0" class="usb4-ports"></div>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>노드/레일</th><th>상태</th><th class="num">RX Gbps</th><th class="num">TX Gbps</th><th class="num">Lost (Δ)</th></tr></thead>
+        <tbody id="rdma-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- ROW 4: NODE0 & NODE1 HARDWARE UTILIZATION -->
+  <div class="grid-2">
+    <div class="card" id="card-node0"></div>
+    <div class="card" id="card-node1"></div>
+  </div>
+
+  <!-- ROW 5: RECENT REQUESTS & LOG VIEWER -->
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-title">
+        <span>최근 완료 요청 (rank0.log)</span>
+        <span id="done-cnt" class="pill muted">0건</span>
+      </div>
+      <div class="scroll-tbl">
+        <table>
+          <thead><tr><th>ID</th><th class="num">Prompt</th><th class="num">Cached</th><th class="num">Out tok</th><th class="num">MTP %</th><th>Think</th><th>Finish</th></tr></thead>
+          <tbody id="done-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>문제 감지 &amp; 실시간 로그 뷰어</span>
+        <span id="log-counts" class="pill muted">-</span>
+      </div>
+      <div class="tabs">
+        <button class="tab-btn active" data-src="alerts">🚨 알림/에러</button>
+        <button class="tab-btn" data-src="rank0">rank0.log</button>
+        <button class="tab-btn" data-src="rank1">rank1.log</button>
+        <button class="tab-btn" data-src="kernel1">Kernel node1</button>
+        <button class="tab-btn" data-src="kernel0">Kernel node0</button>
+        <input id="log-filter" type="text" placeholder="필터 (예: err, lost, sf-disk)" style="margin-left:auto;width:170px" />
+      </div>
+      <div id="log-box" class="log-box">로그 불러오는 중...</div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+const state = {
+  paused: false,
+  history: [],
+  snapshot: null,
+  logSrc: 'alerts',
+  logLines: [],
+  lastLogFetch: 0,
+};
+
+const $ = (id) => document.getElementById(id);
+const fmtInt = (n) => (n == null || isNaN(n)) ? '-' : Number(n).toLocaleString('ko-KR');
+const fmtUptime = (s) => {
+  if (!s) return '-';
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return (d ? `${d}d ` : '') + `${h}h ${m}m`;
+};
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function barColor(pct, warn=75, crit=90) {
+  if (pct >= crit) return 'var(--red)';
+  if (pct >= warn) return 'var(--amber)';
+  return 'var(--cyan)';
+}
+
+function renderAlerts(alerts) {
+  const box = $('alerts-box');
+  if (!alerts || alerts.length === 0) {
+    box.innerHTML = `<div class="alert-item ok"><strong>✅ 모든 시스템 정상</strong><span>USB4 40G+40G 정상 · Collectives host=0 · 치명적 경고 없음</span></div>`;
+    return;
+  }
+  box.innerHTML = alerts.map(a => {
+    const icon = a.sev === 'crit' ? '🔴' : (a.sev === 'warn' ? '🟡' : 'ℹ️');
+    return `<div class="alert-item ${esc(a.sev)}"><strong>${icon} ${esc(a.title)}</strong><span style="font-family:var(--mono);font-size:12px">${esc(a.detail)}</span></div>`;
+  }).join('');
+}
+
+function renderNodeCard(elId, label, nd, errMsg) {
+  const el = $(elId);
+  if (!nd) {
+    el.innerHTML = `<div class="card-title"><span>${label}</span><span class="pill crit">연결 불가</span></div><div class="sub c-red">${esc(errMsg || 'SSH 응답 없음')}</div>`;
+    return;
+  }
+  const s = nd.sys || {};
+  const th = s.thermal || {};
+  const gpu = Number(th.gpu_busy || 0);
+  const cpu = Number(s.cpu_pct || 0);
+  const pwr = Number(th.power_w || 0);
+  const cap = Number(th.tdp_w || 120);
+  const temp = Number(th.temp_c || 0);
+  const gtmp = Number(th.gpu_temp_c || 0);
+  const ctmp = Number(th.cpu_temp_c || 0);
+  const rpm = th.fan_rpm != null && th.fan_rpm >= 0 ? th.fan_rpm : '-';
+  const gttU = Number(s.gtt_used_gib || 0), gttT = Number(s.gtt_total_gib || 124);
+  const gttPct = gttT > 0 ? (100 * gttU / gttT) : 0;
+  const memT = Number(s.mem_total_gib || 122.7);
+  const memFree = Number(s.non_cma_avail_gib || 0);
+  const memUsedPct = memT > 0 ? Math.max(0, Math.min(100, 100 * (memT - memFree) / memT)) : 0;
+  const cma = Number(s.cma_free_gib || 0);
+  const tMode = th.mode || 'off';
+  const tState = th.state || 'OFF';
+  const tempColor = temp >= 86 ? 'c-red' : (temp >= 80 ? 'c-amber' : 'c-green');
+
+  el.innerHTML = `
+    <div class="card-title">
+      <span>${label} (${esc(nd.ips?.lan || '-')} · BIOS ${esc(th.bios || '?')})</span>
+      <div>
+        <span class="pill ${nd.rank_alive ? 'ok' : 'crit'}">${nd.rank_alive ? 'rank 실행 중' : 'rank 중지'}</span>
+        <span class="pill ${tMode === 'off' ? 'muted' : 'info'}">열제어: ${esc(tMode)} (${esc(tState)})</span>
+      </div>
+    </div>
+    <div class="node-stats">
+      <div class="mini"><div class="k">GPU 사용률 / 클럭</div><div class="v c-cyan">${gpu}% <span style="font-size:12px;color:var(--muted)">${s.sclk_mhz || 0} MHz</span></div></div>
+      <div class="mini"><div class="k">소비전력 / TDP 한도</div><div class="v">${pwr.toFixed(1)}<span style="font-size:12px;color:var(--muted)"> / ${cap} W</span></div></div>
+      <div class="mini"><div class="k">온도 (GPU/CPU) · 팬</div><div class="v ${tempColor}">${temp.toFixed(1)}°C <span style="font-size:12px;color:var(--muted)">${rpm} RPM</span></div></div>
+    </div>
+    <div class="bar-row">
+      <div class="bar-lbl"><span>GPU Busy (GTT ${gttU.toFixed(1)} / ${gttT.toFixed(1)} GiB)</span><span>${gpu}% · GTT ${gttPct.toFixed(1)}%</span></div>
+      <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, gpu)}%;background:var(--cyan)"></div></div>
+    </div>
+    <div class="bar-row">
+      <div class="bar-lbl"><span>GPU GTT 메모리 할당</span><span>${gttU.toFixed(2)} / ${gttT.toFixed(2)} GiB (${gttPct.toFixed(1)}%)</span></div>
+      <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, gttPct)}%;background:${barColor(gttPct, 88, 95)}"></div></div>
+    </div>
+    <div class="bar-row">
+      <div class="bar-lbl"><span>CPU 사용률 (Load ${(s.loadavg || []).join(' ')})</span><span>${cpu.toFixed(1)}%</span></div>
+      <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, cpu)}%;background:var(--purple)"></div></div>
+    </div>
+    <div class="bar-row">
+      <div class="bar-lbl"><span>실가용 RAM (Non-CMA) · CmaFree ${cma.toFixed(2)} GiB</span><span>여유 ${memFree.toFixed(2)} / ${memT.toFixed(1)} GiB</span></div>
+      <div class="bar-track"><div class="bar-fill" style="width:${memUsedPct}%;background:${memFree < 2 ? 'var(--red)' : (memFree < 4 ? 'var(--amber)' : 'var(--green)')}"></div></div>
+    </div>
+    <div class="sub">GPU ${gtmp.toFixed(1)}°C · CPU ${ctmp.toFixed(1)}°C · 팬 ${esc(th.fan_mode || 'AUTO')} (PWM ${th.fan_pwm ?? '-'}) · Uptime ${fmtUptime(s.uptime_s)} · Kernel ${esc(s.kernel || '')}</div>
+  `;
+}
+
+function drawChart(canvasId, seriesList, yMaxOverride) {
+  const cv = $(canvasId);
+  if (!cv) return;
+  const dpr = window.devicePixelRatio || 1;
+  const rect = cv.getBoundingClientRect();
+  if (rect.width < 20 || rect.height < 20) return;
+  cv.width = Math.round(rect.width * dpr);
+  cv.height = Math.round(rect.height * dpr);
+  const ctx = cv.getContext('2d');
+  ctx.scale(dpr, dpr);
+  const W = rect.width, H = rect.height;
+  const padL = 36, padR = 8, padT = 8, padB = 20;
+  const cw = W - padL - padR, ch = H - padT - padB;
+
+  ctx.clearRect(0, 0, W, H);
+
+  let yMax = yMaxOverride || 10;
+  for (const s of seriesList) {
+    for (const v of s.vals) if (v > yMax) yMax = v;
+  }
+  if (!yMaxOverride) yMax = Math.ceil(yMax * 1.15 / 10) * 10 || 10;
+
+  // Grid lines
+  ctx.strokeStyle = 'rgba(143,163,191,0.14)';
+  ctx.fillStyle = '#8fa3bf';
+  ctx.font = '10px ui-monospace, monospace';
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = padT + ch - (ch * i / 4);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.fillText(Math.round(yMax * i / 4), 4, y + 3);
+  }
+
+  const n = seriesList[0]?.vals?.length || 0;
+  if (n < 2) return;
+
+  for (const s of seriesList) {
+    if (s.type === 'bar') {
+      ctx.fillStyle = s.color;
+      for (let i = 0; i < n; i++) {
+        const v = s.vals[i];
+        if (!v) continue;
+        const x = padL + (cw * i / (n - 1));
+        const h = Math.max(3, ch * Math.min(1, v / yMax));
+        ctx.fillRect(x - 2, padT + ch - h, 4, h);
+      }
+      continue;
+    }
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = padL + (cw * i / (n - 1));
+      const y = padT + ch - (ch * Math.min(yMax, Math.max(0, s.vals[i])) / yMax);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    if (s.fill) {
+      ctx.lineTo(padL + cw, padT + ch);
+      ctx.lineTo(padL, padT + ch);
+      ctx.closePath();
+      ctx.fillStyle = s.fill;
+      ctx.fill();
+    }
+  }
+
+  // Time labels
+  if (state.history.length >= 2) {
+    const t0 = new Date(state.history[0].t * 1000).toTimeString().slice(0, 8);
+    const t1 = new Date(state.history[state.history.length - 1].t * 1000).toTimeString().slice(0, 8);
+    ctx.fillStyle = '#64748b';
+    ctx.fillText(t0, padL, H - 4);
+    ctx.fillText(t1, W - padR - 50, H - 4);
+  }
+}
+
+function renderCharts() {
+  const h = state.history;
+  drawChart('ch-tps', [
+    { vals: h.map(p => p.dec || 0), color: '#22c55e', fill: 'rgba(34,197,94,0.12)' },
+    { vals: h.map(p => (p.pre || 0) / 10.0), color: '#38bdf8' },
+  ]);
+  drawChart('ch-gpu', [
+    { vals: h.map(p => p.n0_gpu || 0), color: '#38bdf8' },
+    { vals: h.map(p => p.n1_gpu || 0), color: '#a78bfa' },
+    { vals: h.map(p => p.n1_pwr || 0), color: '#f59e0b' },
+  ], 150);
+  drawChart('ch-tmp', [
+    { vals: h.map(p => p.n0_tmp || 0), color: '#38bdf8' },
+    { vals: h.map(p => p.n1_tmp || 0), color: '#f97316' },
+    { vals: h.map(p => (p.n1_rpm || 0) / 50.0), color: '#22c55e' },
+  ], 100);
+  drawChart('ch-rdma', [
+    { vals: h.map(p => p.rdma_gbps || 0), color: '#22c55e', fill: 'rgba(34,197,94,0.12)' },
+    { vals: h.map(p => (p.rdma_lost_d || 0) * 10), color: '#ef4444', type: 'bar' },
+  ]);
+}
+
+function renderSnapshot(snap) {
+  state.snapshot = snap;
+  if (!snap || snap.status === 'initializing') return;
+
+  // Header pills
+  const ov = snap.overall || 'ok';
+  const ovMap = { ok: ['ok', 'ALL GREEN · 정상'], warn: ['warn', 'WARNING · 주의'], crit: ['crit', 'CRITICAL · 점검 필요'] };
+  const [ovCls, ovTxt] = ovMap[ov] || ['muted', ov];
+  $('overall-pill').className = `pill ${ovCls}`;
+  $('overall-pill').innerHTML = `<span class="dot"></span>${ovTxt}`;
+
+  const llm = snap.llm || {};
+  const m = llm.metrics || {};
+  $('model-pill').textContent = llm.online ? `${llm.model}` : 'LLM OFFLINE';
+  $('model-pill').className = `pill ${llm.online ? 'info' : 'crit'}`;
+  $('last-ts').textContent = new Date(snap.ts * 1000).toTimeString().slice(0, 8);
+
+  renderAlerts(snap.alerts);
+
+  // Row 1 KPIs
+  $('kpi-dec').textContent = Number(llm.live_decode_tok_s || 0).toFixed(1);
+  $('kpi-dec-sub').textContent = `누적 평균: ${m.avg_decode_tok_s ?? '-'} tok/s · 생성 중: ${fmtInt(m.generation_tokens_running || 0)} tok`;
+  $('kpi-streams').textContent = `실행 ${m.requests_running ?? 0}/${llm.max_batch_size || 4}`;
+  $('kpi-streams').className = `pill ${(m.requests_running || 0) > 0 ? 'ok' : 'muted'}`;
+
+  $('kpi-pre').textContent = Number(llm.live_prefill_tok_s || 0).toFixed(1);
+  $('kpi-pre-sub').textContent = `누적 평균: ${m.avg_prefill_tok_s ?? '-'} tok/s · 컨텍스트: ${llm.context_length ? Math.round(llm.context_length/1024)+'K' : '-'}`;
+  $('kpi-wait').textContent = `대기 ${m.requests_waiting ?? 0}`;
+  $('kpi-wait').className = `pill ${(m.requests_waiting || 0) > 0 ? 'warn' : 'muted'}`;
+
+  const mtpPct = m.mtp_accept_pct ?? 0;
+  $('kpi-mtp').textContent = Number(mtpPct).toFixed(1);
+  const recentMtp = llm.recent_mtp_pct != null ? ` · 최근 ${llm.recent_mtp_pct}%` : '';
+  $('kpi-mtp-sub').textContent = `TTFT P50: ${m.ttft_p50_s ?? '-'}s · P95: ${m.ttft_p95_s ?? '-'}s${recentMtp}`;
+  $('kpi-req').textContent = `완료 ${fmtInt(m.requests_completed || 0)}건`;
+
+  // KV pools
+  const pools = m.kv_pools || [];
+  const ctxLen = llm.context_length || 524270;
+  $('kv-bars').innerHTML = pools.length ? pools.map(p => {
+    const toks = Math.round(p.ratio * ctxLen);
+    return `<div class="bar-row" style="margin:3px 0">
+      <div class="bar-lbl" style="font-size:11px"><span>Slot ${esc(p.pool)}</span><span>${p.pct.toFixed(1)}% (${fmtInt(toks)}t)</span></div>
+      <div class="bar-track" style="height:5px"><div class="bar-fill" style="width:${Math.min(100, p.pct)}%;background:${barColor(p.pct, 70, 90)}"></div></div>
+    </div>`;
+  }).join('') : '<div class="sub">활성 슬롯 데이터 없음</div>';
+
+  // Prompt cache
+  const pc = llm.prompt_cache || {};
+  $('kpi-pc-used').textContent = pc.total_mib ? `${pc.used_mib} / ${pc.total_mib}` : '-';
+  $('kpi-pc-hit').textContent = pc.total_mib ? `hit ${pc.hit_pct}%` : 'hit -';
+  $('kpi-pc-hit').className = `pill ${(pc.failed || 0) > 0 ? 'warn' : 'ok'}`;
+  const sf = llm.sfdisk_last || {};
+  const sfTxt = sf.ms != null ? ` · sf-disk ${sf.ms}ms` : '';
+  $('kpi-pc-sub').textContent = `생성 ${fmtInt(m.generation_tokens_total || 0)} · 입력 ${fmtInt(m.prompt_tokens_total || 0)}${sfTxt}`;
+
+  // Row 3: IPs & Endpoints
+  const n0 = snap.node0, n1 = snap.node1;
+  const n0Lan = n0?.ips?.lan || '-';
+  const n1Lan = n1?.ips?.lan || '-';
+  const relay = snap.relay || {};
+  const ipRows = [
+    ['node0 LAN (API / rank 0)', `${n0Lan}  (HTTP :8080 · HTTPS :8443)`, llm.proxy_active && llm.proxy_lan_ok ? '<span class="pill ok">프록시 정상</span>' : '<span class="pill warn">확인 필요</span>'],
+    ['node1 LAN (Monitor / rank 1)', `${n1Lan}  (Dashboard :${location.port || 8899})`, '<span class="pill ok">접속 중</span>'],
+    ['10GbE 제어망 (직결)', `node0 ${n0?.ips?.direct_10g || '-'} ↔ node1 ${n1?.ips?.direct_10g || '-'}`, (n0?.ips?.direct_10g && n1?.ips?.direct_10g) ? '<span class="pill ok">직결 OK</span>' : '<span class="pill warn">미감지</span>'],
+    ['USB4-RDMA (tbv0)', `node0 ${n0?.ips?.rdma_tbv || '-'} ↔ node1 ${n1?.ips?.rdma_tbv || '-'}`, (n1?.rdma?.length > 0) ? '<span class="pill ok">RDMA 활성</span>' : '<span class="pill muted">TCP 모드</span>'],
+  ];
+  if (relay.url) {
+    const rCls = relay.ok === true ? 'ok' : (relay.ok === false ? 'warn' : 'muted');
+    const rTxt = relay.ok === true ? `TLS OK (${relay.ms}ms)` : esc(relay.status || '대기');
+    ipRows.push(['외부 공인 HTTPS 릴레이', esc(relay.url.replace('/health', '')), `<span class="pill ${rCls}">${rTxt}</span>`]);
+  }
+  $('ip-tbody').innerHTML = ipRows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td></tr>`).join('');
+  $('proxy-pill').textContent = llm.proxy_active ? 'Proxy 활성' : 'Proxy 중지';
+  $('proxy-pill').className = `pill ${llm.proxy_active ? 'ok' : 'warn'}`;
+
+  // Flags
+  const fItems = [];
+  for (const [nm, nd] of [['node0', n0], ['node1', n1]]) {
+    if (!nd) continue;
+    const s = nd.sys;
+    fItems.push(`<span class="pill ${s.amd_iommu_off ? 'ok' : 'muted'}">${nm} ${s.amd_iommu_off ? 'amd_iommu=off' : 'iommu=on'}</span>`);
+    fItems.push(`<span class="pill ${s.kho_off ? 'ok' : 'warn'}">${nm} ${s.kho_off ? 'kho=off' : 'kho=on!'}</span>`);
+    fItems.push(`<span class="pill ${s.h2h_applied ? 'ok' : 'warn'}">${nm} ${s.h2h_applied ? 'H2H OK' : 'H2H 미적용'}</span>`);
+  }
+  $('sys-flags').innerHTML = fItems.join('');
+
+  // USB4 40G+40G & RDMA
+  const renderPorts = (arr) => (arr && arr.length) ? arr.map(u => `
+    <div class="port-chip ${u.ok40 ? 'ok' : 'bad'}">
+      <span>${esc(u.port)}</span>
+      <span class="${u.ok40 ? 'c-green' : 'c-red'}">${Math.round(u.rx_gbps)}G / ${Math.round(u.tx_gbps)}G</span>
+    </div>`).join('') : '<div class="port-chip bad">링크 없음</div>';
+  $('usb4-n1').innerHTML = renderPorts(n1?.usb4);
+  $('usb4-n0').innerHTML = renderPorts(n0?.usb4);
+
+  const ok40All = (n1?.usb4_ok40 >= 2) && (n0?.usb4_ok40 >= 2);
+  $('usb4-pill').textContent = ok40All ? '40G + 40G 정상 (80 Gbps)' : `링크 저하 (n1:${n1?.usb4_ok40||0}/2, n0:${n0?.usb4_ok40||0}/2)`;
+  $('usb4-pill').className = `pill ${ok40All ? 'ok' : 'crit'}`;
+  $('usb4-mid').textContent = ok40All ? '40G + 40G' : '⚠️ 체크 필요';
+  $('usb4-mid').style.color = ok40All ? 'var(--green)' : 'var(--red)';
+
+  const coll = llm.collectives || {};
+  $('coll-line').textContent = `staged ${fmtInt(coll.staged || 0)} · host=${coll.host || 0}`;
+  $('coll-line').style.color = (coll.host || 0) > 0 ? 'var(--red)' : 'var(--muted)';
+
+  const rdmaRows = [];
+  for (const [nm, nd] of [['node1', n1], ['node0', n0]]) {
+    for (const r of (nd?.rdma || [])) {
+      const act = (r.state || '').includes('ACTIVE');
+      const lCls = r.lost_delta > 0 ? 'c-red' : (r.rx_lost_frames > 0 ? 'c-amber' : 'c-green');
+      rdmaRows.push(`<tr>
+        <td>${nm}/${esc(r.dev)}</td>
+        <td><span class="${act ? 'c-green' : 'c-red'}">${act ? 'ACTIVE' : esc(r.state)}</span></td>
+        <td class="num">${Number(r.rx_gbps || 0).toFixed(2)}</td>
+        <td class="num">${Number(r.tx_gbps || 0).toFixed(2)}</td>
+        <td class="num ${lCls}">${r.rx_lost_frames}${r.lost_delta > 0 ? ` (+${r.lost_delta})` : ''}</td>
+      </tr>`);
+    }
+  }
+  $('rdma-tbody').innerHTML = rdmaRows.length ? rdmaRows.join('') : '<tr><td colspan="5" style="color:var(--muted)">RDMA 레일 없음 (TCP 모드)</td></tr>';
+
+  // Row 4: Node Cards
+  renderNodeCard('card-node0', 'node0 (rank 0 · API)', n0, snap.node0_err);
+  renderNodeCard('card-node1', 'node1 (rank 1 · Monitor)', n1, '');
+
+  // Row 5: Recent Completed Requests
+  const done = llm.recent_done || [];
+  $('done-cnt').textContent = `최근 ${done.length}건`;
+  $('done-tbody').innerHTML = done.length ? done.map(d => `<tr>
+    <td>${esc(d.id)}</td>
+    <td class="num">${fmtInt(d.prompt)}</td>
+    <td class="num">${fmtInt(d.cached)}</td>
+    <td class="num c-green">${fmtInt(d.tokens)}</td>
+    <td class="num c-purple">${d.acc_pct}%</td>
+    <td>${d.thinking ? 'ON' : 'OFF'}</td>
+    <td>${esc(d.finish)}</td>
+  </tr>`).join('') : '<tr><td colspan="7" style="color:var(--muted)">완료된 요청 로그 없음</td></tr>';
+
+  // Log counts
+  const lc = snap.log_counts || {};
+  $('log-counts').textContent = `r0경고 ${lc.rank0_issues||0} · r1경고 ${lc.rank1_issues||0} · k1 ${lc.kernel1||0} · k0 ${lc.kernel0||0}`;
+
+  renderCharts();
+
+  // Refresh log viewer every 6s
+  const nowMs = Date.now();
+  if (nowMs - state.lastLogFetch > 6000) {
+    fetchLogs();
+  }
+}
+
+async function fetchLogs() {
+  state.lastLogFetch = Date.now();
+  try {
+    const r = await fetch(`/api/logs?source=${encodeURIComponent(state.logSrc)}`);
+    const j = await r.json();
+    state.logLines = j.lines || [];
+    renderLogs();
+  } catch (e) {}
+}
+
+function renderLogs() {
+  const flt = ($('log-filter').value || '').trim().toLowerCase();
+  const box = $('log-box');
+  const lines = state.logLines.filter(x => !flt || x.line.toLowerCase().includes(flt) || x.source.toLowerCase().includes(flt));
+  if (!lines.length) {
+    box.innerHTML = '<div style="color:var(--green)">✅ 표시할 경고/에러 로그가 없습니다.</div>';
+    return;
+  }
+  box.innerHTML = lines.map(x => {
+    const low = x.line.toLowerCase();
+    const cls = (x.source === 'CRIT' || /\b(error|err:|fatal|panic|oom|killed|lost)\b/.test(low)) ? 'crit'
+              : (x.source === 'WARN' || /\b(warn|warning|hogged|rejected|refused)\b/.test(low)) ? 'warn'
+              : (x.source === 'INFO' ? 'info' : '');
+    return `<div class="log-line ${cls}"><span class="log-src">[${esc(x.source)}]</span>${esc(x.line)}</div>`;
+  }).join('');
+}
+
+// Event bindings
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    state.logSrc = btn.dataset.src;
+    fetchLogs();
+  });
+});
+$('log-filter').addEventListener('input', renderLogs);
+$('btn-pause').addEventListener('click', () => {
+  state.paused = !state.paused;
+  $('btn-pause').textContent = state.paused ? '재개' : '일시정지';
+  $('btn-pause').classList.toggle('active', state.paused);
+});
+$('btn-refresh').addEventListener('click', async () => {
+  const r = await fetch('/api/snapshot');
+  const d = await r.json();
+  state.history = d.history || [];
+  renderSnapshot(d.snapshot);
+  fetchLogs();
+});
+
+// Live SSE connection with auto-reconnect
+function connectSSE() {
+  const es = new EventSource('/api/stream');
+  es.addEventListener('init', (ev) => {
+    $('sse-pill').className = 'pill ok';
+    $('sse-pill').innerHTML = '<span class="dot pulse"></span>LIVE (SSE)';
+    if (state.paused) return;
+    const d = JSON.parse(ev.data);
+    state.history = d.history || [];
+    renderSnapshot(d.snapshot);
+    fetchLogs();
+  });
+  es.addEventListener('tick', (ev) => {
+    if (state.paused) return;
+    const d = JSON.parse(ev.data);
+    if (d.history && d.history.length) {
+      state.history.push(...d.history);
+      if (state.history.length > 180) state.history = state.history.slice(-180);
+    }
+    renderSnapshot(d.snapshot);
+  });
+  es.onerror = () => {
+    $('sse-pill').className = 'pill warn';
+    $('sse-pill').innerHTML = '<span class="dot"></span>재연결 중...';
+  };
+}
+connectSSE();
+window.addEventListener('resize', renderCharts);
+</script>
+</body>
+</html>

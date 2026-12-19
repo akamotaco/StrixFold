@@ -11,6 +11,7 @@
 #   ~/llm.sh info                                                   (접속 URL, API Key, CA 인증서, pi models.json 안내)
 #   ~/llm.sh ip [wired|lan|<IP>|status]                             (node0 IP / 유선 Standalone 전환)
 #   ~/llm.sh thermal [off|boost-140w|summer-120w|summer-140w|status](GTR9 Pro 전용 전력/팬 동적 제어)
+#   ~/llm.sh dashboard [start|stop|restart|status|logs]             (실시간 웹 모니터링 대시보드 :8899)
 #   ~/llm.sh poweroff | reboot [-y]                                 (양쪽 노드 동시 안전 종료 / 재부팅)
 set -euo pipefail
 
@@ -21,6 +22,7 @@ SCRIPT_REAL_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SET_NODE0_IP_SCRIPT="${SCRIPT_REAL_DIR}/set_node0_ip.sh"
 CLUSTER_POWER_SCRIPT="${SCRIPT_REAL_DIR}/cluster_power.sh"
 THERMAL_CTL_SCRIPT="${SCRIPT_REAL_DIR}/../thermal/thermal_ctl.sh"
+DASHBOARD_CTL_SCRIPT="${SCRIPT_REAL_DIR}/../monitor/dashboard_ctl.sh"
 HTTP_PORT="8080"
 HTTPS_PORT="8443"
 
@@ -875,9 +877,10 @@ interactive_menu() {
     echo "  9) node0 IP / Standalone 전환 (유선 10.42.0.1 ↔ LAN) (ip)"
     echo " 10) 전력/팬 동적 제어 (GTR9 Pro 전용: off/140W/여름)   (thermal)"
     echo " 11) 양쪽 노드 동시 종료 / 재부팅 (장비 전원)            (poweroff/reboot)"
+    echo " 12) 실시간 모니터링 웹 대시보드 (:8899)                 (dashboard)"
     echo "  0) 나가기"
     echo "============================================================"
-    read -r -p "번호를 선택하세요 [0-11]: " choice || exit 0
+    read -r -p "번호를 선택하세요 [0-12]: " choice || exit 0
     case "${choice:-}" in
       1) menu_start_profile 524k ;;
       2) menu_start_profile 1m ;;
@@ -890,8 +893,11 @@ interactive_menu() {
       9) "$SET_NODE0_IP_SCRIPT" || true; refresh_node0_urls ;;
       10) "$THERMAL_CTL_SCRIPT" || true ;;
       11) "$CLUSTER_POWER_SCRIPT" || true ;;
+      12) "$DASHBOARD_CTL_SCRIPT" status || true
+          read -r -p "  동작 선택 [start/stop/restart/Enter=돌아가기]: " dact || true
+          [ -n "${dact:-}" ] && "$DASHBOARD_CTL_SCRIPT" "$dact" || true ;;
       0) exit 0 ;;
-      *) warn "0~11 중에서 선택해 주세요." ;;
+      *) warn "0~12 중에서 선택해 주세요." ;;
     esac
   done
 }
@@ -905,10 +911,11 @@ case "${1:-menu}" in
   info)    cmd_info ;;
   ip)      shift; exec "$SET_NODE0_IP_SCRIPT" "$@" ;;
   thermal) shift; exec "$THERMAL_CTL_SCRIPT" "$@" ;;
+  dashboard|dash|mon|monitor) shift; exec "$DASHBOARD_CTL_SCRIPT" "$@" ;;
   poweroff|off|shutdown) shift; exec "$CLUSTER_POWER_SCRIPT" off "$@" ;;
   reboot)  shift; exec "$CLUSTER_POWER_SCRIPT" reboot "$@" ;;
   *)
-    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] | stop | status | test | info | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | poweroff | reboot]"
+    echo "사용법: $0 [start [524k|1m|wide|16k] [--unbound|--stock] [--thermal=off|boost-140w|summer-120w|summer-140w] | stop | status | test | info | ip | thermal [off|boost-140w|summer-120w|summer-140w|status] | dashboard [start|stop|restart|status] | poweroff | reboot]"
     exit 2
     ;;
 esac
