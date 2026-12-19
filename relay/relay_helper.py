@@ -15,8 +15,11 @@ from __future__ import annotations
 import argparse
 import ctypes
 import getpass
+import ipaddress
 import json
 import os
+import re
+import secrets
 import signal
 import socket
 import ssl
@@ -546,10 +549,197 @@ def cmd_test(env_path: Path) -> int:
     return 0 if ok_all else 1
 
 
+def _extract_cert_domain(cert_path: Path) -> str:
+    """Extract first non-IP, non-localhost DNS name from a PEM cert (for shareable URL)."""
+    if not cert_path.is_file():
+        return ""
+    info = _inspect_cert(cert_path)
+    # Prefer SAN DNS entries first
+    for m in re.finditer(r"DNS:([^,\s]+)", info):
+        cand = m.group(1).strip()
+        if cand and cand.lower() not in ("localhost", "mimnas") and "." in cand:
+            return cand
+    # Fallback to CN=...
+    m_cn = re.search(r"CN\s*=\s*([^,\n/]+)", info)
+    if m_cn:
+        cand = m_cn.group(1).strip()
+        try:
+            ipaddress.ip_address(cand)
+        except ValueError:
+            if "." in cand and cand.lower() != "localhost":
+                return cand
+    return ""
+
+
+def _resolve_share_host(env: dict[str, str]) -> tuple[str, bool]:
+    """Return (host_for_url, is_public_domain)."""
+    pub = env.get("PUBLIC_DOMAIN", "").strip()
+    if pub:
+        return pub, True
+    cert_p = Path(env.get("TLS_CERT", "").strip())
+    cert_dom = _extract_cert_domain(cert_p) if str(cert_p) else ""
+    if cert_dom:
+        return cert_dom, True
+    return detect_lan_ip(), False
+
+
+def _detect_live_model(env: dict[str, str]) -> str:
+    scheme, port, _ = env_scheme_and_port(env)
+    key = primary_api_key(env)
+    if key:
+        c, b, _ = http_probe(
+            f"{scheme}://127.0.0.1:{port}/v1/models",
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=1.5,
+        )
+        if c == 200:
+            try:
+                ids = [m.get("id", "") for m in json.loads(b).get("data", []) if m.get("id")]
+                if ids:
+                    return ids[0]
+            except Exception:
+                pass
+    return "dsv41-fitq-unbound"
+
+
+def _build_pi_models_json(base_url: str, api_key: str, primary_model: str) -> str:
+    models_oai = [
+        {
+            "id": "dsv41-fitq-unbound",
+            "name": "DeepSeek-V4.1-Flash 1214 Unbound (524K, Vision)",
+            "reasoning": True,
+            "input": ["text", "image"],
+            "contextWindow": 524270,
+            "maxTokens": 65536,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "compat": {
+                "supportsStore": False,
+                "supportsDeveloperRole": True,
+                "supportsReasoningEffort": True,
+                "supportsUsageInStreaming": True,
+                "maxTokensField": "max_tokens",
+                "thinkingFormat": "openai",
+            },
+        },
+        {
+            "id": "dsv41-fitq",
+            "name": "DeepSeek-V4.1-Flash 1214 Stock (524K, Vision)",
+            "reasoning": True,
+            "input": ["text", "image"],
+            "contextWindow": 524270,
+            "maxTokens": 65536,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "compat": {
+                "supportsStore": False,
+                "supportsDeveloperRole": True,
+                "supportsReasoningEffort": True,
+                "supportsUsageInStreaming": True,
+                "maxTokensField": "max_tokens",
+                "thinkingFormat": "openai",
+            },
+        },
+    ]
+    if primary_model == "dsv41-fitq":
+        models_oai.reverse()
+    models_ant = [{k: v for k, v in m.items() if k != "compat"} for m in models_oai]
+    doc = {
+        "providers": {
+            "strixfold": {
+                "baseUrl": f"{base_url}/v1",
+                "api": "openai-completions",
+                "apiKey": api_key,
+                "models": models_oai,
+            },
+            "strixfold-anthropic": {
+                "baseUrl": base_url,
+                "api": "anthropic-messages",
+                "apiKey": api_key,
+                "models": models_ant,
+            },
+        }
+    }
+    return json.dumps(doc, indent=2, ensure_ascii=False)
+
+
+def build_share_bundle(env: dict[str, str], *, api_key: str | None = None, model_id: str | None = None) -> dict[str, str]:
+    """Generate copy-pasteable share templates (messenger card, pi models.json, curl/Python/Anthropic)."""
+    scheme, port, _ = env_scheme_and_port(env)
+    host, is_pub = _resolve_share_host(env)
+    port_part = "" if (scheme == "https" and port == 443) or (scheme == "http" and port == 80) else f":{port}"
+    base = f"{scheme}://{host}{port_part}"
+    key = api_key if api_key is not None else primary_api_key(env)
+    model = model_id or _detect_live_model(env)
+    ui_on = env.get("ENABLE_CHAT_UI", "1").strip() not in ("0", "false", "no")
+    k_flag = "" if is_pub else ("-k " if scheme == "https" else "")
+
+    card_lines = [
+        "============================================================",
+        "  [AI 서버 접속 안내 — 상대방 전달용]",
+        "============================================================",
+        f"  OpenAI 호환 Base URL : {base}/v1",
+        f"  Chat Completions URL : {base}/v1/chat/completions",
+        f"  Anthropic Base URL   : {base}",
+        f"  API Key              : {key or '(미설정)'}",
+        f"  Model ID             : {model}",
+        "  지원 기능            : 524K 컨텍스트 · 스트리밍 · 비전(이미지) · Reasoning",
+        "",
+        "  [OpenAI 호환 앱 입력값 (ChatBox / Cherry Studio / Open WebUI / Cursor 등)]",
+        "   - Provider  : OpenAI Compatible (Custom)",
+        f"   - Base URL  : {base}/v1",
+        f"   - API Key   : {key or '(미설정)'}",
+        f"   - Model     : {model}",
+    ]
+    if ui_on:
+        card_lines.extend([
+            "",
+            "  [스마트폰/브라우저 웹 채팅 (앱 설치 불필요)]",
+            f"   - 주소     : {base}/",
+            f"   - 비밀번호 : {env.get('CHAT_PASSWORD', '(없음)')}",
+        ])
+    card_lines.append("============================================================")
+    card = "\n".join(card_lines)
+
+    pi_json = _build_pi_models_json(base, key, model)
+
+    code_lines = [
+        "# 1) curl Chat API 테스트 (실시간 스트리밍)",
+        f'curl {k_flag}-N "{base}/v1/chat/completions" \\',
+        f'  -H "Authorization: Bearer {key}" \\',
+        '  -H "Content-Type: application/json" \\',
+        f'  -d \'{{"model":"{model}","messages":[{{"role":"user","content":"안녕하세요!"}}],"stream":true,"temperature":0.6}}\'',
+        "",
+        "# 2) Python OpenAI SDK (pip install openai)",
+        "from openai import OpenAI",
+        f'client = OpenAI(base_url="{base}/v1", api_key="{key}")',
+        "resp = client.chat.completions.create(",
+        f'    model="{model}",',
+        '    messages=[{"role": "user", "content": "안녕하세요!"}],',
+        "    stream=True,",
+        ")",
+        "for chunk in resp:",
+        "    print(chunk.choices[0].delta.content or '', end='', flush=True)",
+        "",
+        "# 3) Anthropic 호환 클라이언트 (Claude Code / Anthropic SDK)",
+        f'export ANTHROPIC_BASE_URL="{base}"',
+        f'export ANTHROPIC_API_KEY="{key}"',
+    ]
+    code_tmpl = "\n".join(code_lines)
+
+    return {
+        "base": base,
+        "key": key,
+        "model": model,
+        "card": card,
+        "pi_json": pi_json,
+        "code": code_tmpl,
+    }
+
+
 def cmd_cert(env_path: Path) -> int:
     env = read_env_dict(env_path)
     lan_ip = detect_lan_ip()
     host_name = socket.gethostname()
+    certs_dir = HERE / "certs"
 
     print("")
     print("============================================================")
@@ -557,7 +747,7 @@ def cmd_cert(env_path: Path) -> int:
     print("============================================================")
     print("  [1] Self-Signed 인증서 원클릭 생성 & .env 자동 적용 (테스트용)")
     print("  [2] 기존 IIS .pfx 인증서 -> PEM 자동 변환 & .env 적용")
-    print("  [3] 공인 Let's Encrypt (win-acme) PEM 경로 .env 적용")
+    print("  [3] 공인 Let's Encrypt (win-acme) 1줄 발급 가이드 & PEM 경로 적용")
     print("  [4] 현재 설정된 인증서 상세 정보 조회")
     print("  [0] 돌아가기")
     sel = _prompt("선택", "1")
@@ -568,8 +758,8 @@ def cmd_cert(env_path: Path) -> int:
     if sel == "1":
         default_san = f"{lan_ip},{host_name}" if lan_ip != "127.0.0.1" else "localhost"
         domains = _prompt("인증서에 넣을 IP/도메인 (쉼표 구분)", default_san)
-        cpath = HERE / "certs" / "selfsigned-cert.pem"
-        kpath = HERE / "certs" / "selfsigned-key.pem"
+        cpath = certs_dir / "selfsigned-cert.pem"
+        kpath = certs_dir / "selfsigned-key.pem"
         ok, msg = generate_self_signed(cpath, kpath, domains)
         if not ok:
             print(f"[ERROR] 생성 실패: {msg}")
@@ -592,8 +782,8 @@ def cmd_cert(env_path: Path) -> int:
             print(f"[ERROR] 파일이 없습니다: {pfx_path}")
             return 1
         pfx_pw = getpass.getpass(".pfx 비밀번호 (없으면 그냥 Enter): ")
-        cpath = HERE / "certs" / "iis-cert.pem"
-        kpath = HERE / "certs" / "iis-key.pem"
+        cpath = certs_dir / "iis-cert.pem"
+        kpath = certs_dir / "iis-key.pem"
         cpath.parent.mkdir(parents=True, exist_ok=True)
         pass_arg = f"pass:{pfx_pw}"
         r1 = subprocess.run(
@@ -608,30 +798,54 @@ def cmd_cert(env_path: Path) -> int:
             print(f"[ERROR] .pfx 변환 실패:\n{r1.stderr}\n{r2.stderr}")
             return 1
         update_env_values(env_path, {"TLS_CERT": str(cpath), "TLS_KEY": str(kpath)})
-        print(f"[ OK ] .pfx -> PEM 변환 및 .env 적용 완료!")
+        print("[ OK ] .pfx -> PEM 변환 및 .env 적용 완료!")
         print(_inspect_cert(cpath))
         return 0
 
     if sel == "3":
+        dom_default = env.get("PUBLIC_DOMAIN", "").strip() or "ai.example.com"
+        dom = _prompt("공인 도메인 입력 (예: ai.tuever.net)", dom_default)
+        certs_dir.mkdir(parents=True, exist_ok=True)
+        sub_part = dom.split(".")[0] if "." in dom else dom
         print("")
-        print("  [win-acme 공인 Let's Encrypt PEM 발급 요약]")
-        print("   1) https://www.win-acme.com/ 다운로드 -> 관리자 cmd에서 wacs.exe 실행")
-        print("   2) M (full options) -> 2 (Manual) -> 도메인(예: ai.내도메인.com)")
-        print("   3) 검증: DNS-01 (IIS 80 무접촉 추천) 또는 HTTP-01")
-        print("   4) 저장: 2 (PEM encoded files) -> 예: C:\\strixfold-relay\\certs")
-        print("   5) 설치: No (Python이 PEM 변경 감지 후 자동 핫-리로드)")
+        print("  ==========================================================")
+        print("  [win-acme 1줄 발급 명령 — 10단계 메뉴 없이 바로 실행!]")
+        print("  ==========================================================")
+        print("  1) https://www.win-acme.com/ 압축 해제 후 관리자 cmd에서 아래 1줄 실행:")
+        print(f'     wacs.exe --source manual --host {dom} --validation manual --store pemfiles --pemfilespath "{certs_dir}" --installation none')
         print("")
-        cert_in = _prompt("발급된 chain PEM 경로 (예: C:\\strixfold-relay\\certs\\ai.도메인-chain.pem)").strip('"')
-        key_in = _prompt("발급된 key PEM 경로   (예: C:\\strixfold-relay\\certs\\ai.도메인-key.pem)").strip('"')
-        if not cert_in or not key_in:
-            print("취소되었습니다.")
+        print("  2) 화면에 뜨는 TXT 레코드를 DNS 관리 페이지에 추가:")
+        print(f"     - 호스트(도메인 입력칸) : _acme-challenge.{sub_part}")
+        print("     - 설명 텍스트(값)       : 큰따옴표 없이 영문/숫자 토큰만 입력")
+        print("     - (참고) 'Unable to contact name servers' 경고는 무시해도 됩니다.")
+        print("     - 저장 후 1~3분 뒤 Enter -> PEM 파일 자동 생성 완료!")
+        print("  ==========================================================")
+        print("")
+
+        auto_chain = certs_dir / f"{dom}-chain.pem"
+        auto_key = certs_dir / f"{dom}-key.pem"
+        def_chain = str(auto_chain) if auto_chain.is_file() else ""
+        def_key = str(auto_key) if auto_key.is_file() else ""
+        if def_chain and def_key:
+            print(f"  [자동 감지됨] {auto_chain.name} / {auto_key.name}")
+
+        cert_in = _prompt("발급된 chain PEM 경로 (아직 미발급이면 그냥 Enter)", def_chain).strip('"')
+        if not cert_in:
+            if dom and dom != "ai.example.com":
+                update_env_values(env_path, {"PUBLIC_DOMAIN": dom})
+            print("발급 완료 후 다시 [5] -> [3]으로 들어오시면 자동 감지됩니다.")
             return 0
+        key_in = _prompt("발급된 key PEM 경로", def_key).strip('"')
         if not Path(cert_in).is_file() or not Path(key_in).is_file():
             print(f"[ERROR] 파일이 존재하지 않습니다:\n  cert={cert_in}\n  key ={key_in}")
             return 1
-        update_env_values(env_path, {"TLS_CERT": cert_in, "TLS_KEY": key_in, "TRUST_PROXY": "0"})
-        print("[ OK ] 공인 PEM 경로 .env 적용 완료!")
+        updates = {"TLS_CERT": cert_in, "TLS_KEY": key_in, "TRUST_PROXY": "0"}
+        if dom and dom != "ai.example.com":
+            updates["PUBLIC_DOMAIN"] = dom
+        update_env_values(env_path, updates)
+        print("[ OK ] 공인 PEM 경로 + PUBLIC_DOMAIN .env 적용 완료!")
         print(_inspect_cert(Path(cert_in)))
+        print("       (실행 중인 서버는 최대 60초 내 자동 리로드됩니다. 즉시 반영: [3] 중지 -> [2] 시작)")
         return 0
 
     if sel == "4":
@@ -752,42 +966,90 @@ def cmd_chat_ui(env_path: Path, target: str = "") -> int:
     return 0
 
 
-def cmd_info(env_path: Path) -> int:
+def cmd_info(env_path: Path, interactive: bool = False) -> int:
     if not env_path.is_file():
         print(f"[ERROR] .env 파일이 없습니다: {env_path}")
         return 1
     env = read_env_dict(env_path)
-    scheme, port, _ = env_scheme_and_port(env)
-    lan_ip = detect_lan_ip()
-    api_key = primary_api_key(env)
-    ui_on = env.get("ENABLE_CHAT_UI", "1").strip() not in ("0", "false", "no")
-    port_part = "" if (scheme == "https" and port == 443) or (scheme == "http" and port == 80) else f":{port}"
-    base_lan = f"{scheme}://{lan_ip}{port_part}"
+    bundle = build_share_bundle(env)
+    if not interactive:
+        print(bundle["card"])
+        print("")
+        print("  [pi agent (~/.pi/agent/models.json) 복붙용 템플릿]")
+        print(bundle["pi_json"])
+        print("")
+        print("  [Chat API 호출 코드 템플릿 (curl / Python / Anthropic)]")
+        print(bundle["code"])
+        return 0
 
-    print("============================================================")
-    print("  StrixFold Relay 접속 정보")
-    print("============================================================")
-    print(f"  OpenAI 호환 Base URL : {base_lan}/v1")
-    print(f"  Anthropic Base URL   : {base_lan}")
-    print(f"  외부 API Key         : {api_key or '(미설정)'}")
-    if ui_on:
-        print(f"  웹 채팅 UI           : {base_lan}/")
-        print(f"  웹 채팅 비밀번호     : {env.get('CHAT_PASSWORD', '(없음)')}")
-    else:
-        print("  웹 채팅 UI           : 비활성 (순수 API 전용 모드)")
-    print("")
-    print("  [pi agent / OpenAI 앱 설정 예시]")
-    print(json.dumps({
-        "baseUrl": f"{base_lan}/v1",
-        "apiKey": api_key,
-        "model": "dsv41-fitq-unbound",
-    }, indent=2, ensure_ascii=False))
-    print("")
-    print("  [빠른 curl 확인 명령 (Self-Signed일 때 -k 사용)]")
-    k_flag = "-k " if scheme == "https" else ""
-    print(f'  curl {k_flag}-H "Authorization: Bearer {api_key}" {base_lan}/v1/models')
-    print("============================================================")
-    return 0
+    while True:
+        env = read_env_dict(env_path)
+        keys = [k.strip() for k in env.get("API_KEYS", "").split(",") if k.strip()]
+        host, is_pub = _resolve_share_host(env)
+        print("")
+        print("============================================================")
+        print("  접속 정보 & 상대방 전달용 Chat API 템플릿 (info / share)")
+        print("============================================================")
+        print(f"  표시 호스트 : {host} ({'공인 도메인' if is_pub else 'LAN IP — [5]에서 도메인 지정 가능'})")
+        print(f"  등록 키 개수: {len(keys)}개")
+        print("------------------------------------------------------------")
+        print("  [1] 상대방 전달용 요약 카드 (카톡/메신저 복붙)")
+        print("  [2] pi agent (models.json) 전체 템플릿 출력")
+        print("  [3] Chat API 호출 코드 템플릿 (curl / Python / Anthropic)")
+        print("  [4] 전체 한 번에 보기 & share_info.txt 파일로 저장")
+        print("  [5] 표시할 공인 도메인 설정 (예: ai.tuever.net)")
+        print("  [6] 상대방 전용 새 API Key 추가 발급 (개별 회수 가능)")
+        print("  [0] 돌아가기")
+        sel = _prompt("선택", "1")
+        if sel == "0":
+            return 0
+        if sel in ("1", "2", "3", "4"):
+            chosen_key = keys[0] if keys else ""
+            if len(keys) > 1:
+                print("  사용할 API Key 선택:")
+                for idx, k in enumerate(keys, 1):
+                    print(f"    [{idx}] {k}")
+                k_idx = _prompt("키 번호", "1")
+                if k_idx.isdigit() and 1 <= int(k_idx) <= len(keys):
+                    chosen_key = keys[int(k_idx) - 1]
+            b = build_share_bundle(env, api_key=chosen_key)
+            if sel == "1":
+                print("\n" + b["card"])
+            elif sel == "2":
+                print("\n# ~/.pi/agent/models.json\n" + b["pi_json"])
+            elif sel == "3":
+                print("\n" + b["code"])
+            elif sel == "4":
+                full_txt = (
+                    b["card"]
+                    + "\n\n=== [pi agent ~/.pi/agent/models.json] ===\n"
+                    + b["pi_json"]
+                    + "\n\n=== [Chat API 호출 코드 템플릿] ===\n"
+                    + b["code"]
+                    + "\n"
+                )
+                print("\n" + full_txt)
+                out_f = HERE / "share_info.txt"
+                out_f.write_text(full_txt, encoding="utf-8")
+                try:
+                    os.chmod(out_f, 0o600)
+                except OSError:
+                    pass
+                print(f"[ OK ] 저장 완료: {out_f}  (메모장으로 열어 그대로 복사·전달 가능, gitignore 처리됨)")
+        elif sel == "5":
+            dom = _prompt("공인 도메인 (예: ai.tuever.net, 비우면 자동 감지)", env.get("PUBLIC_DOMAIN", ""))
+            update_env_values(env_path, {"PUBLIC_DOMAIN": dom})
+            print(f"[ OK ] PUBLIC_DOMAIN={dom or '(자동 감지)'} 적용 완료!")
+        elif sel == "6":
+            new_key = f"sk-strix-{secrets.token_hex(24)}"
+            all_keys = [*keys, new_key]
+            update_env_values(env_path, {"API_KEYS": ",".join(all_keys)})
+            print(f"[ OK ] 새 상대방용 API Key 추가 발급 완료: {new_key}")
+            print("       (새 키를 적용하려면 서버를 재시작하세요: [3] 중지 -> [2] 시작)")
+            b = build_share_bundle(read_env_dict(env_path), api_key=new_key)
+            print("\n" + b["card"])
+        else:
+            print("잘못된 선택입니다.")
 
 
 def cmd_logs(lines: int = 40) -> int:
@@ -823,7 +1085,7 @@ def run_menu(env_path: Path) -> int:
         print("------------------------------------------------------------")
         print("  [1] 초기 설정 마법사 (--init)       [6] Windows 방화벽 포트 허용")
         print("  [2] 서버 시작 (백그라운드)          [7] Windows 자동 시작 서비스 등록")
-        print("  [3] 서버 중지                       [8] 접속 정보 & API Key 보기 (info)")
+        print("  [3] 서버 중지                       [8] 접속 정보 & 전달용 템플릿 (share)")
         print("  [4] 상태 & 원클릭 자가 진단 (test)  [9] 웹 채팅 UI 켜기/끄기 + 로그")
         print("  [5] 인증서 도우미 (Self/PFX/공인)   [0] 종료")
         print("============================================================")
@@ -845,7 +1107,7 @@ def run_menu(env_path: Path) -> int:
         elif sel == "7":
             cmd_service(env_path)
         elif sel == "8":
-            cmd_info(env_path)
+            cmd_info(env_path, interactive=True)
         elif sel == "9":
             sub = _prompt("  a) 웹 채팅 UI 켜기/끄기  |  b) 최근 로그 보기", "b").lower()
             if sub == "a":
@@ -891,8 +1153,8 @@ def main() -> None:
         rc = cmd_service(env_path)
     elif cmd == "chat-ui":
         rc = cmd_chat_ui(env_path, args.extra)
-    elif cmd == "info":
-        rc = cmd_info(env_path)
+    elif cmd in ("info", "share"):
+        rc = cmd_info(env_path, interactive=False)
     elif cmd == "logs":
         rc = cmd_logs(int(args.extra) if args.extra.isdigit() else 40)
     else:
