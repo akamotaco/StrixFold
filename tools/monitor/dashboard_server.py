@@ -38,6 +38,10 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from usage_store import DEFAULT_DB_PATH, UsageStore  # noqa: E402
+
 HTML_PATH = HERE / "dashboard.html"
 STATE_DIR = Path.home() / ".config" / "strixfold"
 NODE0_IP_FILE = STATE_DIR / "node0_ip"
@@ -612,6 +616,8 @@ def parse_prometheus_metrics(text: str) -> dict[str, Any]:
         "requests_completed": req_cnt,
         "prompt_tokens_total": int(prompt_tot),
         "generation_tokens_total": int(gen_tot),
+        "decode_seconds_sum": round(dec_s, 4),
+        "prefill_seconds_sum": round(pre_s, 4),
         "avg_decode_tok_s": round(gen_tot / dec_s, 1) if dec_s > 0 else 0.0,
         "avg_prefill_tok_s": round(prompt_tot / pre_s, 1) if pre_s > 0 else 0.0,
         "mtp_drafted_total": int(drafted),
@@ -746,11 +752,12 @@ def parse_rank_logs(rank0_lines: list[str], rank1_lines: list[str]) -> dict[str,
 # ---------------------------------------------------------------------------
 
 class ClusterCollector:
-    def __init__(self, node0_ssh: str, interval_s: float, relay_url: str) -> None:
+    def __init__(self, node0_ssh: str, interval_s: float, relay_url: str, db_path: str | Path = DEFAULT_DB_PATH) -> None:
         self.node0_ssh = node0_ssh
         self.interval_s = max(1.0, interval_s)
         self.relay_url = relay_url.strip()
         self.ssh_ctrl = f"/tmp/sf-mon-ssh-{os.getuid()}-%r@%h:%p"
+        self.usage = UsageStore(db_path)
 
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -759,6 +766,7 @@ class ClusterCollector:
         self._cond = threading.Condition(self._lock)
 
         self._tick = 0
+        self._last_tick_ts = 0.0
         self._prev_cpu: dict[str, list[int]] = {}
         self._prev_rdma: dict[str, tuple[float, dict[str, tuple[int, int, int]]]] = {}
         self._prev_counters: tuple[float, int, int, int, int] | None = None
@@ -782,6 +790,7 @@ class ClusterCollector:
         self._wake.set()
         if self._thread:
             self._thread.join(timeout=3)
+        self.usage.close()
 
     def set_interval(self, seconds: float) -> float:
         clamped = round(max(0.5, min(60.0, float(seconds))), 1)
@@ -1109,6 +1118,36 @@ class ClusterCollector:
         # History point (compact)
         n0_th = (node0_data["sys"]["thermal"] if node0_data else {})
         n1_th = node1_data["sys"]["thermal"]
+        dt_tick = (now - self._last_tick_ts) if self._last_tick_ts > 0 else self.interval_s
+        self._last_tick_ts = now
+        total_pwr = float(n0_th.get("power_w", 0.0) or 0.0) + float(n1_th.get("power_w", 0.0) or 0.0)
+        run_id = ((node0_data or {}).get("run_dir") or node1_data.get("run_dir") or "").strip()
+        if llm_summary["online"] and llm_metrics:
+            self.usage.record_tick(
+                ts=now,
+                dt_s=dt_tick,
+                run_id=run_id,
+                requests=llm_metrics.get("requests_completed", 0),
+                prompt_tokens=llm_metrics.get("prompt_tokens_total", 0),
+                gen_tokens=llm_metrics.get("generation_tokens_total", 0),
+                mtp_accepted=llm_metrics.get("mtp_accepted_total", 0),
+                mtp_drafted=llm_metrics.get("mtp_drafted_total", 0),
+                decode_seconds=llm_metrics.get("decode_seconds_sum", 0.0),
+                prefill_seconds=llm_metrics.get("prefill_seconds_sum", 0.0),
+                live_decode_tps=llm_summary["live_decode_tok_s"],
+                live_prefill_tps=llm_summary["live_prefill_tok_s"],
+                total_power_w=total_pwr,
+            )
+        else:
+            # Still record idle power energy into the current hour bucket
+            self.usage.record_tick(
+                ts=now, dt_s=dt_tick, run_id="",
+                requests=0, prompt_tokens=0, gen_tokens=0,
+                mtp_accepted=0, mtp_drafted=0, decode_seconds=0.0, prefill_seconds=0.0,
+                live_decode_tps=0.0, live_prefill_tps=0.0, total_power_w=total_pwr,
+            )
+        usage_summary = self.usage.query_usage("daily", limit=1)["summary"]
+
         hist_pt = {
             "t": round(now, 1),
             "dec": llm_summary["live_decode_tok_s"],
@@ -1138,6 +1177,7 @@ class ClusterCollector:
             "node0_err": n0_err,
             "node1": node1_data,
             "llm": llm_summary,
+            "usage_summary": usage_summary,
             "relay": self._relay_status,
             "log_counts": {
                 "rank0_issues": sum(1 for x in logs_info["log_issues"] if x["source"] == "rank0"),
@@ -1272,6 +1312,37 @@ def make_handler(collector: ClusterCollector):
                     self._send_bytes(200, "application/json; charset=utf-8", body)
                     return
 
+                if path == "/api/usage":
+                    qs = parse_qs(parts.query)
+                    gran = (qs.get("granularity") or ["daily"])[0]
+                    lim_s = (qs.get("limit") or [""])[0]
+                    lim = int(lim_s) if lim_s.isdigit() else None
+                    data = collector.usage.query_usage(gran, limit=lim)
+                    body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                    self._send_bytes(200, "application/json; charset=utf-8", body)
+                    return
+
+                if path == "/api/usage.csv":
+                    qs = parse_qs(parts.query)
+                    gran = (qs.get("granularity") or ["daily"])[0]
+                    data = collector.usage.query_usage(gran, limit=366)
+                    lines = ["period,requests,prompt_tokens,gen_tokens,total_tokens,avg_decode_tps,avg_prefill_tps,peak_decode_tps,mtp_accept_pct,energy_kwh"]
+                    for b in data["buckets"]:
+                        lines.append(
+                            f"{b['period']},{b['requests']},{b['prompt_tokens']},{b['gen_tokens']},{b['total_tokens']},"
+                            f"{b['avg_decode_tps']},{b['avg_prefill_tps']},{b['peak_decode_tps']},{b['mtp_accept_pct']},{b['energy_kwh']}"
+                        )
+                    raw_csv = ("\ufeff" + "\n".join(lines) + "\n").encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Disposition", f'attachment; filename="strixfold-usage-{data["granularity"]}.csv"')
+                    self.send_header("Content-Length", str(len(raw_csv)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(raw_csv)
+                    return
+
                 if path == "/api/stream":
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1311,9 +1382,10 @@ def main() -> None:
     parser.add_argument("--node0", default=os.environ.get("STRIXFOLD_NODE0_SSH", "node0-lan"))
     parser.add_argument("--interval", type=float, default=float(os.environ.get("STRIXFOLD_DASH_INTERVAL", "2.0")))
     parser.add_argument("--relay-url", default=os.environ.get("STRIXFOLD_RELAY_URL", "https://ai.tuever.net:8443/health"))
+    parser.add_argument("--db", default=os.environ.get("STRIXFOLD_DASH_DB", str(DEFAULT_DB_PATH)))
     args = parser.parse_args()
 
-    collector = ClusterCollector(args.node0, args.interval, args.relay_url)
+    collector = ClusterCollector(args.node0, args.interval, args.relay_url, db_path=args.db)
     # Run initial synchronous probe so first page load has real data immediately
     collector.collect_once()
     collector.start()
