@@ -147,6 +147,24 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, cb) == 92, "cb");
 TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, flags) == 96, "flags");
 TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, pad0) == 100, "pad0");
 
+/* Phase 9D: Native HIP pruned-topk tile gather (aux_index.hip, tf_ds_aux_gather_tiles), replacing Triton _gather_tiles
+ * (BN = 64 int64s = 512 B = 1 wave32 per tile, 8 tiles/WG, b128 loads/stores, 0-bit exact). Grid (ceil(kk/8), rows, 1),
+ * block 256. */
+typedef struct {
+    uint64_t keys, tpos, out;
+    int64_t ks;
+    int32_t rows, n, kk, pad0;
+} tf_ds_aux_gather_tiles_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_gather_tiles_args) == 48, "tf_ds_aux_gather_tiles_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, keys) == 0, "keys");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, tpos) == 8, "tpos");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, out) == 16, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, ks) == 24, "ks");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, rows) == 32, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, n) == 36, "n");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, kk) == 40, "kk");
+TF_DS_ASSERT(offsetof(tf_ds_aux_gather_tiles_args, pad0) == 44, "pad0");
+
 /* Phase 8B: Fused FITQ attention split-merge + inverse RoPE + rot_in=1024 A8 quant (fitq_linear.hip).
  * Eliminates _sparse_attn_merge + aux_rope_heads(inv) + rot_q_1024 and two rd.o VRAM round-trips per layer.
  * Grid (rows, groups, 1), block 512. */
@@ -239,6 +257,25 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, slots) == 48, "slots");
 TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, kc) == 52, "kc");
 TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, rows) == 56, "rows");
 TF_DS_ASSERT(offsetof(tf_ds_aux_route_args, pad0) == 60, "pad0");
+
+/* Phase 9D: Native HIP MoE decode router partial matmul (aux_gate.hip, tf_ds_aux_rowmm_parts_e32 / _e32_w4), replacing
+ * Triton _rowmm_parts bit-for-bit (0 ULP via exact in-lane FMA + RDNA3 DPP row_shr:8,4,2,1 + permlanex16).
+ * x bf16 [rows, k] (row stride xs); w fp16 [n, k]; s fp32 [rows, kc, n] where kc = k / 256.
+ * Grid (kc, ceil(n / 32), 1), block 64 (epw=16, N>128) or block 128 (epw=8, N<=128). */
+typedef struct {
+    uint64_t x, w, s;
+    int32_t xs, rows, k, n, kc, pad0;
+} tf_ds_aux_rowmm_parts_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_rowmm_parts_args) == 48, "tf_ds_aux_rowmm_parts_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm_parts_args, x) == 0, "x");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm_parts_args, w) == 8, "w");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm_parts_args, s) == 16, "s");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm_parts_args, xs) == 24, "xs");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm_parts_args, rows) == 28, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm_parts_args, k) == 32, "k");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm_parts_args, n) == 36, "n");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm_parts_args, kc) == 40, "kc");
+TF_DS_ASSERT(offsetof(tf_ds_aux_rowmm_parts_args, pad0) == 44, "pad0");
 
 /* w-link: tcp_proxy's mapped coherent slab header (coll.hip; tcp_proxy.zig Shared/Slot). One slot per gather in flight:
  * ready/done/consumed are generations (the gather's sequence number), bytes and site describe the gather for the host

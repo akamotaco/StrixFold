@@ -574,3 +574,46 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_index_dec_h32_d128(t
         }
     }
 }
+
+/* Phase 9D: Native HIP pruned-topk tile gather for gfx1151 (BN = 64 int64s = 512 B = 1 wave32 per tile, 8 tiles/WG).
+ * Replaces Triton _gather_tiles bit-for-bit (0-bit exact): each wave loads its wave-uniform tile position TPOS[r, j],
+ * copies 64 int64 keys via one coalesced b128 load/store per lane (nontemporal store for rows > 32 to eliminate MALL
+ * write-allocate traffic; cached store for small decode windows rows <= 32 so aux_topk_i64 hits MALL).
+ * Grid (ceil(kk / 8), rows, 1), block 256 (9 VGPR, 0 LDS, 0 scratch, 0 flat). */
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_gather_tiles(tf_ds_aux_gather_tiles_args a) {
+    const int tid = threadIdx.x;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int lane = tid & 31;
+    const int r = blockIdx.y;
+    const int j = blockIdx.x * 8 + wave;
+    if (r >= a.rows || j >= a.kk) return;
+
+    const TF_GLOBAL int64_t* tpos_row = gp<const int64_t>(a.tpos) + (int64_t)r * a.kk;
+    const TF_GLOBAL int64_t* keys_row = gp<const int64_t>(a.keys) + (int64_t)r * a.ks;
+    TF_GLOBAL int64_t* out_row = gp<int64_t>(a.out) + (int64_t)r * ((int64_t)a.kk * 64) + (int64_t)j * 64;
+
+    const int64_t pos = tpos_row[j];
+    const int64_t n = a.n;
+    const tf_u32x4 pad_v = {0u, 0x80000000u, 0u, 0x80000000u};  // {INT64_MIN, INT64_MIN}
+    static constexpr int64_t PAD_KEY = (-9223372036854775807LL - 1LL);
+
+    tf_u32x4 val;
+    if (pos >= 0) {
+        const int64_t bt0 = pos & ~63LL;
+        const bool aligned16 = ((((uint64_t)(uintptr_t)keys_row) & 15ull) == 0ull);
+        if (bt0 + 64 <= n && aligned16) {
+            val = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(keys_row + bt0 + lane * 2);
+        } else {
+            const int64_t bt = bt0 + lane * 2;
+            const int64_t v0 = (bt < n) ? keys_row[bt] : PAD_KEY;
+            const int64_t v1 = (bt + 1 < n) ? keys_row[bt + 1] : PAD_KEY;
+            int64_t pair[2] = {v0, v1};
+            __builtin_memcpy(&val, pair, 16);
+        }
+    } else {
+        val = pad_v;
+    }
+
+    TF_GLOBAL tf_u32x4* dst = reinterpret_cast<TF_GLOBAL tf_u32x4*>(out_row + lane * 2);
+    __builtin_nontemporal_store(val, dst);
+}

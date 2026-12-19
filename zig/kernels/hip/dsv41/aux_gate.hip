@@ -291,3 +291,181 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_route_parts_512(tf_d
         wt_r[tid] = (tid < topk) ? (s_wts[tid] / (tot + 1e-20f) * a.scale) : 1.0f;
     }
 }
+
+/* Phase 9D: Native HIP MoE decode router partial matmul (aux.rowmm_parts), replacing Triton _rowmm_parts bit-for-bit
+ * (0 ULP exact). Computes S[r, c, e] = sum_{k=0..255} fp32(W[e, 256*c + k]) * fp32(X[r, 256*c + k]) using the exact
+ * in-lane FMA pairing and RDNA3 zero-LDS DPP reduction tree (row_shr:8,4,2,1 + permlanex16) as Triton _rowmm_parts,
+ * with double-buffered 4-expert cached weight loads, zero-LDS rows==1 fast path, conflict-free 8 KiB LDS X staging
+ * for rows 2..16, and 2-row unrolling (80 VGPR, 8 KiB LDS, 0 scratch, 0 flat).
+ * Two builds sharing EWG = 32 experts/WG (grid (kc, ceil(n / 32), 1)):
+ *   - tf_ds_aux_rowmm_parts_e32    (block  64, 2 waves x 16 epw): N > 128 (main 40L MoE router, N = 384)
+ *   - tf_ds_aux_rowmm_parts_e32_w4 (block 128, 4 waves x  8 epw): N <= 128 (DSpark 3L drafter, N = 128) */
+namespace {
+__device__ __forceinline__ float lo_bf16_u(uint32_t u) { return __uint_as_float(u << 16); }
+__device__ __forceinline__ float hi_bf16_u(uint32_t u) { return __uint_as_float(u & 0xFFFF0000u); }
+
+__device__ __forceinline__ float wave_red_dpp_triton(float v) {
+    v = v + __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x118, 0xf, 0xf, true));
+    v = v + __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x114, 0xf, 0xf, true));
+    v = v + __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x112, 0xf, 0xf, true));
+    v = v + __uint_as_float(__builtin_amdgcn_update_dpp(0u, __float_as_uint(v), 0x111, 0xf, 0xf, true));
+    v = v + __uint_as_float(__builtin_amdgcn_permlanex16(__float_as_uint(v), __float_as_uint(v), 0xffffffffu, 0xffffffffu, false, false));
+    return v;
+}
+
+__device__ __forceinline__ float dot8_triton_raw(const float w[8], tf_u32x4 xr) {
+    const float p0 = fmaf(w[0], lo_bf16_u(xr.x), w[1] * hi_bf16_u(xr.x));
+    const float p1 = fmaf(w[2], lo_bf16_u(xr.y), w[3] * hi_bf16_u(xr.y));
+    const float p2 = fmaf(w[4], lo_bf16_u(xr.z), w[5] * hi_bf16_u(xr.z));
+    const float p3 = fmaf(w[6], lo_bf16_u(xr.w), w[7] * hi_bf16_u(xr.w));
+    return (p0 + p1) + (p2 + p3);
+}
+
+__device__ __forceinline__ void unpack_f16x8_rowmm(tf_u32x4 raw, float out[8]) {
+    tf_h8 h;
+    __builtin_memcpy(&h, &raw, 16);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) out[i] = (float)h[i];
+}
+
+template <int NWAVES, int EPW>
+__device__ inline void rowmm_parts_impl(const tf_ds_aux_rowmm_parts_args& a) {
+    constexpr int EWG = NWAVES * EPW;
+    const int tid = threadIdx.x;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int lane = tid & 31;
+    const int c = blockIdx.x;
+    const int nb = blockIdx.y;
+    const int e_base = nb * EWG + wave * EPW;
+    const int rows = a.rows;
+    const int k_off = c * 256 + lane * 8;
+    const int64_t k_stride = a.k;
+
+    const TF_GLOBAL uint16_t* wb = gp<const uint16_t>(a.w) + k_off;
+    const TF_GLOBAL uint16_t* xb = gp<const uint16_t>(a.x) + k_off;
+    TF_GLOBAL float* sb = gp<float>(a.s) + (int64_t)c * a.n;
+    const int64_t s_row_stride = (int64_t)a.kc * a.n;
+
+    auto load4 = [&](int e, tf_u32x4 out[4]) {
+        if (e + 3 < a.n) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                out[j] = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(wb + (int64_t)(e + j) * k_stride);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                out[j] = (e + j < a.n)
+                    ? *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(wb + (int64_t)(e + j) * k_stride)
+                    : tf_u32x4{0, 0, 0, 0};
+        }
+    };
+
+    if (rows == 1) {
+        if (e_base >= a.n) return;
+        const tf_u32x4 xr = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(xb);
+        tf_u32x4 cur[4], nxt[4];
+        load4(e_base, cur);
+#pragma unroll
+        for (int grp = 0; grp < EPW; grp += 4) {
+            const int eg = e_base + grp;
+            if (eg >= a.n) break;
+            if (grp + 4 < EPW && eg + 4 < a.n) load4(eg + 4, nxt);
+            float wf[4][8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) unpack_f16x8_rowmm(cur[j], wf[j]);
+            float d0 = wave_red_dpp_triton(dot8_triton_raw(wf[0], xr));
+            float d1 = wave_red_dpp_triton(dot8_triton_raw(wf[1], xr));
+            float d2 = wave_red_dpp_triton(dot8_triton_raw(wf[2], xr));
+            float d3 = wave_red_dpp_triton(dot8_triton_raw(wf[3], xr));
+            if (lane == 31) {
+                TF_GLOBAL float* dst = sb + eg;
+                if (eg + 3 < a.n) {
+                    *reinterpret_cast<TF_GLOBAL tf_u32x4*>(dst) = {__float_as_uint(d0), __float_as_uint(d1), __float_as_uint(d2), __float_as_uint(d3)};
+                } else {
+                    if (eg + 0 < a.n) dst[0] = d0;
+                    if (eg + 1 < a.n) dst[1] = d1;
+                    if (eg + 2 < a.n) dst[2] = d2;
+                    if (eg + 3 < a.n) dst[3] = d3;
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) cur[j] = nxt[j];
+        }
+        return;
+    }
+
+    __shared__ uint32_t s_x[16][4][32];
+    tf_u32x4 cur[4], nxt[4];
+    if (e_base < a.n) load4(e_base, cur);
+    for (int r = wave; r < rows; r += NWAVES) {
+        const tf_u32x4 xr = *reinterpret_cast<const TF_GLOBAL tf_u32x4*>(xb + (int64_t)r * a.xs);
+        s_x[r][0][lane] = xr.x;
+        s_x[r][1][lane] = xr.y;
+        s_x[r][2][lane] = xr.z;
+        s_x[r][3][lane] = xr.w;
+    }
+    lds_sync();
+    if (e_base >= a.n) return;
+
+    for (int grp = 0; grp < EPW; grp += 4) {
+        const int eg = e_base + grp;
+        if (eg >= a.n) break;
+        if (grp + 4 < EPW && eg + 4 < a.n) load4(eg + 4, nxt);
+        float wf[4][8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) unpack_f16x8_rowmm(cur[j], wf[j]);
+        const bool full4 = (eg + 3 < a.n);
+
+        int r = 0;
+        for (; r + 2 <= rows; r += 2) {
+            const tf_u32x4 xa = {s_x[r][0][lane], s_x[r][1][lane], s_x[r][2][lane], s_x[r][3][lane]};
+            const tf_u32x4 xb_r = {s_x[r + 1][0][lane], s_x[r + 1][1][lane], s_x[r + 1][2][lane], s_x[r + 1][3][lane]};
+            float a0 = dot8_triton_raw(wf[0], xa), a1 = dot8_triton_raw(wf[1], xa), a2 = dot8_triton_raw(wf[2], xa), a3 = dot8_triton_raw(wf[3], xa);
+            float b0 = dot8_triton_raw(wf[0], xb_r), b1 = dot8_triton_raw(wf[1], xb_r), b2 = dot8_triton_raw(wf[2], xb_r), b3 = dot8_triton_raw(wf[3], xb_r);
+            a0 = wave_red_dpp_triton(a0); a1 = wave_red_dpp_triton(a1); a2 = wave_red_dpp_triton(a2); a3 = wave_red_dpp_triton(a3);
+            b0 = wave_red_dpp_triton(b0); b1 = wave_red_dpp_triton(b1); b2 = wave_red_dpp_triton(b2); b3 = wave_red_dpp_triton(b3);
+            if (lane == 31) {
+                TF_GLOBAL float* d0 = sb + (int64_t)r * s_row_stride + eg;
+                TF_GLOBAL float* d1 = d0 + s_row_stride;
+                if (full4) {
+                    *reinterpret_cast<TF_GLOBAL tf_u32x4*>(d0) = {__float_as_uint(a0), __float_as_uint(a1), __float_as_uint(a2), __float_as_uint(a3)};
+                    *reinterpret_cast<TF_GLOBAL tf_u32x4*>(d1) = {__float_as_uint(b0), __float_as_uint(b1), __float_as_uint(b2), __float_as_uint(b3)};
+                } else {
+                    if (eg + 0 < a.n) { d0[0] = a0; d1[0] = b0; }
+                    if (eg + 1 < a.n) { d0[1] = a1; d1[1] = b1; }
+                    if (eg + 2 < a.n) { d0[2] = a2; d1[2] = b2; }
+                    if (eg + 3 < a.n) { d0[3] = a3; d1[3] = b3; }
+                }
+            }
+        }
+        if (r < rows) {
+            const tf_u32x4 xa = {s_x[r][0][lane], s_x[r][1][lane], s_x[r][2][lane], s_x[r][3][lane]};
+            float a0 = wave_red_dpp_triton(dot8_triton_raw(wf[0], xa));
+            float a1 = wave_red_dpp_triton(dot8_triton_raw(wf[1], xa));
+            float a2 = wave_red_dpp_triton(dot8_triton_raw(wf[2], xa));
+            float a3 = wave_red_dpp_triton(dot8_triton_raw(wf[3], xa));
+            if (lane == 31) {
+                TF_GLOBAL float* d0 = sb + (int64_t)r * s_row_stride + eg;
+                if (full4) {
+                    *reinterpret_cast<TF_GLOBAL tf_u32x4*>(d0) = {__float_as_uint(a0), __float_as_uint(a1), __float_as_uint(a2), __float_as_uint(a3)};
+                } else {
+                    if (eg + 0 < a.n) d0[0] = a0;
+                    if (eg + 1 < a.n) d0[1] = a1;
+                    if (eg + 2 < a.n) d0[2] = a2;
+                    if (eg + 3 < a.n) d0[3] = a3;
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) cur[j] = nxt[j];
+    }
+}
+}  // namespace
+
+extern "C" __global__ __launch_bounds__(64) void tf_ds_aux_rowmm_parts_e32(tf_ds_aux_rowmm_parts_args a) {
+    rowmm_parts_impl<2, 16>(a);
+}
+
+extern "C" __global__ __launch_bounds__(128) void tf_ds_aux_rowmm_parts_e32_w4(tf_ds_aux_rowmm_parts_args a) {
+    rowmm_parts_impl<4, 8>(a);
+}

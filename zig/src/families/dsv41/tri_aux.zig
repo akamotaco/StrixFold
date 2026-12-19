@@ -83,6 +83,18 @@ pub const IndexDecArgs = extern struct {
     pad0: i32 = 0,
 };
 
+/// tf_ds_aux_gather_tiles_args: pruned-topk tile gather (BN=64 int64s = 1 wave32/tile, 8 tiles/WG).
+pub const GatherTilesArgs = extern struct {
+    keys: u64,
+    tpos: u64,
+    out: u64,
+    ks: i64,
+    rows: i32,
+    n: i32,
+    kk: i32,
+    pad0: i32 = 0,
+};
+
 /// tf_ds_aux_hc_mix_args. flags: 1 posted (xo written from x, the gathered g, post and comb).
 pub const HcMixArgs = extern struct { x: u64, xo: u64, g: u64, post: u64, comb: u64, @"fn": u64, part: u64, rs: i64, rows: i32, world: i32, flags: i32, pad0: i32 = 0 };
 
@@ -122,6 +134,19 @@ pub const RouteArgs = extern struct {
     pad0: i32 = 0,
 };
 
+/// tf_ds_aux_rowmm_parts_args: MoE decode router partial matmul S[R, kc, N] (kc = K / 256), 0-bit exact to _rowmm_parts.
+pub const RowmmPartsArgs = extern struct {
+    x: u64,
+    w: u64,
+    s: u64,
+    xs: i32,
+    rows: i32,
+    k: i32,
+    n: i32,
+    kc: i32,
+    pad0: i32 = 0,
+};
+
 /// tf_ds_aux_gate_args: out fp32 [rows, ne] = x bf16 [rows, 5120] . w fp16 [ne, 5120]^T. flags 0.
 pub const GateArgs = extern struct { x: u64, w: u64, out: u64, rows: i32, ne: i32, flags: i32 = 0, pad0: i32 = 0 };
 
@@ -148,6 +173,10 @@ pub const index_dim = 128;
 /// aux.index_rows: rows a workgroup, and about this many workgroups in all (grid y splits the key tiles).
 pub const index_rows_wg = 8;
 pub const index_target_wgs = 240;
+/// aux.gather_tiles: BN=64 int64s/tile, 8 tiles (8 wave32s) per 256-thread workgroup.
+pub const gather_tiles_bn = 64;
+pub const gather_tiles_per_wg = 8;
+pub const gather_tiles_block = 256;
 pub const hc_d = 5120;
 pub const hc_nb = 40;
 /// aux.hc_mix_pf: rows a workgroup, and the column blocks of a row group.
@@ -162,6 +191,13 @@ pub const route_max_ne = 512;
 pub const route_max_topk = 16;
 pub const route_max_slots = 32;
 pub const route_block = 256;
+/// aux.rowmm_parts: decode router partial matmul (rows 1..16, EWG=32, block 64 for N>128 / block 128 for N<=128).
+pub const rowmm_max_rows = 16;
+pub const rowmm_ewg = 32;
+pub const rowmm_epw_w2 = 16;
+pub const rowmm_epw_w4 = 8;
+pub const rowmm_block_w2 = 64;
+pub const rowmm_block_w4 = 128;
 /// aux.gate_logits: the row width both builds are compiled for; the router build's experts a workgroup (ne a multiple
 /// of it) and rows a workgroup; the indexer build's ne, rows a workgroup and block.
 pub const gate_d = 5120;
@@ -230,12 +266,15 @@ pub const Aux = struct {
     index: ?gpu.Function = null,
     index_pooled: ?gpu.Function = null,
     index_dec: ?gpu.Function = null,
+    gather_tiles: ?gpu.Function = null,
     hc_mix: ?gpu.Function = null,
     hc_mix_dec: ?gpu.Function = null,
     hc_finish: ?gpu.Function = null,
     gate: ?gpu.Function = null, // aux.gate_logits, ne a multiple of 64 (the router)
     gate32: ?gpu.Function = null, // aux.gate_logits, ne = 32 (the indexer's head weights)
     route: ?gpu.Function = null, // aux.route, ne <= 512 (replacing _route_parts and _route)
+    rowmm_parts: ?gpu.Function = null, // aux.rowmm_parts, EWG=32, block 64 (epw=16, N > 128)
+    rowmm_parts_small: ?gpu.Function = null, // aux.rowmm_parts, EWG=32, block 128 (epw=8, N <= 128)
     rope: ?gpu.Function = null,
     markov_race: ?gpu.Function = null, // the drafter's Markov step of a sampled pass (tri_markov.raceBest; no Triton form)
 };
@@ -251,6 +290,16 @@ pub fn indexGrid(rows: usize, nt: usize) [3]u32 {
 pub fn indexDecGrid(rows: usize, nt: usize) [3]u32 {
     const splits = @max(1, @min(nt, index_target_wgs / @max(rows, 1)));
     return .{ @intCast(rows), @intCast(splits), 1 };
+}
+
+/// aux.gather_tiles' grid: 8 tiles per WG along x (row-coherent MALL locality), rows along y.
+pub fn gatherTilesGrid(rows: usize, kk: usize) [3]u32 {
+    return .{ @intCast((kk + gather_tiles_per_wg - 1) / gather_tiles_per_wg), @intCast(rows), 1 };
+}
+
+/// aux.rowmm_parts' grid: K-chunks along x (sequential DRAM row hits across W[e, :]), expert groups of 32 along y.
+pub fn rowmmPartsGrid(kc: usize, n: usize) [3]u32 {
+    return .{ @intCast(kc), @intCast((n + rowmm_ewg - 1) / rowmm_ewg), 1 };
 }
 
 /// aux.hc_mix_pf's grid: 10 column blocks a group of 32 rows.

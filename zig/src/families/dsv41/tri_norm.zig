@@ -158,6 +158,18 @@ pub fn rowmmGate(t: Tri, x: u64, xs: usize, w: u64, out: u64, rows: usize, k: us
         try rowmm2(t, x, xs, w, out, rows, k, n);
         return 0;
     }
+    if (t.aux) |ax| if (rows >= 1 and rows <= tri_aux.rowmm_max_rows and k % 256 == 0 and (x | w | out) % 16 == 0 and xs % 8 == 0 and n % 4 == 0) {
+        const use_small = (n <= 128);
+        const maybe_f = if (use_small) (ax.rowmm_parts_small orelse ax.rowmm_parts) else (ax.rowmm_parts orelse ax.rowmm_parts_small);
+        if (maybe_f) |f| {
+            const blk: u32 = if (use_small and ax.rowmm_parts_small != null) tri_aux.rowmm_block_w4 else if (!use_small and ax.rowmm_parts != null) tri_aux.rowmm_block_w2 else if (ax.rowmm_parts_small != null) tri_aux.rowmm_block_w4 else tri_aux.rowmm_block_w2;
+            try t.runHipBlock("aux.rowmm_parts", f, tri_aux.rowmmPartsGrid(kc, n), blk, tri_aux.RowmmPartsArgs{
+                .x = x, .w = w, .s = out,
+                .xs = @intCast(xs), .rows = @intCast(rows), .k = @intCast(k), .n = @intCast(n), .kc = @intCast(kc),
+            });
+            return kc;
+        }
+    };
     const args = [_]aot.Arg{ p("X", "*bf16", x), aot.int("xs", @intCast(xs)), p("W", "*fp16", w), p("S", "*fp32", out), aot.int("rows", @intCast(rows)) };
     const consts = [_]aot.Const{ ci("K", k), ci("N", n), ci("BN", tile.bn), ci("BK", 256), ci("CPG", tile.cpg), ci("RB", rows), t.pdlConst() };
     try t.run("_rowmm_parts", .{ tri.cdiv(n, tile.bn), u(kc / tile.cpg), 1 }, &args, &consts);

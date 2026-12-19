@@ -99,7 +99,8 @@
    "kernels": [
     {"id": "aux.index_rows", "symbol": "tf_ds_aux_index_rows_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
     {"id": "aux.index_rows_pooled", "symbol": "tf_ds_aux_index_rows_pooled_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
-    {"id": "aux.index_dec", "symbol": "tf_ds_aux_index_dec_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"}
+    {"id": "aux.index_dec", "symbol": "tf_ds_aux_index_dec_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_fp32_bound"},
+    {"id": "aux.gather_tiles", "symbol": "tf_ds_aux_gather_tiles", "spec": {"bn": 64}, "block": [256, 1, 1], "numerics": "exact"}
    ]
   },
   {
@@ -128,7 +129,9 @@
    "kernels": [
     {"id": "aux.gate_logits", "symbol": "tf_ds_aux_gate_logits_d5120", "spec": {"d": 5120, "bn": 64}, "block": [256, 1, 1], "numerics": "gate_logits_fp32_bound"},
     {"id": "aux.gate_logits", "symbol": "tf_ds_aux_gate_logits_n32_d5120", "spec": {"d": 5120, "bn": 32}, "block": [128, 1, 1], "numerics": "gate_logits_fp32_bound"},
-    {"id": "aux.route", "symbol": "tf_ds_aux_route_parts_512", "block": [256, 1, 1], "numerics": "router_noaux_tc_exact"}
+    {"id": "aux.route", "symbol": "tf_ds_aux_route_parts_512", "block": [256, 1, 1], "numerics": "router_noaux_tc_exact"},
+    {"id": "aux.rowmm_parts", "symbol": "tf_ds_aux_rowmm_parts_e32", "spec": {"ewg": 32, "epw": 16}, "block": [64, 1, 1], "numerics": "exact"},
+    {"id": "aux.rowmm_parts", "symbol": "tf_ds_aux_rowmm_parts_e32_w4", "spec": {"ewg": 32, "epw": 8}, "block": [128, 1, 1], "numerics": "exact"}
    ]
   },
   {

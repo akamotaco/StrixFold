@@ -210,15 +210,27 @@ pub fn prunes(n: usize, k: usize) bool {
 /// topk_select_pruned's buffers: tpos [R, k], cand [R, k * 64], every [>= R] all every_vis (constant: filled once).
 pub const PrunedBufs = struct { tpos: u64, cand: u64, every: u64 };
 
+/// gatherTiles: copy each selected tile (BN = 64 int64s) holding position tpos[r, j] from keys[r, 0..n) into
+/// out[r, j*64..(j+1)*64) (INT64_MIN past n or for tpos < 0). Uses native HIP aux.gather_tiles when available.
+pub fn gatherTiles(t: Tri, keys: u64, ks: usize, tpos: u64, out: u64, rows: usize, n: usize, k: usize) !void {
+    if (t.aux) |ax| if (ax.gather_tiles) |f| if (rows > tri.decode_rows and tile == tri_aux.gather_tiles_bn and out % 16 == 0 and keys % 8 == 0 and tpos % 8 == 0) {
+        return t.runHipBlock("aux.gather_tiles", f, tri_aux.gatherTilesGrid(rows, k), tri_aux.gather_tiles_block, tri_aux.GatherTilesArgs{
+            .keys = keys, .tpos = tpos, .out = out, .ks = @intCast(ks),
+            .rows = @intCast(rows), .n = @intCast(n), .kk = @intCast(k),
+        });
+    };
+    try t.run("_gather_tiles", .{ u(rows), u(k), 1 }, &.{
+        p("KEYS", "*i64", keys), p("TPOS", "*i64", tpos), p("OUT", "*i64", out), int("n", n), int("ks", ks),
+    }, &.{ ci("BN", tile), ci("KK", k), t.pdlConst() });
+}
+
 /// topk_select_pruned: topk_select(keys, k, vis) from the k 64-key tiles whose maxima tmax [R, cdiv(n, 64)] are largest.
 pub fn topkSelectPruned(t: Tri, keys: u64, ks: usize, tmax: u64, k: usize, vis: u64, out: u64, bufs: PrunedBufs, top: TopK, rows: usize, n: usize) !void {
     // kernels.py also falls back to topk_select when keys.stride(1) != 1: every caller's keys have unit column stride
     if (!prunes(n, k)) return topkSelect(t, keys, ks, k, vis, out, top, rows, n);
     const nt = tri.cdiv(n, tile);
     try topkSelect(t, tmax, nt, k, bufs.every, bufs.tpos, top, rows, nt);
-    try t.run("_gather_tiles", .{ u(rows), u(k), 1 }, &.{
-        p("KEYS", "*i64", keys), p("TPOS", "*i64", bufs.tpos), p("OUT", "*i64", bufs.cand), int("n", n), int("ks", ks),
-    }, &.{ ci("BN", tile), ci("KK", k), t.pdlConst() });
+    try gatherTiles(t, keys, ks, bufs.tpos, bufs.cand, rows, n, k);
     try topkSelect(t, bufs.cand, k * tile, k, vis, out, top, rows, k * tile);
 }
 
