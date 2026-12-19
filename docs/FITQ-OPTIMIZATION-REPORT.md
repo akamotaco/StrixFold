@@ -1436,4 +1436,32 @@ Phase 7 실측 텔레메트리(`speculative.proposer.rounds_by_rows` / `draft_ms
   - 실장비 E2E 설치·동작 검증: `install_thermal.sh`로 양 노드 `it87` DKMS (MOK 자동 서명) + `strixfold-thermal.service` 1회 설치 성공. `boost-140w` 실측 결과 유휴 시 `IDLE 120W / BIOS_AUTO (1,403 / 1,442 RPM)` 정숙 유지 → 14.3K 콜드 프리필 진입 시 자동 `ACTIVE 140W` (`node0 136.4W / 51°C / pwm=136 2,272 RPM`, `node1 135.8W / 64°C / pwm=172 2,710 RPM`, `1,852.0 tok/s`) → 종료 15초 후 래치 없이 자동 `IDLE 120W / BIOS_AUTO (1,403 / 1,424 RPM)` 복귀 및 `off` 원복 확인.
 
 
+---
+
+## 37. Phase 9A (Tier 1 Quick Wins — 0-bit 무손실 GPU/런타임/호스트/CLI 최적화, 2026-12-19)
+
+### 37.1 두 분석 보고서 교차검증 및 Tier 1 채택·기각 내역 (`/home/ubuntu/ai/docs/analysis/audit_comparison.md`)
+- `analysis_neon.md`(GPU/ISA/RDMA/프리필)와 `analysis_pi.md`(호스트 서버/스트리밍/CLI)를 실제 코드(`6c25e1e1c`)와 라인 단위로 대조해 위험 제안(`chat.zig a.dupe 제거`, `link.zig recvSpin→poll`, `http_conn blocking write-first`, `tokenSha 바이너리화`)을 사전 차단하고, 0-bit 무손실 Tier 1 항목을 구현·A/B 검증.
+- **최종 채택 (Deploy `1ead91c371e1`, `kit 1f5857b4de38`)**:
+  1. **`draft.zig` (`D4.1`)**: `steps < n` (`N=3, 4`: `steps=3` vs `n=5`) && `probe == null` 시 `dr.xc → dr.x` 1-런치 `copyRows` 압축으로 `head_plain8` 미사용 40% 행 제거 (`20 → 12`행, `mk.steps` `block=steps`, `toF32` 1-런치 통합).
+  2. **`aux.hip` (`P5.1`)**: `tf_ds_aux_topk_indices`를 `topk_bin` (wave32 병렬) + `done_s` 조기 종료 + 32-float 레지스터 캐시(`141 VGPR, Scratch=0`)로 현대화. GPU 차분 검증(`n=2K, 8K, 32K, 40K, 64K`, 3,000개 동점·`-0.0`·`-inf` 포함) 5/5 **100% 비트 일치**, `64K` `82.5 µs` (3~5× 가속).
+  3. **`fitq_moe.hip` / `fitq_common.cuh` (`D2.6`)**: 잔존 `addrspace(0)` 포인터 **43건 → 0건** 전량 `address_space(1)` 전환 (`llvm-objdump` `flat_load/store = 0`, `down_dec_t3` `44 VGPR`, `Scratch=0`).
+  4. **`prompt.zig` / `round.zig` / `draft.zig` (`M1a`)**: HIP `sendOf()` 인플레이스 경로에서 미사용 아레나(`ch.pa/pm`, `engramHalves`용 `ch.ek` 절반, `rd.pa/pm/ek/hl`, `dr.pa/pm`) 제거 → `rank1.log` 실측 `arena_used` **`5,034.2 MB → 4,838.2 MB` (`-186.91 MiB`/노드)**, `arena_reserved` **`5,128 → 4,928 MiB` (`-200.00 MiB`/노드, 클러스터 합계 `-400 MiB` GTT 영구 회수)**.
+  5. **`reply_dsv41.zig` / `chat.zig` (`pi 1.5/2.1c`)**: `ShownCursor` 증분 스캔($O(n^2) \to O(n)$, 1바이트 단위 단위 테스트 통과), `showUpTo` `stable=true`, `fresh` `ArrayList` 제거(무할당 슬라이스).
+  6. **`llm.sh` / `thermal_ctl.sh` / `pi_models.template.json` / `ROUND_MS` (`pi 2.3/App.A/C1`)**: `llm.sh status`의 10회 SSH를 **1회 배치 SSH**로 통합(**`0.685 s`**), `contextWindow`를 `usableContext(524288, 16) = 524270`으로 정합, `ROUND_MS`/`DRAFT_MS` (`30.1..91.4 / 5.4`) 현행화.
+- **실측 A/B로 기각한 2건 (재시도 방지 기록)**:
+  1. **`round.zig` `engramAhead()`를 `setGlue` 앞으로 선행 이동**: Engram RAM 캐시 적중 시 ~250 µs CPU 해싱·`io_submit`이 GPU 유휴 구간(`L0` 런치 이전)에 직렬 추가되어 `AR_N1`이 `33.85 → 33.49 tok/s` (`-0.36 tok/s`) 회귀 → 기존 Stretch 0 직후 오버랩 유지가 우월함을 실증.
+  2. **`prompt.zig:673` `!ch.pending`에 `tri_hc.hcPrePf(posted=null)` 적용**: `aux.hc_mix_pf(flags=0)`가 L0에서 1-ULP 합산 순서 차이(`code_400` SHA `e33caf596e65 → 978384f3e91a`) 및 `nontemporal` L2 우회를 유발 → 원복 즉시 `e33caf596e65` 100% 복원.
+
+### 37.2 Phase 9A (`1ead91c371e1`, `kit 1f5857b4de38`) 2노드 80G RDMA 실측 영수증
+- **검증**: `test-dsv41-hip-host` PASS, `test-server` (`shownIncremental` 포함) PASS, `isa-lint` 90커널 `0` 오류, `run_gpu_tests.sh` (`smoke/abi/glue` 3/3) PASS, `fitq_moe` `flat_load/store = 0`, 양 노드 RDMA `rx_lost_frames = 0`.
+- **성능 및 0-bit 패리티 (`Unbound wide 524K`, `temperature=0`, 80G RDMA + `amd_iommu=off`)**:
+  - `AR_N1..N4` (전 행 신기록 · 행 불변성 100%): **`33.85 / 50.21 / 62.22 / 72.11 sum tok/s`** (`AR_N4` **`+0.58 tok/s`**, `agg 65.28 tok/s`)
+  - `ar_R1_code`: SHA **`aad274f2108c`** (100% 일치) · `code_400`: **`83.10 tok/s`**, SHA **`e33caf596e65`** (100% 일치) · `AR == MTP` 400t (`f272a9fa87c0`) 100% 일치
+  - `prose_372`: **`47.02 tok/s`** (신기록) · `korean_200`: `52.34 tok/s` · `par2_200`: `68.56 agg` · `par4_200`: `89.10 agg`
+  - **GPU GTT 아레나**: `arena_reserved` **`-200 MiB/노드`** (`5,128 → 4,928 MiB`, `wide` 실가용 RAM `node1 8.33 GiB / node0 7.14 GiB`)
+  - **`llm.sh status` 응답 속도**: 10회 SSH → 1회 SSH 배치 (**`0.685 s`**)
+
+
+
 
