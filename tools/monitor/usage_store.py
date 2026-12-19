@@ -14,13 +14,24 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "strixfold-monitor" / "usage.db"
+DEFAULT_TZ = os.environ.get("STRIXFOLD_DASH_TZ", "Asia/Seoul")
+
+
+def _load_tz(tz_name: str) -> dt.tzinfo:
+    try:
+        return ZoneInfo(tz_name)
+    except Exception:
+        return dt.timezone(dt.timedelta(hours=9))
 
 
 class UsageStore:
-    def __init__(self, db_path: str | Path = DEFAULT_DB_PATH) -> None:
+    def __init__(self, db_path: str | Path = DEFAULT_DB_PATH, tz_name: str = DEFAULT_TZ) -> None:
         self.db_path = Path(db_path)
+        self.tz_name = tz_name or "Asia/Seoul"
+        self._tz = _load_tz(self.tz_name)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
@@ -102,9 +113,8 @@ class UsageStore:
         with self._lock:
             self._conn.close()
 
-    @staticmethod
-    def _time_keys(ts: float) -> tuple[str, str, str, str]:
-        t = dt.datetime.fromtimestamp(ts)
+    def _time_keys(self, ts: float) -> tuple[str, str, str, str]:
+        t = dt.datetime.fromtimestamp(ts, tz=self._tz)
         iso = t.isocalendar()
         hour_key = t.strftime("%Y-%m-%d %H:00")
         day_key = t.strftime("%Y-%m-%d")
@@ -310,7 +320,7 @@ class UsageStore:
             out: list[dict[str, Any]] = []
             for r in rows:
                 cat = r["completed_at"]
-                cat_str = dt.datetime.fromtimestamp(float(cat)).strftime("%m-%d %H:%M:%S") if cat is not None else "이전 기록"
+                cat_str = dt.datetime.fromtimestamp(float(cat), tz=self._tz).strftime("%m-%d %H:%M:%S") if cat is not None else "이전 기록"
                 out.append({
                     "seq": int(r["seq"]),
                     "req_id": str(r["req_id"]),
@@ -435,8 +445,33 @@ class UsageStore:
             }
 
         formatted = self._format_rows(list(reversed(rows)))
+        if g == "hourly" and lim <= 48:
+            now_dt = dt.datetime.fromtimestamp(time.time(), tz=self._tz).replace(minute=0, second=0, microsecond=0)
+            by_period = {b["period"]: b for b in formatted}
+            padded: list[dict[str, Any]] = []
+            for offset in range(lim - 1, -1, -1):
+                hk = (now_dt - dt.timedelta(hours=offset)).strftime("%Y-%m-%d %H:00")
+                if hk in by_period:
+                    padded.append(by_period[hk])
+                else:
+                    padded.append({
+                        "period": hk,
+                        "requests": 0,
+                        "prompt_tokens": 0,
+                        "gen_tokens": 0,
+                        "total_tokens": 0,
+                        "avg_decode_tps": 0.0,
+                        "avg_prefill_tps": 0.0,
+                        "peak_decode_tps": 0.0,
+                        "peak_prefill_tps": 0.0,
+                        "mtp_accept_pct": 0.0,
+                        "energy_kwh": 0.0,
+                    })
+            formatted = padded
+
         return {
             "granularity": g if g in col_map else "daily",
+            "timezone": self.tz_name,
             "db_path": str(self.db_path),
             "summary": summary,
             "buckets": formatted,

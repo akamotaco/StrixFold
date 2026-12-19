@@ -604,6 +604,7 @@
 <script>
 const state = {
   tab: 'overview',
+  tz: 'Asia/Seoul',
   paused: false,
   interval_s: 2,
   history: [],
@@ -634,6 +635,13 @@ const fmtUptime = (s) => {
   return (d ? `${d}d ` : '') + `${h}h ${m}m`;
 };
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtClock = (tsSec) => {
+  try {
+    return new Intl.DateTimeFormat('en-GB', { timeZone: state.tz || 'Asia/Seoul', hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(new Date(tsSec * 1000));
+  } catch (e) {
+    return new Date(tsSec * 1000).toTimeString().slice(0, 8);
+  }
+};
 const barColor = (pct, warn=75, crit=90) => pct >= crit ? 'var(--red)' : (pct >= warn ? 'var(--amber)' : 'var(--cyan)');
 
 /* ---------------- Tab Switching ---------------- */
@@ -766,7 +774,7 @@ function showChartTipFor(canvasId, idx, clientX, clientY) {
   if (meta.kind === 'line') {
     const pt = state.history[idx];
     if (!pt || !meta.tipFn) { hideChartTip(); return; }
-    const tsStr = new Date(pt.t * 1000).toTimeString().slice(0, 8);
+    const tsStr = fmtClock(pt.t);
     html = fmtTipRows(tsStr, meta.tipFn(pt));
   } else if (meta.kind === 'bar') {
     const b = meta.buckets[idx];
@@ -918,8 +926,8 @@ function drawLineChart(canvasId, seriesList, yMaxOverride, tipFn) {
   }
 
   if (state.history.length >= 2) {
-    const t0 = new Date(state.history[0].t * 1000).toTimeString().slice(0, 8);
-    const t1 = new Date(state.history[state.history.length - 1].t * 1000).toTimeString().slice(0, 8);
+    const t0 = fmtClock(state.history[0].t);
+    const t1 = fmtClock(state.history[state.history.length - 1].t);
     ctx.fillStyle = '#64748b';
     ctx.fillText(t0, padL, H - 5);
     ctx.fillText(t1, W - padR - 52, H - 5);
@@ -1059,14 +1067,19 @@ function renderUsageChart() {
       ctx.fillRect(padL + i * slotW, padT, slotW, ch);
     }
 
-    ctx.fillStyle = barCol;
-    ctx.beginPath();
-    ctx.roundRect ? ctx.roundRect(x, y, bw, bh, [4, 4, 0, 0]) : ctx.rect(x, y, bw, bh);
-    ctx.fill();
-    if (isHov) {
-      ctx.strokeStyle = '#e2e8f0';
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
+    if (v > 0) {
+      ctx.fillStyle = barCol;
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(x, y, bw, bh, [4, 4, 0, 0]) : ctx.rect(x, y, bw, bh);
+      ctx.fill();
+      if (isHov) {
+        ctx.strokeStyle = '#e2e8f0';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+    } else {
+      ctx.fillStyle = isHov ? 'rgba(226,232,240,0.45)' : 'rgba(143,163,191,0.18)';
+      ctx.fillRect(x, padT + ch - 2, bw, 2);
     }
 
     // Value label on top if few bars
@@ -1107,21 +1120,24 @@ function renderUsage() {
 
   const titleMap = { hourly: '시간별 (최근 24시간)', daily: '일별 (최근 30일)', weekly: '주별 (최근 12주)', monthly: '월별 (최근 12개월)' };
   $('usage-tbl-title').textContent = `${titleMap[d.granularity] || d.granularity} 사용량 상세 내역`;
-  $('usage-db-path').textContent = (d.db_path || 'usage.db').split('/').slice(-2).join('/');
+  $('usage-db-path').textContent = `${d.timezone || state.tz} · ${(d.db_path || 'usage.db').split('/').slice(-1)[0]}`;
   $('btn-csv').href = `/api/usage.csv?granularity=${encodeURIComponent(d.granularity)}`;
 
   const buckets = [...(d.buckets || [])].reverse();
-  $('usage-tbody').innerHTML = buckets.length ? buckets.map(b => `<tr>
-    <td>${esc(b.period)}</td>
-    <td class="num">${fmtInt(b.requests)}</td>
-    <td class="num">${fmtInt(b.prompt_tokens)}</td>
-    <td class="num c-green">${fmtInt(b.gen_tokens)}</td>
-    <td class="num">${b.avg_decode_tps.toFixed(1)}</td>
-    <td class="num c-cyan">${b.peak_decode_tps.toFixed(1)}</td>
-    <td class="num">${b.avg_prefill_tps.toFixed(0)}</td>
-    <td class="num c-purple">${b.mtp_accept_pct.toFixed(1)}%</td>
-    <td class="num">${b.energy_kwh.toFixed(3)}</td>
-  </tr>`).join('') : '<tr><td colspan="9" style="color:var(--muted)">데이터 없음</td></tr>';
+  $('usage-tbody').innerHTML = buckets.length ? buckets.map(b => {
+    const empty = (b.requests === 0 && b.gen_tokens === 0 && b.energy_kwh === 0);
+    return `<tr${empty ? ' style="opacity:.45"' : ''}>
+      <td>${esc(b.period)}</td>
+      <td class="num">${fmtInt(b.requests)}</td>
+      <td class="num">${fmtInt(b.prompt_tokens)}</td>
+      <td class="num c-green">${fmtInt(b.gen_tokens)}</td>
+      <td class="num">${b.avg_decode_tps.toFixed(1)}</td>
+      <td class="num c-cyan">${b.peak_decode_tps.toFixed(1)}</td>
+      <td class="num">${b.avg_prefill_tps.toFixed(0)}</td>
+      <td class="num c-purple">${b.mtp_accept_pct.toFixed(1)}%</td>
+      <td class="num">${b.energy_kwh.toFixed(3)}</td>
+    </tr>`;
+  }).join('') : '<tr><td colspan="9" style="color:var(--muted)">데이터 없음</td></tr>';
 
   if (state.tab === 'usage') renderUsageChart();
 }
@@ -1144,13 +1160,14 @@ function renderSnapshot(snap) {
   const us = snap.usage_summary || {};
   const today = us.today || {};
 
+  if (snap.timezone) state.tz = snap.timezone;
   if (snap.interval_s && snap.interval_s !== state.interval_s) {
     state.interval_s = snap.interval_s;
     syncSpeedUI();
   }
   $('model-pill').textContent = llm.online ? `${llm.model}` : 'LLM OFFLINE';
   $('model-pill').className = `pill ${llm.online ? 'info' : 'crit'}`;
-  $('last-ts').textContent = new Date(snap.ts * 1000).toTimeString().slice(0, 8);
+  $('last-ts').textContent = fmtClock(snap.ts);
 
   // Nav badges
   $('tab-badge-inf').textContent = `${m.requests_running ?? 0}/${llm.max_batch_size || 4}`;

@@ -40,7 +40,7 @@ from urllib.parse import parse_qs, urlsplit
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
-from usage_store import DEFAULT_DB_PATH, UsageStore  # noqa: E402
+from usage_store import DEFAULT_DB_PATH, DEFAULT_TZ, UsageStore  # noqa: E402
 
 HTML_PATH = HERE / "dashboard.html"
 STATE_DIR = Path.home() / ".config" / "strixfold"
@@ -754,12 +754,19 @@ def parse_rank_logs(rank0_lines: list[str], rank1_lines: list[str]) -> dict[str,
 # ---------------------------------------------------------------------------
 
 class ClusterCollector:
-    def __init__(self, node0_ssh: str, interval_s: float, relay_url: str, db_path: str | Path = DEFAULT_DB_PATH) -> None:
+    def __init__(
+        self,
+        node0_ssh: str,
+        interval_s: float,
+        relay_url: str,
+        db_path: str | Path = DEFAULT_DB_PATH,
+        tz_name: str = DEFAULT_TZ,
+    ) -> None:
         self.node0_ssh = node0_ssh
         self.interval_s = max(1.0, interval_s)
         self.relay_url = relay_url.strip()
         self.ssh_ctrl = f"/tmp/sf-mon-ssh-{os.getuid()}-%r@%h:%p"
-        self.usage = UsageStore(db_path)
+        self.usage = UsageStore(db_path, tz_name=tz_name)
 
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -1181,6 +1188,7 @@ class ClusterCollector:
 
         snap = {
             "ts": round(now, 2),
+            "timezone": self.usage.tz_name,
             "overall": overall,
             "interval_s": self.interval_s,
             "alerts": alerts,
@@ -1403,9 +1411,10 @@ def main() -> None:
     parser.add_argument("--interval", type=float, default=float(os.environ.get("STRIXFOLD_DASH_INTERVAL", "2.0")))
     parser.add_argument("--relay-url", default=os.environ.get("STRIXFOLD_RELAY_URL", "https://ai.tuever.net:8443/health"))
     parser.add_argument("--db", default=os.environ.get("STRIXFOLD_DASH_DB", str(DEFAULT_DB_PATH)))
+    parser.add_argument("--tz", default=os.environ.get("STRIXFOLD_DASH_TZ", DEFAULT_TZ))
     args = parser.parse_args()
 
-    collector = ClusterCollector(args.node0, args.interval, args.relay_url, db_path=args.db)
+    collector = ClusterCollector(args.node0, args.interval, args.relay_url, db_path=args.db, tz_name=args.tz)
     # Run initial synchronous probe so first page load has real data immediately
     collector.collect_once()
     collector.start()

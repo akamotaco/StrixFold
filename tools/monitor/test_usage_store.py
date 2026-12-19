@@ -53,8 +53,8 @@ class TestUsageStore(unittest.TestCase):
                 total_power_w=180.0,
             )
             res = s2.query_usage("hourly", limit=10)
-            self.assertEqual(len(res["buckets"]), 1)
-            b = res["buckets"][0]
+            self.assertEqual(len(res["buckets"]), 10)
+            b = res["buckets"][-1]
             self.assertEqual(b["requests"], 10)
             self.assertEqual(b["prompt_tokens"], 10000)
             self.assertEqual(b["gen_tokens"], 2000)
@@ -80,7 +80,7 @@ class TestUsageStore(unittest.TestCase):
                 live_prefill_tps=610.0,
                 total_power_w=240.0,
             )
-            b = s2.query_usage("hourly", limit=10)["buckets"][0]
+            b = s2.query_usage("hourly", limit=10)["buckets"][-1]
             self.assertEqual(b["requests"], 13)
             self.assertEqual(b["prompt_tokens"], 12500)
             self.assertEqual(b["gen_tokens"], 2600)
@@ -103,7 +103,7 @@ class TestUsageStore(unittest.TestCase):
                 live_prefill_tps=300.0,
                 total_power_w=200.0,
             )
-            b = s2.query_usage("hourly", limit=10)["buckets"][0]
+            b = s2.query_usage("hourly", limit=10)["buckets"][-1]
             self.assertEqual(b["requests"], 15)
             self.assertEqual(b["prompt_tokens"], 14000)
             self.assertEqual(b["gen_tokens"], 3000)
@@ -125,7 +125,7 @@ class TestUsageStore(unittest.TestCase):
                 live_prefill_tps=0.0,
                 total_power_w=60.0,  # 60W * 30s / 3600 = 0.5 Wh
             )
-            b = s2.query_usage("hourly", limit=10)["buckets"][0]
+            b = s2.query_usage("hourly", limit=10)["buckets"][-1]
             self.assertEqual(b["requests"], 15)
             self.assertEqual(b["gen_tokens"], 3000)
             self.assertGreater(b["energy_kwh"], 0.0)
@@ -178,15 +178,19 @@ class TestUsageStore(unittest.TestCase):
             self.assertEqual(sum(b["gen_tokens"] for b in monthly["buckets"]), 4600)
 
             hourly = s.query_usage("hourly", limit=24)
-            self.assertEqual(sum(b["requests"] for b in hourly["buckets"]), 23)
+            self.assertEqual(len(hourly["buckets"]), 24)
+            # Only the 2 points within the last 24h (4 + 6 = 10 requests) appear in the 24h window
+            self.assertEqual(sum(b["requests"] for b in hourly["buckets"]), 10)
+            self.assertEqual(hourly["timezone"], "Asia/Seoul")
             s.close()
 
     def test_recent_requests_seed_timestamp_and_prune(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "usage.db"
-            t0 = dt.datetime(2026, 12, 19, 9, 30, 15).timestamp()
+            # 09:30:15 UTC == 18:30:15 KST (Asia/Seoul)
+            t0 = dt.datetime(2026, 12, 19, 9, 30, 15, tzinfo=dt.timezone.utc).timestamp()
 
-            s1 = UsageStore(db)
+            s1 = UsageStore(db, tz_name="Asia/Seoul")
             # 1. Initial seed marks pre-existing log entries as completed_at=None ("이전 기록")
             n = s1.record_requests(
                 [
@@ -217,19 +221,19 @@ class TestUsageStore(unittest.TestCase):
             self.assertEqual(n2, 1)
             rows = s1.query_recent_requests(limit=50)
             self.assertEqual([r["req_id"] for r in rows], ["chatcmpl-live1", "chatcmpl-old2", "chatcmpl-old1"])
-            self.assertEqual(rows[0]["completed_str"], "12-19 09:30:25")
+            self.assertEqual(rows[0]["completed_str"], "12-19 18:30:25")
             self.assertIsNone(rows[1]["completed_at"])
             self.assertEqual(rows[1]["completed_str"], "이전 기록")
             s1.close()
 
             # 3. Re-opening DB (dashboard restart) preserves existing timestamp even on initial_seed=True
-            s2 = UsageStore(db)
+            s2 = UsageStore(db, tz_name="Asia/Seoul")
             self.assertEqual(
                 s2.record_requests([{"req_id": "chatcmpl-live1", "id": "live1"}], ts=t0 + 100.0, is_initial_seed=True, max_keep=15),
                 0,
             )
             rows2 = s2.query_recent_requests(limit=50)
-            self.assertEqual(rows2[0]["completed_str"], "12-19 09:30:25")
+            self.assertEqual(rows2[0]["completed_str"], "12-19 18:30:25")
 
             # 4. Rolling prune strictly caps stored rows at max_keep
             batch = [{"req_id": f"chatcmpl-b{i}", "id": f"b{i}", "prompt": 10, "tokens": 5} for i in range(25)]
