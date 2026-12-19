@@ -5,5 +5,7 @@ certs/
 *.crt
 *.pfx
 web.config
+relay.pid
+relay.log
 __pycache__/
 *.pyc

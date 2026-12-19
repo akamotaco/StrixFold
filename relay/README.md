@@ -38,25 +38,29 @@ Windows(IIS) 도메인 서버에 `git clone`만 해서 바로 띄울 수 있으�
 
 ## 2. Windows(IIS) 서버 설치 가이드 (모드 1 — 같은 인트라넷)
 
-### 공통 1단계: 저장소 클론 및 `--init` 자동 설정
-Windows 서버에서 PowerShell을 열고 실행합니다 (Python 3.10 이상 필요, 추가 패키지 설치 불필요):
+### 공통 1단계: Windows 전용 `relay/`만 클론 & 원클릭 헬퍼 실행
+> **Windows 주의**: 저장소 안에 리눅스 GPU 커널 파일(`zig/kernels/hip/dsv41/aux.hip`)이 있어 Windows NTFS 예약어(`AUX`) 때문에 일반 `git clone`은 체크아웃 에러가 납니다. 아래처럼 **`sparse-checkout`으로 `relay/`만 받으면** 에러 없이 깔끔하게 설치되고 이후 `git pull`도 정상 동작합니다.
 
-```powershell
-git clone https://github.com/akamotaco/StrixFold.git
-cd StrixFold\relay
+Windows 서버에서 Anaconda Prompt(`cmd`) 또는 PowerShell을 열고 실행합니다 (Python 3.10+ 필요, 추가 패키지 설치 0개):
 
-# 대화형 초기 설정 마법사 (API Key · 세션키 · 터널키 자동 생성 + .env 자동 작성)
-python relay_server.py --init
+```bat
+git clone -c core.protectNTFS=false --filter=blob:none --no-checkout https://github.com/akamotaco/StrixFold.git
+cd StrixFold
+git sparse-checkout set relay
+git reset --hard HEAD
+cd relay
+
+:: 원클릭 대화형 컨트롤 패널 실행 (초기설정 / 인증서 / 방화벽 / 시작 / 자가진단 / 자동시작 서비스)
+relay_ctl.bat
 ```
 
-*(수동 편집을 원하면 `python relay_server.py --gen-secrets` 출력값을 `.env.example` 복사본에 넣어도 됩니다. Self-signed 테스트 인증서 생성법과 Windows 서비스 등록법은 [`SETUP.md`](SETUP.md) 참고.)*
+`relay_ctl.bat` 메뉴(또는 `relay_ctl.bat init` / `cert` / `firewall` / `start` / `test` / `service` / `info`)에서 `.env` 수동 편집 없이 모든 과정을 원클릭으로 처리할 수 있습니다:
+- **초기 설정 (`[1]`)**: `UPSTREAM_URL`(`http://<NODE0_LAN_IP>:8080`) + `UPSTREAM_API_KEY` 자동 연결 점검, API 전용(`ENABLE_CHAT_UI=0`) vs 웹 채팅 포함 선택, API Key·세션키·Self-Signed 다중 SAN 인증서(Git/Conda `openssl.exe` 자동 탐색) 생성
+- **인증서 도우미 (`[5]`)**: Self-Signed 재발급, 기존 IIS `.pfx` → PEM 자동 변환, 공인 Let's Encrypt PEM 경로 적용 및 인증서 상세 조회
+- **방화벽 (`[6]`) & 백그라운드 자동 시작 (`[7]`)**: Windows 방화벽 포트 허용 및 작업 스케줄러 등록(`nssm` 불필요)
+- **원클릭 자가 진단 (`[4]`)**: 인증서 · 업스트림 `node0` · 로컬 HTTPS · API Key 401/200 차단 · 실시간 SSE 스트리밍 · 방화벽까지 6단계 자동 검증!
 
-`.env`에서 아래 항목을 본인 환경에 맞게 입력합니다:
-- `UPSTREAM_URL=http://<NODE0_LAN_IP>:8080` *(집 `node0`의 LAN IP)*
-- `UPSTREAM_API_KEY=...` *(`~/llm.sh info`에서 확인한 `node0` API Key)*
-- `API_KEYS=...` *(`--gen-secrets`로 생성한 외부용 API Key — 쉼표로 여러 개 등록 가능)*
-- `CHAT_PASSWORD=...` *(어머니가 처음 한 번 입력할 쉬운 가족 비밀번호)*
-- `SESSION_SECRET=...` *(`--gen-secrets`로 생성한 값)*
+*(수동 편집이나 세부 옵션은 [`SETUP.md`](SETUP.md) 참고.)*
 
 ### 공통 2단계: 서브도메인 DNS 추가
 도메인 관리 페이지에서 **`ai.내도메인.com`** A 레코드 1개를 현재 Windows 서버 공인 IP로 추가합니다. (기존 IIS 메인 사이트는 그대로 유지됩니다.)

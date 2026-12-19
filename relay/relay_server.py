@@ -17,16 +17,20 @@ import argparse
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import secrets
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -1044,20 +1048,118 @@ def _prompt(label: str, default: str = "") -> str:
     return val if val else default
 
 
-def _generate_self_signed(cert_path: Path, key_path: Path, domain: str) -> bool:
-    if not shutil.which("openssl"):
-        return False
+def find_openssl() -> str | None:
+    """Locate openssl executable on Linux/macOS and Windows (PATH, Git for Windows, Conda, OpenSSL-Win64)."""
+    found = shutil.which("openssl")
+    if found:
+        return found
+    if os.name != "nt":
+        return None
+    py_dir = Path(sys.executable).resolve().parent
+    prefix_dir = Path(sys.prefix).resolve()
+    candidates = [
+        Path(r"C:\Program Files\Git\usr\bin\openssl.exe"),
+        Path(r"C:\Program Files\Git\mingw64\bin\openssl.exe"),
+        Path(r"C:\Program Files (x86)\Git\usr\bin\openssl.exe"),
+        py_dir / "Library" / "bin" / "openssl.exe",
+        prefix_dir / "Library" / "bin" / "openssl.exe",
+        Path(r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe"),
+        Path(r"C:\OpenSSL-Win64\bin\openssl.exe"),
+    ]
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def detect_lan_ip() -> str:
+    """Best-effort detection of this host's primary LAN IPv4 address without sending packets."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(0.3)
+            s.connect(("192.168.1.1", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    return "127.0.0.1"
+
+
+def _build_san_list(domains_csv: str) -> tuple[str, str]:
+    """Return (cn, subjectAltName_value) supporting mixed IPs & hostnames separated by commas."""
+    tokens = [t.strip() for t in domains_csv.replace(";", ",").split(",") if t.strip()]
+    if not tokens:
+        tokens = ["localhost"]
+    cn = tokens[0]
+    seen: list[str] = []
+
+    def add(item: str) -> None:
+        try:
+            ipaddress.ip_address(item)
+            entry = f"IP:{item}"
+        except ValueError:
+            entry = f"DNS:{item}"
+        if entry not in seen:
+            seen.append(entry)
+
+    for tok in tokens:
+        add(tok)
+    add("127.0.0.1")
+    add("localhost")
+    return cn, ",".join(seen)
+
+
+def generate_self_signed(cert_path: Path, key_path: Path, domains_csv: str) -> tuple[bool, str]:
+    openssl = find_openssl()
+    if not openssl:
+        return False, "openssl 실행 파일을 찾지 못했습니다 (Git for Windows 또는 OpenSSL 설치 필요)."
     cert_path.parent.mkdir(parents=True, exist_ok=True)
-    san = f"IP:{domain}" if all(c.isdigit() or c == "." for c in domain) else f"DNS:{domain}"
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    cn, san = _build_san_list(domains_csv)
     cmd = [
-        "openssl", "req", "-x509", "-newkey", "rsa:2048",
+        openssl, "req", "-x509", "-newkey", "rsa:2048",
         "-keyout", str(key_path), "-out", str(cert_path),
         "-days", "3650", "-nodes",
-        "-subj", f"/CN={domain}",
+        "-subj", f"/CN={cn}",
         "-addext", f"subjectAltName={san}",
     ]
     res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    return res.returncode == 0
+    if res.returncode != 0:
+        return False, (res.stderr or "").strip() or f"openssl exit {res.returncode}"
+    return True, f"CN={cn}, SAN={san}"
+
+
+def _probe_upstream_quick(upstream_url: str, api_key: str) -> tuple[bool, str]:
+    """Quick 1.5s connectivity probe during --init (non-fatal)."""
+    base = upstream_url.rstrip("/")
+    ctx = ssl._create_unverified_context() if base.startswith("https://") else None
+    try:
+        req = urllib.request.Request(f"{base}/health")
+        with urllib.request.urlopen(req, timeout=1.5, context=ctx) as resp:
+            if resp.status != 200:
+                return False, f"/health HTTP {resp.status}"
+    except Exception as exc:
+        return False, f"연결 실패 ({exc})"
+    try:
+        hdrs = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        req2 = urllib.request.Request(f"{base}/v1/models", headers=hdrs)
+        with urllib.request.urlopen(req2, timeout=1.5, context=ctx) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            ids = [m.get("id", "") for m in data.get("data", [])]
+            return True, f"정상 연결! 모델: {', '.join(ids) or 'ok'}"
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            return False, "/health는 OK이지만 UPSTREAM_API_KEY가 일치하지 않습니다 (HTTP 401)"
+        return False, f"/v1/models HTTP {exc.code}"
+    except Exception as exc:
+        return False, f"/v1/models 확인 실패 ({exc})"
 
 
 def run_init_wizard(env_path: str | Path, *, force: bool = False) -> int:
@@ -1068,11 +1170,14 @@ def run_init_wizard(env_path: str | Path, *, force: bool = False) -> int:
             print("취소되었습니다. 기존 .env를 유지합니다.")
             return 0
 
+    lan_ip = detect_lan_ip()
+    host_name = socket.gethostname()
+
     print("")
     print("============================================================")
     print("  StrixFold Relay 초기 설정 마법사 (--init)")
     print("============================================================")
-    print("  [1] 같은 인트라넷 직결 (Windows IIS ↔ LAN StrixFold) [추천]")
+    print("  [1] 같은 인트라넷 직결 (Windows IIS/서버 ↔ LAN StrixFold) [추천]")
     print("  [2] 외부 VPS 아웃바운드 터널 (집 공유기 포트개방 0)")
     mode_sel = _prompt("연결 모드 선택 (1 또는 2)", "1")
 
@@ -1081,14 +1186,16 @@ def run_init_wizard(env_path: str | Path, *, force: bool = False) -> int:
     tunnel_secret = secrets.token_hex(32)
 
     if mode_sel != "2":
-        upstream_url = _prompt("StrixFold node0 LAN 주소 (UPSTREAM_URL)", "http://192.168.1.100:8080")
+        upstream_url = _prompt("StrixFold node0 LAN 주소 (UPSTREAM_URL)", "http://192.168.1.157:8080")
         upstream_api_key = _prompt("node0 프록시 API Key (UPSTREAM_API_KEY, 없으면 Enter)", "")
+        ok_up, msg_up = _probe_upstream_quick(upstream_url, upstream_api_key)
+        print(f"  [{'OK' if ok_up else 'WARN'}] 업스트림 점검: {msg_up}")
 
     print("")
     print("  [1] Python 단독 HTTPS (:8443) + 공인 Let's Encrypt PEM (win-acme / certbot) [추천]")
     print("  [2] IIS 443 / Nginx / Caddy 리버스 프록시 뒤 (127.0.0.1:8088, HTTPS는 웹서버 처리)")
     print("  [3] 테스트용 Self-Signed HTTPS (:8443, OpenSSL 자동 생성)")
-    tls_sel = _prompt("HTTPS 방식 선택 (1 / 2 / 3)", "1")
+    tls_sel = _prompt("HTTPS 방식 선택 (1 / 2 / 3)", "3")
 
     listen_host = "0.0.0.0"
     listen_port = "8443"
@@ -1102,29 +1209,39 @@ def run_init_wizard(env_path: str | Path, *, force: bool = False) -> int:
         trust_proxy = "1"
     elif tls_sel == "3":
         listen_port = _prompt("HTTPS 포트", "8443")
-        domain = _prompt("인증서 도메인 (예: ai.example.com)", "localhost")
+        default_san = f"{lan_ip},{host_name}" if lan_ip != "127.0.0.1" else "localhost"
+        domains_csv = _prompt("인증서 IP/도메인 (쉼표로 여러 개 가능)", default_san)
         certs_dir = target.parent / "certs"
         cpath = certs_dir / "selfsigned-cert.pem"
         kpath = certs_dir / "selfsigned-key.pem"
-        if _generate_self_signed(cpath, kpath, domain):
-            tls_cert = str(cpath)
-            tls_key = str(kpath)
-            print(f"[OK] Self-signed 인증서 생성 완료: {cpath}")
+        ok_cert, cert_msg = generate_self_signed(cpath, kpath, domains_csv)
+        tls_cert = str(cpath)
+        tls_key = str(kpath)
+        if ok_cert:
+            print(f"  [OK] Self-Signed 인증서 생성 완료 ({cert_msg})")
+            print(f"       cert: {cpath}")
         else:
-            print("[WARN] openssl 명령을 찾지 못해 인증서 자동 생성을 건너뜁니다. SETUP.md를 참고해 생성 후 TLS_CERT/TLS_KEY를 입력하세요.")
-            tls_cert = str(cpath)
-            tls_key = str(kpath)
+            print(f"  [WARN] 인증서 자동 생성 실패: {cert_msg}")
+            print("         relay_ctl.bat cert 메뉴에서 다시 생성할 수 있습니다.")
     else:
         listen_port = _prompt("HTTPS 포트", "8443")
         tls_cert = _prompt("공인 PEM 인증서 경로 (TLS_CERT, 나중에 입력 가능)", "")
         tls_key = _prompt("공인 PEM 개인키 경로 (TLS_KEY, 나중에 입력 가능)", "")
 
     print("")
-    app_title = _prompt("웹 채팅 화면 이름 (APP_TITLE)", "가족 AI 비서")
-    chat_password = _prompt("어머니/가족 웹 채팅 비밀번호 (CHAT_PASSWORD)", "")
-    if not chat_password:
-        chat_password = secrets.token_urlsafe(9)
-        print(f"[INFO] 비밀번호 미입력 -> 자동 생성됨: {chat_password}")
+    print("  [1] Chat API (/v1/*) + 내장 웹 채팅 UI (/) 모두 사용")
+    print("  [2] 순수 Chat API (/v1/*) 전용 (API Key만 사용, 웹 채팅 페이지 닫힘)")
+    ui_sel = _prompt("사용 방식 선택 (1 또는 2)", "1")
+    enable_chat_ui = "0" if ui_sel == "2" else "1"
+
+    app_title = "가족 AI 비서"
+    chat_password = ""
+    if enable_chat_ui == "1":
+        app_title = _prompt("웹 채팅 화면 이름 (APP_TITLE)", "가족 AI 비서")
+        chat_password = _prompt("웹 채팅 로그인 비밀번호 (CHAT_PASSWORD, Enter 시 자동 생성)", "")
+        if not chat_password:
+            chat_password = secrets.token_urlsafe(9)
+            print(f"  [INFO] 비밀번호 미입력 -> 자동 생성됨: {chat_password}")
 
     api_key = f"sk-strix-{secrets.token_hex(24)}"
     session_secret = secrets.token_hex(32)
@@ -1140,7 +1257,7 @@ def run_init_wizard(env_path: str | Path, *, force: bool = False) -> int:
         "",
         f"API_KEYS={api_key}",
         "",
-        "ENABLE_CHAT_UI=1",
+        f"ENABLE_CHAT_UI={enable_chat_ui}",
         f"APP_TITLE={app_title}",
         f"CHAT_PASSWORD={chat_password}",
         f"SESSION_SECRET={session_secret}",
@@ -1166,12 +1283,17 @@ def run_init_wizard(env_path: str | Path, *, force: bool = False) -> int:
     print(f"  설정 완료: {target}")
     print("============================================================")
     print(f"  외부 API Key (/v1/*) : {api_key}")
-    print(f"  웹 채팅 비밀번호 (/) : {chat_password}")
+    if enable_chat_ui == "1":
+        print(f"  웹 채팅 비밀번호 (/) : {chat_password}")
+    else:
+        print("  웹 채팅 UI (/)       : 비활성 (순수 API 전용 모드)")
     if upstream_url == "tunnel":
         print(f"  터널 비밀키          : {tunnel_secret}")
     print("")
-    print("  실행 명령:")
-    print(f"    python relay_server.py --env {target}")
+    print("  다음 단계 (Windows 원클릭 헬퍼):")
+    print("    relay_ctl.bat            (대화형 메뉴: 시작/방화벽/인증서/진단/서비스)")
+    print("    relay_ctl.bat start      (백그라운드 시작)")
+    print("    relay_ctl.bat test       (로컬 HTTPS + 업스트림 + API Key 자가진단)")
     print("============================================================")
     return 0
 

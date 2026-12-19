@@ -428,12 +428,13 @@ async def test_tunnel_mode(cert_pair: tuple[str, str] | None) -> None:
 
 
 async def test_init_wizard() -> None:
+    relay_py = str(Path(__file__).resolve().parent / "relay_server.py")
     with tempfile.TemporaryDirectory() as td:
         env_file = Path(td) / ".env"
-        # Mode 1 (direct), HTTPS option 3 (self-signed auto-gen), domain localhost, default title, custom pw
-        answers = "1\nhttp://192.168.1.100:8080\nnode0-internal-key\n3\n8443\nlocalhost\n우리집 AI\nmom-pw\n"
+        # Mode 1 (direct), HTTPS 3 (self-signed), port 8443, multi-SAN IP+DNS, UI=1 (API+chat), title, custom pw
+        answers = "1\nhttp://127.0.0.1:9\nnode0-internal-key\n3\n8443\n192.168.1.22,mimnas\n1\n우리집 AI\nmom-pw\n"
         res = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve().parent / "relay_server.py"), "--init", "--env", str(env_file)],
+            [sys.executable, relay_py, "--init", "--env", str(env_file)],
             input=answers,
             text=True,
             capture_output=True,
@@ -441,15 +442,90 @@ async def test_init_wizard() -> None:
         )
         assert env_file.is_file(), "Expected --init to create .env"
         txt = env_file.read_text(encoding="utf-8")
-        assert "UPSTREAM_URL=http://192.168.1.100:8080" in txt
+        assert "UPSTREAM_URL=http://127.0.0.1:9" in txt
         assert "API_KEYS=sk-strix-" in txt
+        assert "ENABLE_CHAT_UI=1" in txt
         assert "CHAT_PASSWORD=mom-pw" in txt
         assert "APP_TITLE=우리집 AI" in txt
         assert "외부 API Key" in res.stdout
         if shutil.which("openssl"):
-            assert (Path(td) / "certs" / "selfsigned-cert.pem").is_file()
+            cpath = Path(td) / "certs" / "selfsigned-cert.pem"
+            assert cpath.is_file()
             assert (Path(td) / "certs" / "selfsigned-key.pem").is_file()
-    print("[PASS] init_wizard (--init .env + random API_KEYS + self-signed cert)")
+            x509 = subprocess.check_output(
+                ["openssl", "x509", "-in", str(cpath), "-noout", "-ext", "subjectAltName"],
+                text=True,
+            )
+            assert "192.168.1.22" in x509 and "mimnas" in x509
+
+        # API-only mode (ui_sel=2 -> ENABLE_CHAT_UI=0, no CHAT_PASSWORD prompt)
+        env_api = Path(td) / ".env.api"
+        answers_api = "1\nhttp://127.0.0.1:9\n\n2\n8088\n2\n"
+        subprocess.run(
+            [sys.executable, relay_py, "--init", "--env", str(env_api)],
+            input=answers_api,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        txt_api = env_api.read_text(encoding="utf-8")
+        assert "ENABLE_CHAT_UI=0" in txt_api
+        assert "LISTEN_PORT=8088" in txt_api
+        assert "TRUST_PROXY=1" in txt_api
+    print("[PASS] init_wizard (--init API+chat, API-only, random API_KEYS, multi-SAN self-signed cert)")
+
+
+async def test_helper_e2e(cert_pair: tuple[Path, Path]) -> None:
+    import socket
+    import relay_helper
+
+    mock = MockStrixFold("internal-key-secret")
+    await mock.start()
+    helper_py = str(Path(__file__).resolve().parent / "relay_helper.py")
+    cert_path, key_path = cert_pair
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    with tempfile.TemporaryDirectory() as td:
+        env_file = Path(td) / ".env"
+        env_file.write_text(
+            "\n".join([
+                "LISTEN_HOST=127.0.0.1",
+                f"LISTEN_PORT={port}",
+                f"UPSTREAM_URL=http://127.0.0.1:{mock.port}",
+                "UPSTREAM_API_KEY=internal-key-secret",
+                "API_KEYS=sk-strix-helper-test-key",
+                "ENABLE_CHAT_UI=0",
+                f"TLS_CERT={cert_path}",
+                f"TLS_KEY={key_path}",
+                "TRUST_PROXY=0",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        # Verify update_env_values preserves existing keys and updates in-place
+        relay_helper.update_env_values(env_file, {"ENABLE_CHAT_UI": "1", "NEW_KEY": "ok"})
+        parsed = relay_helper.read_env_dict(env_file)
+        assert parsed["ENABLE_CHAT_UI"] == "1" and parsed["NEW_KEY"] == "ok" and parsed["API_KEYS"] == "sk-strix-helper-test-key"
+
+        # Start, test, info, stop via relay_helper.py CLI (in thread so MockStrixFold event loop serves requests)
+        def run_cli(*cli_args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, helper_py, "--env", str(env_file), *cli_args],
+                text=True, capture_output=True,
+            )
+
+        try:
+            r_start = await asyncio.to_thread(run_cli, "start")
+            assert r_start.returncode == 0, f"helper start failed:\n{r_start.stdout}\n{r_start.stderr}"
+            r_test = await asyncio.to_thread(run_cli, "test")
+            assert r_test.returncode == 0, f"helper test failed:\n{r_test.stdout}\n{r_test.stderr}"
+            assert "[4/6 OK" in r_test.stdout and "[5/6 OK" in r_test.stdout
+            r_info = await asyncio.to_thread(run_cli, "info")
+            assert r_info.returncode == 0 and "sk-strix-helper-test-key" in r_info.stdout
+        finally:
+            await asyncio.to_thread(run_cli, "stop")
+            await mock.stop()
+    print("[PASS] relay_helper (env update, start, 6-step HTTPS+SSE self-test, info, stop)")
 
 
 async def main() -> None:
@@ -459,6 +535,7 @@ async def main() -> None:
         cert_pair = make_temp_cert(Path(td))
         await test_direct_mode(cert_pair)
         await test_tunnel_mode(cert_pair)
+        await test_helper_e2e(cert_pair)
     print("ALL RELAY TESTS PASSED!")
 
 

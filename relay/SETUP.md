@@ -4,29 +4,32 @@ Windows(IIS) 도메인 서버 또는 Linux 서버에 `git clone` 후 **초기 �
 
 ---
 
-## 1. 1분 빠른 시작 (`--init` 자동 설정 마법사)
+## 1. 1분 빠른 시작 (Windows `relay_ctl.bat` 원클릭 헬퍼)
 
 Python 3.10 이상만 있으면 `pip install` 없이 바로 실행됩니다.
 
-```powershell
-git clone https://github.com/akamotaco/StrixFold.git
-cd StrixFold\relay
+> **Windows 주의**: 저장소의 GPU 커널 파일명 `aux.hip`이 Windows NTFS 예약어(`AUX`)와 충돌하므로, Windows에서는 반드시 **`sparse-checkout`으로 `relay/`만** 받으세요 (`aux.hip`은 디스크에 생성되지 않으며 `git pull`도 정상 동작합니다).
 
-# 대화형 초기 설정 마법사 실행 (API Key · 세션키 · 터널키 자동 생성 + .env 작성)
-python relay_server.py --init
+```bat
+git clone -c core.protectNTFS=false --filter=blob:none --no-checkout https://github.com/akamotaco/StrixFold.git
+cd StrixFold
+git sparse-checkout set relay
+git reset --hard HEAD
+cd relay
 
-# 서버 시작
-python relay_server.py
+:: 대화형 원클릭 컨트롤 패널 (초기설정 / 인증서 / 방화벽 / 시작 / 6단계 자가진단 / 서비스 등록)
+relay_ctl.bat
 ```
+*(리눅스/NAS에서는 `python3 relay_helper.py` 사용)*
 
-`--init` 마법사가 아래 항목을 순서대로 질문하고 `.env` 파일을 자동 생성합니다:
-1. **연결 모드**: `[1]` 같은 인트라넷 직결 (`Windows IIS ↔ LAN node0`, 추천) / `[2]` 외부 VPS 아웃바운드 터널
-2. **StrixFold `node0` 주소 및 내부 키**: `UPSTREAM_URL=http://<NODE0_LAN_IP>:8080`, `UPSTREAM_API_KEY`
-3. **HTTPS 방식**:
-   - `[1]` Python 단독 `:8443` + 공인 Let's Encrypt PEM (`win-acme` / `certbot`)
-   - `[2]` IIS 443 / Nginx / Caddy 리버스 프록시 뒤 (`127.0.0.1:8088`, `TRUST_PROXY=1`)
-   - `[3]` 테스트용 Self-Signed HTTPS (`:8443`, `openssl`이 있으면 자동 생성!)
-4. **가족 웹 채팅 비밀번호(`CHAT_PASSWORD`)** 및 앱 이름 (`APP_TITLE`)
+`relay_ctl.bat` 또는 CLI 단축 명령으로 모든 작업을 처리할 수 있습니다:
+- `relay_ctl.bat init` — 초기 설정 마법사 (업스트림 `node0` 자동 연결 검증, API 전용 `ENABLE_CHAT_UI=0` 선택, Git/Conda `openssl.exe` 자동 탐색 + 다중 SAN Self-Signed 자동 발급)
+- `relay_ctl.bat cert` — 인증서 도우미 (Self-Signed 생성 / 기존 IIS `.pfx`→PEM 자동 변환 / 공인 `win-acme` PEM 경로 적용)
+- `relay_ctl.bat firewall` — Windows 방화벽 인바운드 포트 1클릭 허용 (UAC 자동 승격)
+- `relay_ctl.bat start` / `stop` / `restart` — 백그라운드 시작·중지 (`relay.log` 기록)
+- `relay_ctl.bat test` — 6단계 원클릭 자가 진단 (인증서 · `node0` · 로컬 HTTPS · API Key 401/200 · 실시간 SSE · 방화벽)
+- `relay_ctl.bat service` — Windows 작업 스케줄러 재부팅 자동 시작 등록/해제 (`nssm` 불필요)
+- `relay_ctl.bat info` — `pi agent` / OpenAI 앱 / `curl` 복붙용 접속 정보 출력
 
 ---
 
