@@ -1031,7 +1031,29 @@ fn fitqBindings(r: *Receipt, e: *const Env) !void {
     pf.bytes[0] = 4096;
     pf.n = 1;
     try e.o.l2Prefetch(e.s, pf);
+    // Also exercise Phase 9B local head argmax & top-64 glue kernels on a 256-col logit row
+    try r.expect(e.o.head_argmax_local != null, "glue.head_argmax_local bound", .{});
+    try r.expect(e.o.head_topk64_local != null, "glue.head_topk64_local bound", .{});
+    var lg_host: [256]f32 = undefined;
+    for (&lg_host, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(idx)) * 0.01 - 1.0;
+    lg_host[77] = 9.5;
+    lg_host[199] = 8.25;
+    var lg_dev = try gpu.DeviceBuffer.alloc(e.d, @sizeOf(@TypeOf(lg_host)));
+    defer lg_dev.free();
+    try lg_dev.upload(0, std.mem.sliceAsBytes(&lg_host));
+    var am_dev = try gpu.DeviceBuffer.alloc(e.d, 16);
+    defer am_dev.free();
+    var tk_dev = try gpu.DeviceBuffer.alloc(e.d, 64 * 8);
+    defer tk_dev.free();
+    try e.o.headArgmaxLocal(e.s, lg_dev.ptr, 256, 256, 64640, 1, am_dev.ptr);
+    try e.o.headTopk64Local(e.s, lg_dev.ptr, 256, 256, 64640, 1, tk_dev.ptr);
     try e.s.synchronize();
+    var am_out: [4]u32 = undefined;
+    var tk_out: [128]u32 = undefined;
+    try am_dev.download(0, std.mem.sliceAsBytes(&am_out));
+    try tk_dev.download(0, std.mem.sliceAsBytes(&tk_out));
+    try r.expect(am_out[0] == @as(u32, @bitCast(@as(f32, 9.5))) and am_out[1] == 64640 + 77, "head_argmax_local exact", .{});
+    try r.expect(tk_out[0] == @as(u32, @bitCast(@as(f32, 9.5))) and tk_out[1] == 64640 + 77 and tk_out[2] == @as(u32, @bitCast(@as(f32, 8.25))) and tk_out[3] == 64640 + 199, "head_topk64_local top-2 exact", .{});
     var n_entries: usize = 0;
     for (e.kit.entries) |entry| {
         if (std.mem.startsWith(u8, entry.k.id, "dense.") or std.mem.startsWith(u8, entry.k.id, "fp8.") or std.mem.startsWith(u8, entry.k.id, "fitq.")) {
