@@ -722,6 +722,7 @@ class ClusterCollector:
 
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._cond = threading.Condition(self._lock)
 
@@ -746,8 +747,20 @@ class ClusterCollector:
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
         if self._thread:
             self._thread.join(timeout=3)
+
+    def set_interval(self, seconds: float) -> float:
+        clamped = round(max(0.5, min(60.0, float(seconds))), 1)
+        with self._cond:
+            self.interval_s = clamped
+            if isinstance(self.latest, dict):
+                self.latest["interval_s"] = clamped
+                self._seq += 1
+                self._cond.notify_all()
+        self._wake.set()
+        return clamped
 
     def _compute_cpu_pct(self, key: str, cur: list[int]) -> float:
         prev = self._prev_cpu.get(key)
@@ -1118,8 +1131,9 @@ class ClusterCollector:
                 sys.stderr.write(f"[monitor] collector error: {exc}\n")
                 sys.stderr.flush()
             dt = time.monotonic() - t0
-            wait = max(0.2, self.interval_s - dt)
-            self._stop.wait(wait)
+            wait = max(0.15, self.interval_s - dt)
+            self._wake.wait(wait)
+            self._wake.clear()
 
     def get_snapshot_payload(self) -> dict[str, Any]:
         with self._lock:
@@ -1177,6 +1191,25 @@ def make_handler(collector: ClusterCollector):
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
+
+        def do_POST(self) -> None:
+            parts = urlsplit(self.path)
+            if parts.path == "/api/config":
+                try:
+                    n = int(self.headers.get("Content-Length", "0") or "0")
+                    raw = self.rfile.read(min(n, 4096)) if n > 0 else b"{}"
+                    data = json.loads(raw.decode("utf-8", "replace"))
+                    if "interval_s" in data:
+                        new_iv = collector.set_interval(float(data["interval_s"]))
+                    else:
+                        new_iv = collector.interval_s
+                    body = json.dumps({"ok": True, "interval_s": new_iv}).encode("utf-8")
+                    self._send_bytes(200, "application/json; charset=utf-8", body)
+                except Exception as exc:
+                    body = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+                    self._send_bytes(400, "application/json; charset=utf-8", body)
+                return
+            self._send_bytes(404, "application/json", b'{"error":"not found"}\n')
 
         def do_GET(self) -> None:
             parts = urlsplit(self.path)
